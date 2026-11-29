@@ -1671,10 +1671,7 @@ impl Parser<'_> {
                 .iter()
                 .any(|scheme| url.starts_with(scheme))
             {
-                self.error(
-                    path.to_owned(),
-                    "ECH config URL must use https, h2c or udp",
-                );
+                self.error(path.to_owned(), "ECH config URL must use https, h2c or udp");
             }
             return;
         }

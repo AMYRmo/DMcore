@@ -3128,9 +3128,7 @@ pub fn parse_dns_https_response(
 
     let (expected_question, expected_type, expected_class) = parse_dns_question(query)?;
     if expected_type != DnsRecordType::Https.code() || expected_class != 1 {
-        return Err(invalid_dns_response(
-            "DNS query type or class is invalid",
-        ));
+        return Err(invalid_dns_response("DNS query type or class is invalid"));
     }
 
     let question_count = read_u16(packet, 4)?;
@@ -3148,9 +3146,7 @@ pub fn parse_dns_https_response(
         || response_type != expected_type
         || response_class != expected_class
     {
-        return Err(invalid_dns_response(
-            "DNS response question does not match",
-        ));
+        return Err(invalid_dns_response("DNS response question does not match"));
     }
 
     match flags & 0x000F {
@@ -3538,8 +3534,9 @@ mod tests {
 
     #[test]
     fn build_dns_query_encodes_https_record_type() {
-        let query = build_dns_query_with_id("cloudflare-ech.com", DnsRecordType::Https, 0xE001, None)
-            .expect("valid query should encode");
+        let query =
+            build_dns_query_with_id("cloudflare-ech.com", DnsRecordType::Https, 0xE001, None)
+                .expect("valid query should encode");
         assert_eq!(&query[..2], &0xE001_u16.to_be_bytes());
         assert_eq!(query[query.len() - 4..], [0, 65, 0, 1]);
     }

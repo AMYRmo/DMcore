@@ -39,7 +39,8 @@ fn tls_errors(tls_settings: Value) -> Vec<(String, String)> {
 
 #[test]
 fn pinned_ech_config_list_parses() {
-    let errors = tls_errors(json!({"serverName": "server.example", "echConfigList": CLOUDFLARE_ECH}));
+    let errors =
+        tls_errors(json!({"serverName": "server.example", "echConfigList": CLOUDFLARE_ECH}));
     assert!(errors.is_empty(), "{errors:?}");
 }
 
@@ -66,18 +67,25 @@ fn malformed_ech_config_list_is_rejected() {
     let errors = tls_errors(json!({"serverName": "server.example",
         "echConfigList": "!!!not-base64!!!"}));
     assert!(
-        errors.iter().any(|(path, _)| path.ends_with("echConfigList")),
+        errors
+            .iter()
+            .any(|(path, _)| path.ends_with("echConfigList")),
         "{errors:?}"
     );
     let errors_empty = tls_errors(json!({"serverName": "server.example", "echConfigList": ""}));
     assert!(
-        errors_empty.iter().any(|(path, _)| path.ends_with("echConfigList")),
+        errors_empty
+            .iter()
+            .any(|(path, _)| path.ends_with("echConfigList")),
         "{errors_empty:?}"
     );
     // Valid base64, but not an ECHConfigList: wrong version, not 0xfe0d.
-    let errors_version = tls_errors(json!({"serverName": "server.example", "echConfigList": "AAIAAA=="}));
+    let errors_version =
+        tls_errors(json!({"serverName": "server.example", "echConfigList": "AAIAAA=="}));
     assert!(
-        errors_version.iter().any(|(path, _)| path.ends_with("echConfigList")),
+        errors_version
+            .iter()
+            .any(|(path, _)| path.ends_with("echConfigList")),
         "{errors_version:?}"
     );
 }
@@ -87,7 +95,9 @@ fn ech_config_url_with_unsupported_scheme_is_rejected() {
     let errors = tls_errors(json!({"serverName": "server.example",
         "echConfigList": "ftp://1.1.1.1/dns-query"}));
     assert!(
-        errors.iter().any(|(path, _)| path.ends_with("echConfigList")),
+        errors
+            .iter()
+            .any(|(path, _)| path.ends_with("echConfigList")),
         "{errors:?}"
     );
 }
@@ -96,7 +106,9 @@ fn ech_config_url_with_unsupported_scheme_is_rejected() {
 fn non_string_ech_config_list_is_rejected() {
     let errors = tls_errors(json!({"serverName": "server.example", "echConfigList": 42}));
     assert!(
-        errors.iter().any(|(path, _)| path.ends_with("echConfigList")),
+        errors
+            .iter()
+            .any(|(path, _)| path.ends_with("echConfigList")),
         "{errors:?}"
     );
 }
@@ -126,8 +138,9 @@ fn ech_sockopt_dialer_proxy_is_stored_in_the_model() {
 
 #[test]
 fn absent_ech_sockopt_means_no_dialer_proxy() {
-    let tls = tls_settings_of(json!({"serverName": "server.example", "echConfigList": CLOUDFLARE_ECH}))
-        .expect("config should parse");
+    let tls =
+        tls_settings_of(json!({"serverName": "server.example", "echConfigList": CLOUDFLARE_ECH}))
+            .expect("config should parse");
     assert_eq!(tls.ech_dialer_proxy, None);
 }
 
@@ -137,7 +150,9 @@ fn non_string_ech_sockopt_dialer_proxy_is_rejected() {
         "echConfigList": CLOUDFLARE_ECH,
         "echSockopt": {"dialerProxy": 42}}));
     assert!(
-        errors.iter().any(|(path, _)| path.ends_with("echSockopt.dialerProxy")),
+        errors
+            .iter()
+            .any(|(path, _)| path.ends_with("echSockopt.dialerProxy")),
         "{errors:?}"
     );
 }

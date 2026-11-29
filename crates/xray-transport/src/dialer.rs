@@ -550,7 +550,9 @@ impl TransportDialer {
         }
         let prepared = match config {
             ConnectorConfig::Tcp => None,
-            ConnectorConfig::Tls(tls) => Some(self.prepare_tls_stream(tls, TlsAlpnPolicy::Raw).await?),
+            ConnectorConfig::Tls(tls) => {
+                Some(self.prepare_tls_stream(tls, TlsAlpnPolicy::Raw).await?)
+            }
             ConnectorConfig::Reality(_) => {
                 return Err(TransportError::UnsupportedConnectorConfig(
                     "reality over mKCP",
@@ -623,7 +625,9 @@ impl TransportDialer {
         // Validate TLS before opening the protected socket, as connect_stream does.
         let prepared = match config {
             ConnectorConfig::Tcp => None,
-            ConnectorConfig::Tls(tls) => Some(self.prepare_tls_stream(tls, TlsAlpnPolicy::Raw).await?),
+            ConnectorConfig::Tls(tls) => {
+                Some(self.prepare_tls_stream(tls, TlsAlpnPolicy::Raw).await?)
+            }
             ConnectorConfig::Reality(_) => {
                 return Err(TransportError::UnsupportedConnectorConfig(
                     "UDP association REALITY",
@@ -812,7 +816,9 @@ impl TransportDialer {
                 .await?;
             return Ok((stream, None));
         };
-        let prepared = self.prepare_tls_stream(tls, TlsAlpnPolicy::HttpClient).await?;
+        let prepared = self
+            .prepare_tls_stream(tls, TlsAlpnPolicy::HttpClient)
+            .await?;
         let stream = self
             .connect_tcp_carrier(original_target, candidates, None)
             .await?;

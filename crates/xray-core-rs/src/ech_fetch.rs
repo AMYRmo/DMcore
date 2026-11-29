@@ -170,8 +170,8 @@ impl EchConfigFetcher {
         // trusts the same roots as the dialer carrying it.
         .with_tls_connector(Arc::new(dialer.tls_connector().clone()));
 
-        let query = build_dns_query(&target.query_domain, DnsRecordType::Https, None)
-            .map_err(|error| {
+        let query =
+            build_dns_query(&target.query_domain, DnsRecordType::Https, None).map_err(|error| {
                 TransportError::TlsConfig(format!("ECH config fetch query failed: {error}"))
             })?;
         let mut metadata = DnsQueryMetadata::local(None);
@@ -259,9 +259,8 @@ struct EchFetchTarget {
 /// path to ask it on, and the domain to query the HTTPS record for: the
 /// `<domain>+` prefix when present, else the URL's own host.
 fn parse_ech_url(list: &str) -> Result<(EchFetchTarget, EchScheme), TransportError> {
-    let invalid = |message: &str| {
-        TransportError::TlsConfig(format!("ECH config URL is invalid: {message}"))
-    };
+    let invalid =
+        |message: &str| TransportError::TlsConfig(format!("ECH config URL is invalid: {message}"));
     let (domain_prefix, url) = match list.split_once('+') {
         Some((prefix, rest))
             if !prefix.contains("://") && !prefix.contains('/') && !rest.is_empty() =>
@@ -291,7 +290,9 @@ fn parse_ech_url(list: &str) -> Result<(EchFetchTarget, EchScheme), TransportErr
     let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     if authority.is_empty() || authority.contains('@') {
-        return Err(invalid("ECH config URL must include a host without userinfo"));
+        return Err(invalid(
+            "ECH config URL must include a host without userinfo",
+        ));
     }
     let suffix = &rest[authority_end..];
     if !suffix.is_ascii() || suffix.contains('\\') {
@@ -327,16 +328,22 @@ fn parse_ech_url(list: &str) -> Result<(EchFetchTarget, EchScheme), TransportErr
     ))
 }
 
-fn parse_ech_authority(authority: &str, default_port: u16) -> Result<(String, u16), TransportError> {
-    let invalid = |message: &str| {
-        TransportError::TlsConfig(format!("ECH config URL is invalid: {message}"))
-    };
+fn parse_ech_authority(
+    authority: &str,
+    default_port: u16,
+) -> Result<(String, u16), TransportError> {
+    let invalid =
+        |message: &str| TransportError::TlsConfig(format!("ECH config URL is invalid: {message}"));
     if let Some(bracketed) = authority.strip_prefix('[') {
         let Some((host, suffix)) = bracketed.split_once(']') else {
-            return Err(invalid("ECH config URL contains a malformed bracketed IPv6 host"));
+            return Err(invalid(
+                "ECH config URL contains a malformed bracketed IPv6 host",
+            ));
         };
         if host.is_empty() || host.contains(['[', ']']) {
-            return Err(invalid("ECH config URL contains a malformed bracketed IPv6 host"));
+            return Err(invalid(
+                "ECH config URL contains a malformed bracketed IPv6 host",
+            ));
         }
         let port = match suffix {
             "" => default_port,
@@ -353,7 +360,9 @@ fn parse_ech_authority(authority: &str, default_port: u16) -> Result<(String, u1
         return Err(invalid("ECH config URL contains malformed host brackets"));
     }
     if authority.bytes().filter(|byte| *byte == b':').count() > 1 {
-        return Err(invalid("ECH config URL requires brackets around an IPv6 host"));
+        return Err(invalid(
+            "ECH config URL requires brackets around an IPv6 host",
+        ));
     }
     match authority.split_once(':') {
         Some((host, port)) => Ok((host.to_owned(), parse_ech_port(port)?)),
@@ -597,9 +606,8 @@ mod tests {
 
     #[test]
     fn parse_ech_url_accepts_https_with_and_without_a_domain_prefix() {
-        let (target, scheme) =
-            parse_ech_url("cloudflare-ech.com+https://1.1.1.1/dns-query")
-                .expect("valid URL should parse");
+        let (target, scheme) = parse_ech_url("cloudflare-ech.com+https://1.1.1.1/dns-query")
+            .expect("valid URL should parse");
         assert!(matches!(scheme, EchScheme::Https));
         assert_eq!(target.query_domain, "cloudflare-ech.com");
         assert_eq!(target.https_path, "/dns-query");
@@ -614,11 +622,9 @@ mod tests {
 
     #[test]
     fn parse_ech_url_reports_h2c_and_udp_schemes() {
-        let (_, scheme) =
-            parse_ech_url("h2c://127.0.0.1/dns-query").expect("h2c URL should parse");
+        let (_, scheme) = parse_ech_url("h2c://127.0.0.1/dns-query").expect("h2c URL should parse");
         assert!(matches!(scheme, EchScheme::H2c));
-        let (_, scheme) =
-            parse_ech_url("udp://127.0.0.1/dns-query").expect("udp URL should parse");
+        let (_, scheme) = parse_ech_url("udp://127.0.0.1/dns-query").expect("udp URL should parse");
         assert!(matches!(scheme, EchScheme::Udp));
     }
 
@@ -643,10 +649,12 @@ mod tests {
     async fn resolve_fetches_ech_direct() {
         let server_domain = "doh.test";
         let (client_config, server_config) = doh_tls_configs(server_domain);
-        let (server_addr, server) =
-            spawn_doh_server(server_config, "/dns-query").await;
+        let (server_addr, server) = spawn_doh_server(server_config, "/dns-query").await;
         let fetcher = fetcher_with_pinned_dialer(freedom_router(&["direct"]), client_config);
-        let list = format!("{server_domain}+https://{server_domain}:{}/dns-query", server_addr.port());
+        let list = format!(
+            "{server_domain}+https://{server_domain}:{}/dns-query",
+            server_addr.port()
+        );
         let pinned = timeout(Duration::from_secs(5), fetcher.resolve(&list, None))
             .await
             .expect("ECH fetch should not stall")
@@ -659,8 +667,7 @@ mod tests {
     async fn resolve_fetches_ech_through_a_freedom_proxy() {
         let server_domain = "doh.test";
         let (client_config, server_config) = doh_tls_configs(server_domain);
-        let (server_addr, server) =
-            spawn_doh_server(server_config, "/dns-query").await;
+        let (server_addr, server) = spawn_doh_server(server_config, "/dns-query").await;
         let fetcher =
             fetcher_with_pinned_dialer(freedom_router(&["direct", "proxy"]), client_config);
         let list = format!("https://{server_domain}:{}/dns-query", server_addr.port());
@@ -679,8 +686,7 @@ mod tests {
     async fn resolve_serves_the_cached_config_after_the_server_is_gone() {
         let server_domain = "doh.test";
         let (client_config, server_config) = doh_tls_configs(server_domain);
-        let (server_addr, server) =
-            spawn_doh_server(server_config, "/dns-query").await;
+        let (server_addr, server) = spawn_doh_server(server_config, "/dns-query").await;
         let fetcher = fetcher_with_pinned_dialer(freedom_router(&["direct"]), client_config);
         let list = format!("https://{server_domain}:{}/dns-query", server_addr.port());
         let first = timeout(Duration::from_secs(5), fetcher.resolve(&list, None))
