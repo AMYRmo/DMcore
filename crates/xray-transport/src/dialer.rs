@@ -9,10 +9,11 @@ use crate::stream::{connect_httpupgrade, connect_websocket, TransportLayer};
 use crate::utls_tls::TlsAlpnPolicy;
 use crate::{
     canonicalize_socket_addr, connect_tcp_stream, connect_tcp_target, BoxedTransportStream,
-    ConnectorConfig, HappyEyeballsConfig, RealityRuntimeEngine, RealityTlsEngine, RecordResolver,
-    ResolvedTcpConnector, RouteProbe, RustlsRealityTlsSessionProvider, SocketOptions,
-    SocketOptionsProtector, SocketOptionsReport, SocketProtector, SystemRecordResolver,
-    SystemRouteProbe, TlsClientConfig, TlsConnector, TransportError,
+    ConnectorConfig, EchConfigResolver, HappyEyeballsConfig, RealityRuntimeEngine,
+    RealityTlsEngine, RecordResolver, ResolvedTcpConnector, RouteProbe,
+    RustlsRealityTlsSessionProvider, SocketOptions, SocketOptionsProtector, SocketOptionsReport,
+    SocketProtector, SystemRecordResolver, SystemRouteProbe, TlsClientConfig, TlsConnector,
+    TransportError,
 };
 use xray_routing::{Target, TargetAddr};
 
@@ -38,8 +39,8 @@ pub struct TransportDialer {
 /// What [`TransportDialer::with_route_probe`],
 /// [`TransportDialer::with_record_resolver`],
 /// [`TransportDialer::with_tcp_header_custom`],
-/// [`TransportDialer::with_tcp_sudoku`] and [`TransportDialer::with_tcp_xmc`]
-/// set.
+/// [`TransportDialer::with_tcp_sudoku`], [`TransportDialer::with_tcp_xmc`]
+/// and [`TransportDialer::with_ech_config_resolver`] set.
 #[derive(Clone, Default)]
 struct Replaced {
     route_probe: Option<Arc<dyn RouteProbe>>,
@@ -48,6 +49,7 @@ struct Replaced {
     tcp_sudoku: Option<Arc<crate::sudoku::SudokuConfig>>,
     tcp_xmc: Option<Arc<crate::xmc::XmcConfig>>,
     realm_resolver: Option<Arc<dyn crate::DnsResolver>>,
+    ech_config_resolver: Option<Arc<dyn EchConfigResolver>>,
 }
 
 #[derive(Clone)]
@@ -166,6 +168,45 @@ impl TransportDialer {
         Arc::make_mut(self.replaced.get_or_insert_with(Default::default)).realm_resolver =
             Some(resolver);
         self
+    }
+
+    /// The resolver for DNS-URL `echConfigList` values: the one set with
+    /// [`Self::with_ech_config_resolver`], else none, in which case a URL
+    /// list fails closed at TLS config build, as slice 1 did.
+    pub fn with_ech_config_resolver(mut self, resolver: Arc<dyn EchConfigResolver>) -> Self {
+        Arc::make_mut(self.replaced.get_or_insert_with(Default::default)).ech_config_resolver =
+            Some(resolver);
+        self
+    }
+
+    /// The ECH config resolver set with [`Self::with_ech_config_resolver`].
+    pub(crate) fn ech_config_resolver(&self) -> Option<Arc<dyn EchConfigResolver>> {
+        self.replaced
+            .as_ref()
+            .and_then(|replaced| replaced.ech_config_resolver.clone())
+    }
+
+    /// Prepares a TLS stream, resolving a DNS-URL `ech_config_list`
+    /// through the injected ECH config resolver first. A pinned list, or
+    /// no resolver, takes the sync path unchanged: the resolver only ever
+    /// substitutes a fetched pinned list for a URL one.
+    pub(crate) async fn prepare_tls_stream(
+        &self,
+        tls: &TlsClientConfig,
+        alpn_policy: TlsAlpnPolicy,
+    ) -> Result<crate::tls::PreparedTlsStream, TransportError> {
+        let resolved = match (tls.ech_config_list.as_deref(), self.ech_config_resolver()) {
+            (Some(list), Some(resolver)) if list.contains("://") => {
+                let pinned = resolver
+                    .resolve(list, tls.ech_dialer_proxy.as_deref())
+                    .await?;
+                let mut rewritten = tls.clone();
+                rewritten.ech_config_list = Some(pinned);
+                rewritten
+            }
+            _ => tls.clone(),
+        };
+        self.tls.prepare_stream(&resolved, alpn_policy)
     }
 
     /// What a `realm` mask's introduction takes from this dialer: the
@@ -509,7 +550,7 @@ impl TransportDialer {
         }
         let prepared = match config {
             ConnectorConfig::Tcp => None,
-            ConnectorConfig::Tls(tls) => Some(self.tls.prepare_stream(tls, TlsAlpnPolicy::Raw)?),
+            ConnectorConfig::Tls(tls) => Some(self.prepare_tls_stream(tls, TlsAlpnPolicy::Raw).await?),
             ConnectorConfig::Reality(_) => {
                 return Err(TransportError::UnsupportedConnectorConfig(
                     "reality over mKCP",
@@ -582,7 +623,7 @@ impl TransportDialer {
         // Validate TLS before opening the protected socket, as connect_stream does.
         let prepared = match config {
             ConnectorConfig::Tcp => None,
-            ConnectorConfig::Tls(tls) => Some(self.tls.prepare_stream(tls, TlsAlpnPolicy::Raw)?),
+            ConnectorConfig::Tls(tls) => Some(self.prepare_tls_stream(tls, TlsAlpnPolicy::Raw).await?),
             ConnectorConfig::Reality(_) => {
                 return Err(TransportError::UnsupportedConnectorConfig(
                     "UDP association REALITY",
@@ -657,7 +698,7 @@ impl TransportDialer {
             ConnectorConfig::Tls(tls_config) => {
                 // Validate the complete TLS shape before the proxy or the
                 // platform socket performs any I/O.
-                let prepared = self.tls.prepare_stream(tls_config, alpn_policy)?;
+                let prepared = self.prepare_tls_stream(tls_config, alpn_policy).await?;
                 let stream = self
                     .connect_tcp_carrier(original_target, candidates, happy_eyeballs)
                     .await?;
@@ -771,7 +812,7 @@ impl TransportDialer {
                 .await?;
             return Ok((stream, None));
         };
-        let prepared = self.tls.prepare_stream(tls, TlsAlpnPolicy::HttpClient)?;
+        let prepared = self.prepare_tls_stream(tls, TlsAlpnPolicy::HttpClient).await?;
         let stream = self
             .connect_tcp_carrier(original_target, candidates, None)
             .await?;

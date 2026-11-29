@@ -1638,6 +1638,12 @@ impl Parser<'_> {
         if let Some(list) = ech_config_list.as_deref() {
             self.validate_ech_config_list(list, &format!("{path}.echConfigList"));
         }
+        // `echSockopt.dialerProxy` names the outbound the ECH config fetch
+        // goes through; without it the fetch goes direct.
+        let ech_dialer_proxy = tls_settings
+            .and_then(|settings| settings.get("echSockopt"))
+            .and_then(|sockopt| self.string_at(sockopt, "dialerProxy"))
+            .map(ToOwned::to_owned);
 
         TlsSettings {
             server_name: tls_settings
@@ -1649,6 +1655,7 @@ impl Parser<'_> {
             allow_insecure,
             alpn,
             ech_config_list,
+            ech_dialer_proxy,
         }
     }
 
@@ -1672,7 +1679,7 @@ impl Parser<'_> {
             return;
         }
         match Self::decode_ech_config_list(list) {
-            Some(bytes) if Self::valid_ech_config_list_bytes(&bytes) => {}
+            Some(bytes) if super::valid_ech_config_list_bytes(&bytes) => {}
             _ => self.error(
                 path.to_owned(),
                 "echConfigList must be a valid base64 ECHConfigList",
@@ -1689,38 +1696,6 @@ impl Parser<'_> {
             .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(encoded))
             .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded))
             .ok()
-    }
-
-    /// Structural check of an ECHConfigList (RFC 9849 §4): a uint16 total
-    /// length followed by that many bytes of ECHConfig structs, each
-    /// `version (0xfe0d, ECH v18) + uint16 contents length + contents`.
-    /// At least one entry is required.
-    fn valid_ech_config_list_bytes(bytes: &[u8]) -> bool {
-        if bytes.len() < 2 {
-            return false;
-        }
-        let total = u16::from_be_bytes([bytes[0], bytes[1]]) as usize;
-        if total != bytes.len() - 2 {
-            return false;
-        }
-        let mut rest = &bytes[2..];
-        if rest.is_empty() {
-            return false;
-        }
-        while !rest.is_empty() {
-            if rest.len() < 4 {
-                return false;
-            }
-            if u16::from_be_bytes([rest[0], rest[1]]) != 0xfe0d {
-                return false;
-            }
-            let contents_len = u16::from_be_bytes([rest[2], rest[3]]) as usize;
-            if rest.len() < 4 + contents_len {
-                return false;
-            }
-            rest = &rest[4 + contents_len..];
-        }
-        true
     }
 
     pub(super) fn validate_stream_settings_compatibility(&mut self, stream: &Value, index: usize) {
@@ -1790,9 +1765,9 @@ impl Parser<'_> {
                 "tls echConfigList must be a string",
             );
         }
-        // `echSockopt` parses (PattNG-generated configs carry it) but the
-        // core has no dialer-proxy mechanism yet, so the value is ignored
-        // and the ECH fetch, when it lands, goes direct.
+        // `echSockopt` parses (PattNG-generated configs carry it): its
+        // `dialerProxy` names the outbound the ECH config fetch goes
+        // through when `echConfigList` is a DNS URL.
         if settings
             .get("echSockopt")
             .is_some_and(|value| !value.is_object() && !value.is_null())
@@ -1800,6 +1775,16 @@ impl Parser<'_> {
             self.error(
                 format!("{settings_path}.echSockopt"),
                 "tls echSockopt must be an object",
+            );
+        }
+        if settings
+            .get("echSockopt")
+            .and_then(|sockopt| sockopt.get("dialerProxy"))
+            .is_some_and(|proxy| !proxy.is_string() && !proxy.is_null())
+        {
+            self.error(
+                format!("{settings_path}.echSockopt.dialerProxy"),
+                "tls echSockopt.dialerProxy must be a string",
             );
         }
 

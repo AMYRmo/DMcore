@@ -193,6 +193,7 @@ async fn sudoku_udp_xhttp_h3_alone_and_with_noise() {
             verify_peer_cert_by_name: Vec::new(),
             alpn: vec!["h3".to_owned()],
             ech_config_list: None,
+            ech_dialer_proxy: None,
         })
     };
     let mask = |password: &str| json!({"type":"sudoku","settings":{"password":password,"paddingMin":5,"paddingMax":25}});

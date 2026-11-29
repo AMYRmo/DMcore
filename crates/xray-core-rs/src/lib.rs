@@ -28,6 +28,7 @@ mod debug_log;
 mod dns;
 mod dns_outbound;
 mod dns_outbound_runtime;
+mod ech_fetch;
 mod fake_dns;
 mod health;
 mod http;
@@ -902,6 +903,23 @@ impl Core {
             tun_queue_options.inbound_queue_depth,
             tun_queue_options.outbound_queue_depth,
         ));
+
+        // The ECH config fetch (slice 2) resolves DNS-URL echConfigLists
+        // through the outbound `echSockopt.dialerProxy` names, or direct.
+        // The fetcher holds the base dialer (no resolver attached), so its
+        // own dials can never recurse into itself.
+        let transport_dialer = Arc::new(
+            transport_dialer
+                .as_ref()
+                .clone()
+                .with_ech_config_resolver(Arc::new(ech_fetch::EchConfigFetcher::new(
+                    Arc::clone(&outbound_router),
+                    Arc::clone(&transport_dialer),
+                    dns.bootstrap
+                        .clone()
+                        .unwrap_or_else(|| Arc::clone(&dns.destination)),
+                ))),
+        );
 
         Ok(Self {
             config,

@@ -277,6 +277,40 @@ pub struct ConfigParseError {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+/// Structural check of an ECHConfigList (RFC 9849 §4): a uint16 total
+/// length followed by that many bytes of ECHConfig structs, each
+/// `version (0xfe0d, ECH v18) + uint16 contents length + contents`.
+/// At least one entry is required. Shared by the config checker and the
+/// in-core ECH config fetcher, which validates what a DNS server returns
+/// before handing it to rustls.
+pub fn valid_ech_config_list_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() < 2 {
+        return false;
+    }
+    let total = u16::from_be_bytes([bytes[0], bytes[1]]) as usize;
+    if total != bytes.len() - 2 {
+        return false;
+    }
+    let mut rest = &bytes[2..];
+    if rest.is_empty() {
+        return false;
+    }
+    while !rest.is_empty() {
+        if rest.len() < 4 {
+            return false;
+        }
+        if u16::from_be_bytes([rest[0], rest[1]]) != 0xfe0d {
+            return false;
+        }
+        let contents_len = u16::from_be_bytes([rest[2], rest[3]]) as usize;
+        if rest.len() < 4 + contents_len {
+            return false;
+        }
+        rest = &rest[4 + contents_len..];
+    }
+    true
+}
+
 pub fn parse_xray_json(raw: &str) -> Result<ParsedConfig, ConfigParseError> {
     parse_xray_json_with_loader(raw, GeodataLoader::default())
 }

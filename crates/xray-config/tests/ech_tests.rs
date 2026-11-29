@@ -1,7 +1,7 @@
 //! `tlsSettings.echConfigList` / `echSockopt` parsing: the pinned form, the
 //! DNS-URL form, and the rejections.
 use serde_json::{json, Value};
-use xray_config::{parse_xray_json, DiagnosticSeverity};
+use xray_config::{parse_xray_json, DiagnosticSeverity, StreamSecurity, TlsSettings};
 
 /// Cloudflare's published ECHConfigList for cloudflare-ech.com, fetched
 /// 2026-11-25. The keys rotate; the parser only checks structure, so
@@ -97,6 +97,47 @@ fn non_string_ech_config_list_is_rejected() {
     let errors = tls_errors(json!({"serverName": "server.example", "echConfigList": 42}));
     assert!(
         errors.iter().any(|(path, _)| path.ends_with("echConfigList")),
+        "{errors:?}"
+    );
+}
+
+fn tls_settings_of(tls_settings: Value) -> Option<TlsSettings> {
+    let config = json!({"outbounds": [outbound(tls_settings)]}).to_string();
+    let parsed = parse_xray_json(&config).ok()?;
+    let outbound = parsed.config.outbounds.into_iter().next()?;
+    match outbound.stream.security {
+        StreamSecurity::Tls(tls) => Some(tls),
+        _ => None,
+    }
+}
+
+#[test]
+fn ech_sockopt_dialer_proxy_is_stored_in_the_model() {
+    let tls = tls_settings_of(json!({"serverName": "server.example",
+        "echConfigList": "cloudflare-ech.com+https://1.1.1.1/dns-query",
+        "echSockopt": {"dialerProxy": "proxy-out"}}))
+    .expect("config should parse");
+    assert_eq!(tls.ech_dialer_proxy.as_deref(), Some("proxy-out"));
+    assert_eq!(
+        tls.ech_config_list.as_deref(),
+        Some("cloudflare-ech.com+https://1.1.1.1/dns-query")
+    );
+}
+
+#[test]
+fn absent_ech_sockopt_means_no_dialer_proxy() {
+    let tls = tls_settings_of(json!({"serverName": "server.example", "echConfigList": CLOUDFLARE_ECH}))
+        .expect("config should parse");
+    assert_eq!(tls.ech_dialer_proxy, None);
+}
+
+#[test]
+fn non_string_ech_sockopt_dialer_proxy_is_rejected() {
+    let errors = tls_errors(json!({"serverName": "server.example",
+        "echConfigList": CLOUDFLARE_ECH,
+        "echSockopt": {"dialerProxy": 42}}));
+    assert!(
+        errors.iter().any(|(path, _)| path.ends_with("echSockopt.dialerProxy")),
         "{errors:?}"
     );
 }

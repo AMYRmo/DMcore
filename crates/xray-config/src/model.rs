@@ -2881,10 +2881,13 @@ pub struct TlsSettings {
     /// `tlsSettings.echConfigList`, verbatim: a pinned base64 ECHConfigList,
     /// or a DNS URL (`https://`, `h2c://` or `udp://`, optionally prefixed
     /// with `<domain>+`) naming where the core fetches the list. `None`
-    /// means no ECH. The list is validated structurally at parse time; the
-    /// DNS fetch itself is not implemented yet, so a URL value parses but
-    /// fails at config build with a clear error.
+    /// means no ECH. The list is validated structurally at parse time; a
+    /// URL value is fetched in-core at dial time (slice 2).
     pub ech_config_list: Option<String>,
+    /// `tlsSettings.echSockopt.dialerProxy`, verbatim: the tag of the
+    /// outbound the ECH config fetch is sent through when
+    /// `ech_config_list` is a DNS URL. `None` means the fetch goes direct.
+    pub ech_dialer_proxy: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

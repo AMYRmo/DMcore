@@ -222,6 +222,7 @@ impl HysteriaOutbound {
                     verify_peer_cert_by_name: tls.verify_peer_cert_by_name.clone(),
                     alpn: vec!["h3".into()],
                     ech_config_list: None,
+                    ech_dialer_proxy: None,
                     fingerprint: None,
                 },
                 auth: auth.clone(),

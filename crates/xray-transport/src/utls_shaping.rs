@@ -1560,6 +1560,7 @@ mod tests {
                 Vec::new()
             },
             ech_config_list: None,
+            ech_dialer_proxy: None,
             fingerprint: Some(fingerprint.to_owned()),
         };
         for _ in 0..256 {
@@ -1640,6 +1641,7 @@ mod tests {
                 verify_peer_cert_by_name: Vec::new(),
                 alpn: Vec::new(),
                 ech_config_list: None,
+                ech_dialer_proxy: None,
                 fingerprint: Some((*name).to_owned()),
             };
             match crate::tls::plain_tls_client_hello_bytes(&config) {
@@ -1830,6 +1832,7 @@ mod tests {
                     verify_peer_cert_by_name: Vec::new(),
                     alpn: alpn.into_iter().map(str::to_owned).collect(),
                     ech_config_list: None,
+                    ech_dialer_proxy: None,
                     fingerprint: Some((*name).to_owned()),
                 };
                 let mut ech_lengths = HashSet::new();

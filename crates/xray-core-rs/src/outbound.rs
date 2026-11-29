@@ -609,6 +609,7 @@ impl DnsOutbound {
                     verify_peer_cert_by_name: verify_peer_cert_by_name.clone(),
                     alpn: alpn.clone(),
                     ech_config_list: None,
+                    ech_dialer_proxy: None,
                     fingerprint: fingerprint.clone(),
                 }))
             }
@@ -1393,7 +1394,7 @@ impl ResolvedTcpConnector for OutboundProxyTcpConnector {
     }
 }
 
-fn prepare_outbound_proxy_dialer<'a>(
+pub(crate) fn prepare_outbound_proxy_dialer<'a>(
     proxy: &'a TcpOutbound,
     dns_resolver: &'a dyn DnsResolver,
     transport_dialer: &'a TransportDialer,
@@ -4428,6 +4429,7 @@ fn dns_tcp_connector(stream: &StreamSettings) -> Result<DnsTcpConnector, CoreErr
                     verify_peer_cert_by_name: tls.verify_peer_cert_by_name.clone(),
                     alpn: tls.alpn.clone(),
                     ech_config_list: tls.ech_config_list.clone(),
+                    ech_dialer_proxy: None,
                     fingerprint: tls.fingerprint.clone(),
                 }),
             )),
@@ -5859,6 +5861,7 @@ mod tests {
                     verify_peer_cert_by_name: vec!["resolver-cert.example".to_owned()],
                     alpn: Vec::new(),
                     ech_config_list: None,
+                    ech_dialer_proxy: None,
                 }),
                 quic_params: None,
                 tcp_fragment: None,
@@ -5893,6 +5896,7 @@ mod tests {
                 verify_peer_cert_by_name: vec!["resolver-cert.example".to_owned()],
                 alpn: Vec::new(),
                 ech_config_list: None,
+                ech_dialer_proxy: None,
                 fingerprint: None,
             })
         );
@@ -5912,6 +5916,7 @@ mod tests {
                         verify_peer_cert_by_name: vec!["dynamic-cert.example".to_owned()],
                         alpn: Vec::new(),
                         ech_config_list: None,
+                        ech_dialer_proxy: None,
                     }),
                     quic_params: None,
                     tcp_fragment: None,
@@ -5941,6 +5946,7 @@ mod tests {
                     verify_peer_cert_by_name: vec!["dynamic-cert.example".to_owned()],
                     alpn: Vec::new(),
                     ech_config_list: None,
+                    ech_dialer_proxy: None,
                     fingerprint: None,
                 })
             );
@@ -5960,6 +5966,7 @@ mod tests {
                 verify_peer_cert_by_name: vec!["cert.example".to_owned()],
                 alpn: vec!["http/1.1".to_owned()],
                 ech_config_list: None,
+                ech_dialer_proxy: None,
             }),
             quic_params: None,
             tcp_fragment: None,
@@ -6004,6 +6011,7 @@ mod tests {
                     verify_peer_cert_by_name: vec!["cert.example".to_owned()],
                     alpn: vec!["h2".to_owned()],
                     ech_config_list: None,
+                    ech_dialer_proxy: None,
                 }),
                 quic_params: None,
                 tcp_fragment: None,
@@ -6034,6 +6042,7 @@ mod tests {
                 verify_peer_cert_by_name: vec!["cert.example".to_owned()],
                 alpn: vec!["h2".to_owned()],
                 ech_config_list: None,
+                ech_dialer_proxy: None,
                 fingerprint: Some("firefox".to_owned()),
             })
         );
@@ -6066,6 +6075,7 @@ mod tests {
                 allow_insecure: false,
                 alpn: vec!["h2".to_owned()],
                 ech_config_list: None,
+                ech_dialer_proxy: None,
             });
 
             let built = build_vless_tcp_outbound(&outbound).expect("build pinned VLESS TLS");
@@ -6078,6 +6088,7 @@ mod tests {
                     verify_peer_cert_by_name: vec!["cert.example".to_owned()],
                     alpn: vec!["h2".to_owned()],
                     ech_config_list: None,
+                    ech_dialer_proxy: None,
                     fingerprint: Some("unsafe".to_owned()),
                 })
             );
@@ -6285,6 +6296,7 @@ mod tests {
                     verify_peer_cert_by_name: Vec::new(),
                     alpn: Vec::new(),
                     ech_config_list: None,
+                    ech_dialer_proxy: None,
                 }),
                 quic_params: None,
                 tcp_fragment: None,
@@ -8792,6 +8804,7 @@ mod tests {
             verify_peer_cert_by_name: Vec::new(),
             alpn: alpn.iter().map(|protocol| (*protocol).to_owned()).collect(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
         })
     }
 
@@ -9429,6 +9442,7 @@ mod tests {
                     verify_peer_cert_by_name: Vec::new(),
                     alpn: Vec::new(),
                     ech_config_list: None,
+                    ech_dialer_proxy: None,
                 }),
                 (None, true) => StreamSecurity::Reality(reality_settings()),
                 (None, false) => StreamSecurity::None,
@@ -9477,6 +9491,7 @@ mod tests {
                 verify_peer_cert_by_name: Vec::new(),
                 alpn: Vec::new(),
                 ech_config_list: None,
+                ech_dialer_proxy: None,
             }),
             TargetAddr::Domain("dest.example.com".to_owned()),
         );
@@ -9658,6 +9673,7 @@ mod tests {
                     verify_peer_cert_by_name: Vec::new(),
                     alpn: Vec::new(),
                     ech_config_list: None,
+                    ech_dialer_proxy: None,
                 }),
                 TargetAddr::Domain("dest.example.com".to_owned()),
                 "streamSettings.tlsSettings.serverName",
@@ -9672,6 +9688,7 @@ mod tests {
                     verify_peer_cert_by_name: Vec::new(),
                     alpn: Vec::new(),
                     ech_config_list: None,
+                    ech_dialer_proxy: None,
                 }),
                 TargetAddr::Domain("例え.jp".to_owned()),
                 "settings.vnext[0].address",
@@ -9778,6 +9795,7 @@ mod tests {
                         verify_peer_cert_by_name: Vec::new(),
                         alpn: Vec::new(),
                         ech_config_list: None,
+                        ech_dialer_proxy: None,
                     }),
                     TargetAddr::Domain("dest.example.com".to_owned()),
                 ),
@@ -10808,6 +10826,7 @@ mod tests {
                 verify_peer_cert_by_name: Vec::new(),
                 alpn: Vec::new(),
                 ech_config_list: None,
+                ech_dialer_proxy: None,
                 fingerprint: Some("chrome".to_owned()),
             }),
             &TransportLayer::WebSocket(WebSocketConfig {
@@ -10923,6 +10942,7 @@ mod tests {
                 verify_peer_cert_by_name: Vec::new(),
                 alpn: Vec::new(),
                 ech_config_list: None,
+                ech_dialer_proxy: None,
                 fingerprint: Some("chrome".to_owned()),
             }),
             &TransportLayer::Raw,

@@ -107,6 +107,7 @@ async fn tls_and_reality_start_after_the_handshake() {
             verify_peer_cert_by_name: vec![],
             alpn: vec![],
             ech_config_list: None,
+            ech_dialer_proxy: None,
             fingerprint: None,
         }),
         ConnectorConfig::Reality(RealityClientConfig {

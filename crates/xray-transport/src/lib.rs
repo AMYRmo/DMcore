@@ -60,11 +60,12 @@ mod utls_tls;
 
 pub use dialer::TransportDialer;
 pub use dns::{
-    dns_response_matches_query, exchange_dns_https_h2, exchange_dns_quic_candidates,
-    select_name_server_indices, CachingDnsResolver, CompiledNameServerPolicies,
-    ConfiguredDnsResolver, DnsLookup, DnsQueryDispatch, DnsQueryMetadata, DnsQueryStrategy,
-    DnsQueryTransport, DnsQueryTransportKind, DnsResolver, NameServer, NameServerPolicy,
-    NameServerTransport, SystemDnsResolver, SystemRouteDnsResolver,
+    build_dns_query, dns_response_matches_query, exchange_dns_https_h2, exchange_dns_quic_candidates,
+    parse_dns_https_response, select_name_server_indices, CachingDnsResolver,
+    CompiledNameServerPolicies, ConfiguredDnsResolver, DnsLookup, DnsQueryDispatch,
+    DnsQueryMetadata, DnsQueryStrategy, DnsQueryTransport, DnsQueryTransportKind, DnsRecordType,
+    DnsResolver, NameServer, NameServerPolicy, NameServerTransport, SystemDnsResolver,
+    SystemRouteDnsResolver,
 };
 pub use happy_eyeballs::{connect_tcp_dual_stack, connect_tcp_happy_eyeballs, HappyEyeballsConfig};
 pub use memory_class::{memory_class, set_memory_class, MemoryClass};
@@ -119,6 +120,11 @@ pub struct TlsClientConfig {
     /// `tlsSettings.echConfigList`, verbatim: a pinned base64 ECHConfigList,
     /// or a DNS URL for slice 2. `None` means no ECH.
     pub ech_config_list: Option<String>,
+    /// `tlsSettings.echSockopt.dialerProxy`: the tag of the outbound the
+    /// ECH config fetch is sent through when `ech_config_list` is a DNS
+    /// URL. `None` means the fetch goes direct. It never reaches rustls:
+    /// it only selects the dialer the fetch uses.
+    pub ech_dialer_proxy: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -384,6 +390,24 @@ pub trait ResolvedTcpConnector: Send + Sync {
         candidates: &[SocketAddr],
         happy_eyeballs: Option<&HappyEyeballsConfig>,
     ) -> Result<BoxedTransportStream, TransportError>;
+}
+
+/// Resolves a DNS-URL `tlsSettings.echConfigList` to the pinned base64
+/// ECHConfigList the TLS config build needs, fetching it through the
+/// outbound `dialer_proxy` names (`None` fetches direct).
+///
+/// The core implements this with its outbound router; the transport only
+/// calls it, so the transport never learns about outbounds. The
+/// implementation must never route the fetch through a dialer that carries
+/// this resolver (that would recurse): it dials through the base dialer,
+/// and its DoH TLS never carries an ECH config of its own.
+#[async_trait]
+pub trait EchConfigResolver: Send + Sync {
+    async fn resolve(
+        &self,
+        list: &str,
+        dialer_proxy: Option<&str>,
+    ) -> Result<String, TransportError>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

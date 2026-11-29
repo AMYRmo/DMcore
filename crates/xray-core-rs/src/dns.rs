@@ -124,8 +124,10 @@ impl RoutedDnsQueryTransport {
         }
     }
 
-    #[cfg(test)]
-    fn with_tls_connector(mut self, tls_connector: Arc<TlsConnector>) -> Self {
+    /// The TLS connector the DoH/DoT exchanges verify with. The ECH fetcher
+    /// sets it to the dialer's connector, so a fetch trusts the same roots
+    /// as the dialer carrying it, instead of a second system connector.
+    pub(crate) fn with_tls_connector(mut self, tls_connector: Arc<TlsConnector>) -> Self {
         self.tls_connector = Ok(tls_connector);
         self
     }
@@ -533,6 +535,7 @@ pub(crate) fn dns_tls_client_config(server: &NameServer) -> TlsClientConfig {
         verify_peer_cert_by_name: Vec::new(),
         alpn: Vec::new(),
         ech_config_list: None,
+        ech_dialer_proxy: None,
         fingerprint: None,
     }
 }
@@ -2465,6 +2468,7 @@ mod tests {
                     verify_peer_cert_by_name: Vec::new(),
                     alpn: Vec::new(),
                     ech_config_list: None,
+                    ech_dialer_proxy: None,
                 }),
                 quic_params: None,
                 tcp_fragment: None,
@@ -2535,6 +2539,7 @@ mod tests {
                     verify_peer_cert_by_name: Vec::new(),
                     alpn: Vec::new(),
                     ech_config_list: None,
+                    ech_dialer_proxy: None,
                 }),
                 quic_params: None,
                 tcp_fragment: None,
@@ -2656,6 +2661,7 @@ mod tests {
                     verify_peer_cert_by_name: Vec::new(),
                     alpn: Vec::new(),
                     ech_config_list: None,
+                    ech_dialer_proxy: None,
                 }),
                 quic_params: None,
                 tcp_fragment: None,
@@ -2735,6 +2741,7 @@ mod tests {
                     verify_peer_cert_by_name: Vec::new(),
                     alpn: Vec::new(),
                     ech_config_list: None,
+                    ech_dialer_proxy: None,
                 }),
                 quic_params: None,
                 tcp_fragment: None,

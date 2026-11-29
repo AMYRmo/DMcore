@@ -2484,16 +2484,20 @@ struct ConfiguredDnsAddresses {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DnsRecordType {
+pub enum DnsRecordType {
     A,
     Aaaa,
+    /// HTTPS (SVCB) records, type 65 (RFC 9460). The A/AAAA resolver
+    /// never queries these; the ECH config fetch does.
+    Https,
 }
 
 impl DnsRecordType {
-    fn code(self) -> u16 {
+    pub fn code(self) -> u16 {
         match self {
             Self::A => 1,
             Self::Aaaa => 28,
+            Self::Https => 65,
         }
     }
 }
@@ -2663,6 +2667,7 @@ fn dns_tls_client_config(server: &NameServer) -> TlsClientConfig {
         verify_peer_cert_by_name: Vec::new(),
         alpn: Vec::new(),
         ech_config_list: None,
+        ech_dialer_proxy: None,
         fingerprint: None,
     }
 }
@@ -2731,7 +2736,10 @@ async fn query_udp_dns_server(
     }
 }
 
-fn build_dns_query(
+/// Builds a DNS query for `domain` and `record_type`, with an optional
+/// EDNS(0) record. The in-core ECH config fetcher builds its HTTPS-record
+/// queries with this instead of duplicating the wire codec.
+pub fn build_dns_query(
     domain: &str,
     record_type: DnsRecordType,
     edns: Option<&[u8]>,
@@ -3092,6 +3100,182 @@ fn resolve_parsed_dns_answers(
     ))
 }
 
+/// Parses a DNS response to an HTTPS-record (type 65, RFC 9460) query and
+/// returns the `ech` SvcParam of the matching record, with its TTL.
+///
+/// The query name is followed through CNAME chains (up to
+/// [`MAX_DNS_ALIAS_DEPTH`]); an HTTPS record in AliasMode (priority 0)
+/// carries no parameters and is skipped. The `ech` value is the base64
+/// ECHConfigList (RFC 9460 §8); the returned bytes are the decoded list,
+/// not the base64 text. `Ok(None)` means the response carried no usable
+/// HTTPS record (NoData). A malformed packet, a mismatched question or an
+/// error RCODE is an `Err`, so the caller can fail the fetch closed or
+/// serve a stale config.
+pub fn parse_dns_https_response(
+    query: &[u8],
+    packet: &[u8],
+) -> io::Result<Option<(Vec<u8>, Duration)>> {
+    if packet.len() < 12 || query.len() < 2 || packet[0..2] != query[0..2] {
+        return Err(invalid_dns_response(
+            "DNS response header or transaction ID does not match",
+        ));
+    }
+
+    let flags = read_u16(packet, 2)?;
+    if flags & 0x8000 == 0 {
+        return Err(invalid_dns_response("DNS packet is not a response"));
+    }
+
+    let (expected_question, expected_type, expected_class) = parse_dns_question(query)?;
+    if expected_type != DnsRecordType::Https.code() || expected_class != 1 {
+        return Err(invalid_dns_response(
+            "DNS query type or class is invalid",
+        ));
+    }
+
+    let question_count = read_u16(packet, 4)?;
+    if question_count != 1 {
+        return Err(invalid_dns_response(
+            "DNS response must repeat exactly one question",
+        ));
+    }
+    let answer_count = read_u16(packet, 6)?;
+    let mut offset = 12;
+
+    let (response_question, response_type, response_class) =
+        read_dns_question(packet, &mut offset)?;
+    if response_question != expected_question
+        || response_type != expected_type
+        || response_class != expected_class
+    {
+        return Err(invalid_dns_response(
+            "DNS response question does not match",
+        ));
+    }
+
+    match flags & 0x000F {
+        0 => {}
+        3 => {
+            return Err(invalid_dns_response(
+                "DNS server reports that the name does not exist",
+            ));
+        }
+        _ => {
+            return Err(invalid_dns_response(
+                "DNS server returned an error response code",
+            ));
+        }
+    }
+
+    if flags & 0x0200 != 0 {
+        return Err(invalid_dns_response("DNS response is truncated"));
+    }
+
+    let mut cnames: Vec<(String, String, Duration)> = Vec::new();
+    let mut https: Vec<(String, Vec<u8>, Duration)> = Vec::new();
+    for _ in 0..answer_count {
+        let owner_name = read_dns_name(packet, &mut offset)?;
+        let record_type = read_u16(packet, offset)?;
+        let record_class = read_u16(packet, offset + 2)?;
+        let ttl = Duration::from_secs(u64::from(read_u32(packet, offset + 4)?.max(1)));
+        let data_len = usize::from(read_u16(packet, offset + 8)?);
+        offset = offset
+            .checked_add(10)
+            .ok_or_else(|| invalid_dns_response("dns answer overflow"))?;
+        let data_end = offset
+            .checked_add(data_len)
+            .ok_or_else(|| invalid_dns_response("dns rdata overflow"))?;
+        if data_end > packet.len() {
+            return Err(invalid_dns_response("truncated dns rdata"));
+        }
+
+        if record_class == 1 && record_type == 5 {
+            let mut cname_offset = offset;
+            let alias = read_dns_name_limited(packet, &mut cname_offset, data_end)?;
+            if cname_offset != data_end {
+                return Err(invalid_dns_response("dns cname rdata length mismatch"));
+            }
+            cnames.push((owner_name, alias, ttl));
+        } else if record_class == 1 && record_type == DnsRecordType::Https.code() {
+            if let Some(ech) = parse_svcb_ech(packet, offset, data_end)? {
+                https.push((owner_name, ech, ttl));
+            }
+        }
+
+        offset = data_end;
+    }
+
+    let mut current_name = expected_question;
+    let mut followed_ttl: Option<Duration> = None;
+    for _ in 0..=MAX_DNS_ALIAS_DEPTH {
+        if let Some((_, ech, ttl)) = https
+            .iter()
+            .find(|(owner, _, _)| owner.eq_ignore_ascii_case(&current_name))
+        {
+            let ttl = followed_ttl.map_or(*ttl, |followed| followed.min(*ttl));
+            return Ok(Some((ech.clone(), ttl)));
+        }
+        let Some((_, alias, ttl)) = cnames
+            .iter()
+            .find(|(owner, _, _)| owner.eq_ignore_ascii_case(&current_name))
+        else {
+            return Ok(None);
+        };
+        followed_ttl = Some(followed_ttl.map_or(*ttl, |followed| followed.min(*ttl)));
+        current_name = alias.clone();
+    }
+
+    Err(invalid_dns_response(
+        "DNS CNAME chain exceeds the depth limit",
+    ))
+}
+
+/// Decodes one SVCB RDATA (RFC 9460 §2.2): priority, target name, then
+/// SvcParams. Returns the `ech` param (key 5) as decoded ECHConfigList
+/// bytes, or `None` when the record is AliasMode (priority 0) or carries
+/// no `ech` param. Malformed RDATA is an error.
+fn parse_svcb_ech(packet: &[u8], offset: usize, data_end: usize) -> io::Result<Option<Vec<u8>>> {
+    let mut cursor = offset;
+    if data_end - cursor < 2 {
+        return Err(invalid_dns_response("DNS SVCB record is too short"));
+    }
+    let priority = read_u16(packet, cursor)?;
+    cursor += 2;
+    let _target = read_dns_name_limited(packet, &mut cursor, data_end)?;
+    if priority == 0 {
+        return Ok(None);
+    }
+    let mut ech: Option<Vec<u8>> = None;
+    while cursor < data_end {
+        if data_end - cursor < 4 {
+            return Err(invalid_dns_response("DNS SVCB parameter is truncated"));
+        }
+        let key = read_u16(packet, cursor)?;
+        let len = usize::from(read_u16(packet, cursor + 2)?);
+        cursor += 4;
+        let value_end = cursor
+            .checked_add(len)
+            .ok_or_else(|| invalid_dns_response("DNS SVCB parameter overflows record"))?;
+        if value_end > data_end {
+            return Err(invalid_dns_response("DNS SVCB parameter overflows record"));
+        }
+        if key == 5 {
+            // `ech`: the base64 ECHConfigList (RFC 9460 §8).
+            let text = std::str::from_utf8(&packet[cursor..value_end])
+                .map_err(|_| invalid_dns_response("DNS SVCB ech parameter is not valid UTF-8"))?;
+            use base64::Engine as _;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(text)
+                .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(text))
+                .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(text))
+                .map_err(|_| invalid_dns_response("DNS SVCB ech parameter is not valid base64"))?;
+            ech = Some(bytes);
+        }
+        cursor = value_end;
+    }
+    Ok(ech)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ParsedDnsResponse {
     Answer(ConfiguredDnsAnswer),
@@ -3237,12 +3421,12 @@ mod tests {
     use super::{
         build_dns_query_with_id, edns_opt_record, exchange_direct_https_candidates,
         exchange_direct_tls_candidates, exchange_dns_https_h2, exchange_dns_quic_candidates,
-        parse_dns_response, query_udp_dns_server, select_name_server_indices, CachingDnsResolver,
-        CompiledNameServerPolicies, ConfiguredDnsAddresses, ConfiguredDnsAnswer,
-        ConfiguredDnsResolver, DnsHostTarget, DnsLookup, DnsQueryDispatch, DnsQueryMetadata,
-        DnsQueryStrategy, DnsQueryTransport, DnsQueryTransportKind, DnsRecordType, DnsResolver,
-        NameServer, NameServerPolicy, NameServerTransport, SystemRouteDnsResolver,
-        DNS_CACHE_MAX_ENTRIES,
+        parse_dns_https_response, parse_dns_response, query_udp_dns_server,
+        select_name_server_indices, CachingDnsResolver, CompiledNameServerPolicies,
+        ConfiguredDnsAddresses, ConfiguredDnsAnswer, ConfiguredDnsResolver, DnsHostTarget,
+        DnsLookup, DnsQueryDispatch, DnsQueryMetadata, DnsQueryStrategy, DnsQueryTransport,
+        DnsQueryTransportKind, DnsRecordType, DnsResolver, NameServer, NameServerPolicy,
+        NameServerTransport, SystemRouteDnsResolver, DNS_CACHE_MAX_ENTRIES,
     };
     use crate::{
         RouteFamilies, RouteProbe, SocketHandle, SocketProtector, TlsConnector, TransportError,
@@ -3296,6 +3480,131 @@ mod tests {
             .expect("valid query should encode");
 
         assert_eq!(&query[..2], &0xA17E_u16.to_be_bytes());
+    }
+
+    /// Cloudflare's published ECHConfigList for cloudflare-ech.com, fetched
+    /// 2026-11-25. The keys rotate; the parser only checks structure, so
+    /// rotation cannot break this test.
+    const CLOUDFLARE_ECH: &str = "AEX+DQBBlAAgACAeUKbX0efnz7S4ardHYPaRON3+4GB2UJ6iBY4xKZo6fAAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA=";
+
+    fn decode_test_ech() -> Vec<u8> {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .decode(CLOUDFLARE_ECH)
+            .expect("test ECH list should decode")
+    }
+
+    fn build_test_svcb_rdata(priority: u16, ech_base64: Option<&str>) -> Vec<u8> {
+        let mut rdata = Vec::new();
+        rdata.extend_from_slice(&priority.to_be_bytes());
+        rdata.push(0);
+        if let Some(ech) = ech_base64 {
+            rdata.extend_from_slice(&5_u16.to_be_bytes());
+            rdata.extend_from_slice(&(ech.len() as u16).to_be_bytes());
+            rdata.extend_from_slice(ech.as_bytes());
+        }
+        rdata
+    }
+
+    fn build_test_cname_and_https_response(
+        query: &[u8],
+        alias: &str,
+        ech_rdata: &[u8],
+        ttl: u32,
+    ) -> Vec<u8> {
+        let encoded_alias = encode_test_dns_name(alias);
+        let mut response = Vec::with_capacity(query.len() + encoded_alias.len() * 2 + 42);
+        response.extend_from_slice(&query[..2]);
+        response.extend_from_slice(&0x8180_u16.to_be_bytes());
+        response.extend_from_slice(&1_u16.to_be_bytes());
+        response.extend_from_slice(&2_u16.to_be_bytes());
+        response.extend_from_slice(&0_u16.to_be_bytes());
+        response.extend_from_slice(&0_u16.to_be_bytes());
+        response.extend_from_slice(&query[12..]);
+        response.extend_from_slice(&0xC00C_u16.to_be_bytes());
+        response.extend_from_slice(&5_u16.to_be_bytes());
+        response.extend_from_slice(&1_u16.to_be_bytes());
+        response.extend_from_slice(&ttl.to_be_bytes());
+        response.extend_from_slice(&(encoded_alias.len() as u16).to_be_bytes());
+        response.extend_from_slice(&encoded_alias);
+        response.extend_from_slice(&encoded_alias);
+        response.extend_from_slice(&65_u16.to_be_bytes());
+        response.extend_from_slice(&1_u16.to_be_bytes());
+        response.extend_from_slice(&ttl.to_be_bytes());
+        response.extend_from_slice(&(ech_rdata.len() as u16).to_be_bytes());
+        response.extend_from_slice(ech_rdata);
+        response
+    }
+
+    #[test]
+    fn build_dns_query_encodes_https_record_type() {
+        let query = build_dns_query_with_id("cloudflare-ech.com", DnsRecordType::Https, 0xE001, None)
+            .expect("valid query should encode");
+        assert_eq!(&query[..2], &0xE001_u16.to_be_bytes());
+        assert_eq!(query[query.len() - 4..], [0, 65, 0, 1]);
+    }
+
+    #[test]
+    fn parse_dns_https_response_extracts_ech() {
+        let query =
+            build_dns_query_with_id("cloudflare-ech.com", DnsRecordType::Https, 0xE002, None)
+                .expect("valid query should encode");
+        let rdata = build_test_svcb_rdata(1, Some(CLOUDFLARE_ECH));
+        let response = build_test_address_response(&query, &[(65, 300, rdata)]);
+        let (bytes, ttl) = parse_dns_https_response(&query, &response)
+            .expect("valid response should parse")
+            .expect("ech should be present");
+        assert_eq!(bytes, decode_test_ech());
+        assert_eq!(ttl, Duration::from_secs(300));
+    }
+
+    #[test]
+    fn parse_dns_https_response_returns_none_without_ech() {
+        let query =
+            build_dns_query_with_id("cloudflare-ech.com", DnsRecordType::Https, 0xE003, None)
+                .expect("valid query should encode");
+        // AliasMode (priority 0) carries no parameters.
+        let rdata = build_test_svcb_rdata(0, None);
+        let response = build_test_address_response(&query, &[(65, 300, rdata)]);
+        assert!(parse_dns_https_response(&query, &response)
+            .expect("valid response should parse")
+            .is_none());
+        // ServiceMode without an ech param.
+        let rdata = build_test_svcb_rdata(1, None);
+        let response = build_test_address_response(&query, &[(65, 300, rdata)]);
+        assert!(parse_dns_https_response(&query, &response)
+            .expect("valid response should parse")
+            .is_none());
+    }
+
+    #[test]
+    fn parse_dns_https_response_rejects_malformed_svcb() {
+        let query =
+            build_dns_query_with_id("cloudflare-ech.com", DnsRecordType::Https, 0xE004, None)
+                .expect("valid query should encode");
+        // A parameter header that claims more bytes than the record holds.
+        let mut rdata = build_test_svcb_rdata(1, Some(CLOUDFLARE_ECH));
+        rdata.truncate(rdata.len() - 3);
+        let response = build_test_address_response(&query, &[(65, 300, rdata)]);
+        assert!(parse_dns_https_response(&query, &response).is_err());
+        // An ech param that is not base64.
+        let rdata = build_test_svcb_rdata(1, Some("!!!not-base64!!!"));
+        let response = build_test_address_response(&query, &[(65, 300, rdata)]);
+        assert!(parse_dns_https_response(&query, &response).is_err());
+    }
+
+    #[test]
+    fn parse_dns_https_response_follows_cname_to_https() {
+        let query = build_dns_query_with_id("ech.example", DnsRecordType::Https, 0xE005, None)
+            .expect("valid query should encode");
+        let rdata = build_test_svcb_rdata(1, Some(CLOUDFLARE_ECH));
+        let response =
+            build_test_cname_and_https_response(&query, "cloudflare-ech.com", &rdata, 300);
+        let (bytes, ttl) = parse_dns_https_response(&query, &response)
+            .expect("valid response should parse")
+            .expect("ech should be present");
+        assert_eq!(bytes, decode_test_ech());
+        assert_eq!(ttl, Duration::from_secs(300));
     }
 
     /// Queries packed by Go's `dnsmessage` with the OPT record Xray-core
