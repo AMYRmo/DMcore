@@ -34,7 +34,7 @@ impl Drop for Directory {
 }
 
 fn run(args: &[&str], input: &str, cwd: &Directory) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_xray-rust"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_dmcore"))
         .args(args)
         .current_dir(&cwd.0)
         // Both would fail startup. Config tooling must never enter that path.
