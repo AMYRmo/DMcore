@@ -27,7 +27,7 @@ pub(crate) enum ProbeStatusPolicy {
     /// the request. Used by the observatory.
     AnyResponse,
     /// Only `2xx`/`3xx`. The startup probe and the on-demand
-    /// `Core::probe_outbound_url` are xray-rust APIs with no Go counterpart;
+    /// `Core::probe_outbound_url` are DMcore APIs with no Go counterpart;
     /// their documented FFI contract reports other statuses as `HttpStatus`,
     /// and nothing about the status check is visible on the wire.
     Success,
