@@ -664,10 +664,14 @@ mod tests {
     }
 
     fn create_two_tuns_with_keepalive(persistent_keepalive: Option<u16>) -> (Tunn, Tunn) {
-        let my_secret_key = x25519_dalek::StaticSecret::random_from_rng(&mut x25519_dalek::rand_core::UnwrapErr(getrandom::SysRng));
+        let my_secret_key = x25519_dalek::StaticSecret::random_from_rng(
+            &mut x25519_dalek::rand_core::UnwrapErr(getrandom::SysRng),
+        );
         let my_public_key = x25519_dalek::PublicKey::from(&my_secret_key);
 
-        let their_secret_key = x25519_dalek::StaticSecret::random_from_rng(&mut x25519_dalek::rand_core::UnwrapErr(getrandom::SysRng));
+        let their_secret_key = x25519_dalek::StaticSecret::random_from_rng(
+            &mut x25519_dalek::rand_core::UnwrapErr(getrandom::SysRng),
+        );
         let their_public_key = x25519_dalek::PublicKey::from(&their_secret_key);
 
         let rate_limiter = Arc::new(RateLimiter::new(&my_public_key, HANDSHAKE_RATE_LIMIT));
@@ -1150,9 +1154,13 @@ mod tests {
 
         MockClock::set_time(Duration::ZERO);
 
-        let my_secret_key = x25519_dalek::StaticSecret::random_from_rng(&mut x25519_dalek::rand_core::UnwrapErr(getrandom::SysRng));
+        let my_secret_key = x25519_dalek::StaticSecret::random_from_rng(
+            &mut x25519_dalek::rand_core::UnwrapErr(getrandom::SysRng),
+        );
         let my_public_key = x25519_dalek::PublicKey::from(&my_secret_key);
-        let their_secret_key = x25519_dalek::StaticSecret::random_from_rng(&mut x25519_dalek::rand_core::UnwrapErr(getrandom::SysRng));
+        let their_secret_key = x25519_dalek::StaticSecret::random_from_rng(
+            &mut x25519_dalek::rand_core::UnwrapErr(getrandom::SysRng),
+        );
         let their_public_key = x25519_dalek::PublicKey::from(&their_secret_key);
 
         let rate_limiter = Arc::new(RateLimiter::new(&my_public_key, HANDSHAKE_RATE_LIMIT));
