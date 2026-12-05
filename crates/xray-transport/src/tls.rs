@@ -1012,14 +1012,13 @@ fn build_client_config(
                 profile,
                 &mut client_config.cert_decompressors,
             );
-            client_config.client_hello_customizer = Some(Arc::new(
-                crate::utls_tls::UtlsClientHelloCustomizer::new(
+            client_config.client_hello_customizer =
+                Some(Arc::new(crate::utls_tls::UtlsClientHelloCustomizer::new(
                     profile,
                     &config.alpn,
                     alpn_policy,
                     ech.is_some(),
-                ),
-            ));
+                )));
             client_config
         }
         None => {
@@ -1544,7 +1543,9 @@ mod http3_tests {
     }
 
     fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-        haystack.windows(needle.len()).any(|window| window == needle)
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
     }
 
     #[test]
@@ -1595,8 +1596,8 @@ mod http3_tests {
 
     #[test]
     fn ech_rejects_tls12_fingerprint() {
-        let error = plain_tls_client_hello_bytes(&ech_config("android", CLOUDFLARE_ECH))
-            .unwrap_err();
+        let error =
+            plain_tls_client_hello_bytes(&ech_config("android", CLOUDFLARE_ECH)).unwrap_err();
         assert!(
             error.to_string().contains("TLS 1.3"),
             "unexpected error: {error}"
