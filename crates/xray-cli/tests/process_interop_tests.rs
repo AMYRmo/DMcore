@@ -18,7 +18,7 @@ const REALITY_SHORT_ID_HEX: &str = "0123456789abcdef";
 const REALITY_SERVER_WARMUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[tokio::test]
-#[ignore = "requires local Go toolchain, Xray-core checkout, xray-rust binary, and loopback process execution"]
+#[ignore = "requires local Go toolchain, Xray-core checkout, DMcore binary, and loopback process execution"]
 async fn xray_rust_process_reaches_echo_server_through_local_xray_vless_tcp() {
     timeout(
         Duration::from_secs(120),
@@ -29,7 +29,7 @@ async fn xray_rust_process_reaches_echo_server_through_local_xray_vless_tcp() {
 }
 
 #[tokio::test]
-#[ignore = "requires local Go toolchain, Xray-core checkout, xray-rust binary, and loopback process execution"]
+#[ignore = "requires local Go toolchain, Xray-core checkout, DMcore binary, and loopback process execution"]
 async fn xray_rust_process_reaches_echo_server_through_local_xray_vless_reality_vision() {
     timeout(
         Duration::from_secs(120),
@@ -77,17 +77,17 @@ async fn run_xray_rust_process_interop(security: XrayInboundSecurity) {
         warm_up_reality_server_with_xray_rust_process(&xray).await;
     }
     let (echo_addr, echo_handle) = spawn_echo_server().await;
-    let client_temp_dir = create_temp_dir("xray-rust-cli-process-interop");
+    let client_temp_dir = create_temp_dir("DMcore-cli-process-interop");
     let client_config_path = client_temp_dir.path.join("client.json");
     write_xray_rust_client_config(&client_config_path, xray.addr, security);
     let (xray_rust, socks_addr) = start_xray_rust_process(client_temp_dir, &client_config_path)
         .await
-        .expect("start xray-rust process");
+        .expect("start DMcore process");
 
     let mut client = timeout(Duration::from_secs(5), TcpStream::connect(socks_addr))
         .await
-        .expect("connect xray-rust socks timeout")
-        .expect("connect xray-rust socks");
+        .expect("connect DMcore socks timeout")
+        .expect("connect DMcore socks");
     timeout(
         Duration::from_secs(5),
         socks5_connect(&mut client, echo_addr),
@@ -95,7 +95,7 @@ async fn run_xray_rust_process_interop(security: XrayInboundSecurity) {
     .await
     .expect("socks connect timeout");
 
-    let payload = b"hello xray-rust process interop";
+    let payload = b"hello DMcore process interop";
     timeout(Duration::from_secs(5), client.write_all(payload))
         .await
         .expect("write payload timeout")
@@ -124,17 +124,17 @@ async fn run_xray_rust_process_interop(security: XrayInboundSecurity) {
 
 async fn run_xray_rust_process_freedom_interop() {
     let (echo_addr, echo_handle) = spawn_echo_server().await;
-    let client_temp_dir = create_temp_dir("xray-rust-cli-freedom-process-interop");
+    let client_temp_dir = create_temp_dir("DMcore-cli-freedom-process-interop");
     let client_config_path = client_temp_dir.path.join("client.json");
     write_xray_rust_freedom_client_config(&client_config_path);
     let (xray_rust, socks_addr) = start_xray_rust_process(client_temp_dir, &client_config_path)
         .await
-        .expect("start xray-rust process");
+        .expect("start DMcore process");
 
     let mut client = timeout(Duration::from_secs(5), TcpStream::connect(socks_addr))
         .await
-        .expect("connect xray-rust socks timeout")
-        .expect("connect xray-rust socks");
+        .expect("connect DMcore socks timeout")
+        .expect("connect DMcore socks");
     timeout(
         Duration::from_secs(5),
         socks5_connect(&mut client, echo_addr),
@@ -142,7 +142,7 @@ async fn run_xray_rust_process_freedom_interop() {
     .await
     .expect("socks connect timeout");
 
-    let payload = b"hello xray-rust freedom process";
+    let payload = b"hello DMcore freedom process";
     timeout(Duration::from_secs(5), client.write_all(payload))
         .await
         .expect("write payload timeout")
@@ -169,23 +169,23 @@ async fn run_xray_rust_process_freedom_interop() {
 
 async fn run_xray_rust_process_http_freedom_interop() {
     let (echo_addr, echo_handle) = spawn_echo_server().await;
-    let client_temp_dir = create_temp_dir("xray-rust-cli-http-freedom-process-interop");
+    let client_temp_dir = create_temp_dir("DMcore-cli-http-freedom-process-interop");
     let client_config_path = client_temp_dir.path.join("client.json");
     write_xray_rust_http_freedom_client_config(&client_config_path);
     let (xray_rust, http_addr) =
         start_xray_rust_process_for_inbound(client_temp_dir, &client_config_path, "http-in")
             .await
-            .expect("start xray-rust process");
+            .expect("start DMcore process");
 
     let mut client = timeout(Duration::from_secs(5), TcpStream::connect(http_addr))
         .await
-        .expect("connect xray-rust http timeout")
-        .expect("connect xray-rust http");
+        .expect("connect DMcore http timeout")
+        .expect("connect DMcore http");
     timeout(Duration::from_secs(5), http_connect(&mut client, echo_addr))
         .await
         .expect("http connect timeout");
 
-    let payload = b"hello xray-rust http freedom process";
+    let payload = b"hello DMcore http freedom process";
     timeout(Duration::from_secs(5), client.write_all(payload))
         .await
         .expect("write payload timeout")
@@ -211,13 +211,13 @@ async fn run_xray_rust_process_http_freedom_interop() {
 }
 
 async fn warm_up_reality_server_with_xray_rust_process(xray: &XrayServer) {
-    let warmup_temp_dir = create_temp_dir("xray-rust-cli-reality-warmup");
+    let warmup_temp_dir = create_temp_dir("DMcore-cli-reality-warmup");
     let warmup_config_path = warmup_temp_dir.path.join("client.json");
     write_xray_rust_client_config(&warmup_config_path, xray.addr, XrayInboundSecurity::Reality);
     let (warmup_process, socks_addr) =
         start_xray_rust_process(warmup_temp_dir, &warmup_config_path)
             .await
-            .expect("start xray-rust warmup process");
+            .expect("start DMcore warmup process");
 
     match timeout(
         REALITY_SERVER_WARMUP_TIMEOUT,
@@ -312,7 +312,7 @@ impl XrayServer {
 impl XrayRustProcess {
     fn logs(&self) -> String {
         format!(
-            "xray-rust stdout:\n{}\nxray-rust stderr:\n{}",
+            "DMcore stdout:\n{}\nDMcore stderr:\n{}",
             fs::read_to_string(&self.stdout_path).unwrap_or_default(),
             fs::read_to_string(&self.stderr_path).unwrap_or_default()
         )
@@ -498,7 +498,7 @@ fn write_xray_rust_client_config(
         xray_addr.ip(),
         xray_addr.port(),
     );
-    fs::write(path, config).expect("write xray-rust client config");
+    fs::write(path, config).expect("write DMcore client config");
 }
 
 fn write_xray_rust_freedom_client_config(path: &Path) {
@@ -519,7 +519,7 @@ fn write_xray_rust_freedom_client_config(path: &Path) {
     }
   ]
 }"#;
-    fs::write(path, config).expect("write xray-rust freedom client config");
+    fs::write(path, config).expect("write DMcore freedom client config");
 }
 
 fn write_xray_rust_http_freedom_client_config(path: &Path) {
@@ -540,14 +540,14 @@ fn write_xray_rust_http_freedom_client_config(path: &Path) {
     }
   ]
 }"#;
-    fs::write(path, config).expect("write xray-rust http freedom client config");
+    fs::write(path, config).expect("write DMcore http freedom client config");
 }
 
 async fn start_xray_vless_server(
     xray_checkout: &Path,
     server_config: XrayVlessServerConfig,
 ) -> XrayServer {
-    let temp_dir = create_temp_dir("xray-rust-cli-xray-server");
+    let temp_dir = create_temp_dir("DMcore-cli-xray-server");
     let binary = temp_dir
         .path
         .join(format!("xray{}", env::consts::EXE_SUFFIX));
@@ -609,20 +609,20 @@ async fn start_xray_rust_process_for_inbound(
     config_path: &Path,
     inbound_tag: &str,
 ) -> Result<(XrayRustProcess, SocketAddr), String> {
-    let stdout_path = temp_dir.path.join("xray-rust.stdout.log");
-    let stderr_path = temp_dir.path.join("xray-rust.stderr.log");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_xray-rust"))
+    let stdout_path = temp_dir.path.join("DMcore.stdout.log");
+    let stderr_path = temp_dir.path.join("DMcore.stderr.log");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_dmcore"))
         .arg("run")
         .arg("-config")
         .arg(config_path)
         .stdout(Stdio::from(
-            fs::File::create(&stdout_path).expect("create xray-rust stdout log"),
+            fs::File::create(&stdout_path).expect("create DMcore stdout log"),
         ))
         .stderr(Stdio::from(
-            fs::File::create(&stderr_path).expect("create xray-rust stderr log"),
+            fs::File::create(&stderr_path).expect("create DMcore stderr log"),
         ))
         .spawn()
-        .expect("start xray-rust process");
+        .expect("start DMcore process");
     let inbound_addr =
         wait_for_xray_rust_inbound_addr(&mut child, &stdout_path, &stderr_path, inbound_tag)
             .await?;
@@ -676,9 +676,9 @@ async fn wait_for_xray_rust_inbound_addr(
 ) -> Result<SocketAddr, String> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        if let Some(status) = child.try_wait().expect("check xray-rust status") {
+        if let Some(status) = child.try_wait().expect("check DMcore status") {
             return Err(format!(
-                "xray-rust exited before reporting inbound addr: {status}\nstdout:\n{}\nstderr:\n{}",
+                "DMcore exited before reporting inbound addr: {status}\nstdout:\n{}\nstderr:\n{}",
                 fs::read_to_string(stdout_path).unwrap_or_default(),
                 fs::read_to_string(stderr_path).unwrap_or_default()
             ));
@@ -691,7 +691,7 @@ async fn wait_for_xray_rust_inbound_addr(
 
         if Instant::now() >= deadline {
             return Err(format!(
-                "xray-rust did not report inbound addr for {inbound_tag}\nstdout:\n{}\nstderr:\n{}",
+                "DMcore did not report inbound addr for {inbound_tag}\nstdout:\n{}\nstderr:\n{}",
                 fs::read_to_string(stdout_path).unwrap_or_default(),
                 stderr
             ));
@@ -747,8 +747,8 @@ async fn run_socks_echo_probe(socks_addr: SocketAddr) -> Result<(), String> {
 async fn run_socks_echo_flow(socks_addr: SocketAddr, echo_addr: SocketAddr) -> Result<(), String> {
     let mut client = timeout(Duration::from_secs(5), TcpStream::connect(socks_addr))
         .await
-        .map_err(|error| format!("connect xray-rust socks timeout: {error}"))?
-        .map_err(|error| format!("connect xray-rust socks: {error}"))?;
+        .map_err(|error| format!("connect DMcore socks timeout: {error}"))?
+        .map_err(|error| format!("connect DMcore socks: {error}"))?;
     timeout(
         Duration::from_secs(10),
         socks5_connect(&mut client, echo_addr),
@@ -756,7 +756,7 @@ async fn run_socks_echo_flow(socks_addr: SocketAddr, echo_addr: SocketAddr) -> R
     .await
     .map_err(|error| format!("socks connect timeout: {error}"))?;
 
-    let payload = b"hello xray-rust process warmup";
+    let payload = b"hello DMcore process warmup";
     timeout(Duration::from_secs(5), client.write_all(payload))
         .await
         .map_err(|error| format!("write payload timeout: {error}"))?
