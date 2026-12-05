@@ -521,7 +521,7 @@
       ]
     }
   },
-  "kind": "xray-rust-executable-config-contract",
+  "kind": "dmcore-executable-config-contract",
   "objects": [
     {
       "context": "$.routing.balancers[]",
@@ -1453,7 +1453,9 @@
         "alpn",
         "pinnedPeerCertSha256",
         "verifyPeerCertByName",
-        "enableSessionResumption"
+        "enableSessionResumption",
+        "echConfigList",
+        "echSockopt"
       ],
       "id": "TLS",
       "notes": "allowInsecure=true is rejected. fromMitm is unsupported. Fingerprints, certificate pins and name constraints use parser validation. enableSessionResumption is a boolean with no effect on a uTLS-shaped handshake, which never resumes here or in Xray-core; with fingerprint unsafe, and on QUIC, rustls resumes sessions whatever its value."
@@ -1826,7 +1828,7 @@
   "validation": {
     "acceptance": "Exactly the linked xray-config parser with the same geodata search paths. Warnings do not invalidate an input.",
     "command": [
-      "xray-rust",
+      "dmcore",
       "config",
       "check",
       "--config",
