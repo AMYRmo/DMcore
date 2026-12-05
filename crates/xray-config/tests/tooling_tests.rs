@@ -25,7 +25,7 @@ fn published_contract_is_current_and_examples_are_accepted() {
         serde_json::to_string_pretty(&contract).unwrap() + "\n",
         "regenerate with cargo run -p xray-config --example config_contract > docs/config-contract.json"
     );
-    assert_eq!(contract["kind"], "xray-rust-executable-config-contract");
+    assert_eq!(contract["kind"], "dmcore-executable-config-contract");
     assert!(
         contract.get("$schema").is_none(),
         "must not masquerade as standalone JSON Schema"
