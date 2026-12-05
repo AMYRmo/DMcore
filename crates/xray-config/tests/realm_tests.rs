@@ -48,7 +48,7 @@ fn refused(text: &str, expected: &str) {
     );
 }
 
-/// What xray-rust refuses on purpose where Xray-core accepts the URL and
+/// What DMcore refuses on purpose where Xray-core accepts the URL and
 /// then fails every dial, or carries bytes it cannot keep.
 fn deliberately_refused(case: &Value) -> bool {
     let text = |key: &str| case[key].as_str().unwrap_or_default();
