@@ -3288,6 +3288,11 @@ async fn open_raw_dns_tcp_candidate(
         TcpOutbound::Vless(outbound) => {
             effective_policy_for_level(&context.config, Some(outbound.user().level)).handshake
         }
+        // A group has no level of its own; the member's level is chosen when
+        // the member is, so the default handshake bounds the open.
+        TcpOutbound::Autoselect(_) => {
+            effective_policy_for_level(&context.config, Some(0)).handshake
+        }
         TcpOutbound::Chained { .. } => unreachable!("primary outbound is never a chain wrapper"),
     };
     let policy_deadline = TokioInstant::now() + DNS_TCP_PROXY_ATTEMPT_TIMEOUT.min(policy_timeout);
@@ -3531,6 +3536,7 @@ async fn proxy_udp_payload(
                     | UdpOutbound::Vless(_)
                     | UdpOutbound::Hysteria(_)
                     | UdpOutbound::Wireguard(_)
+                    | UdpOutbound::Autoselect(_)
                     | UdpOutbound::Masque(_) => DNS_PROXY_VLESS_ATTEMPT_TIMEOUT,
                 };
                 let outbound_label = crate::debug_log::udp_outbound_label(&outbound);
