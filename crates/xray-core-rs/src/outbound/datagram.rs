@@ -68,6 +68,50 @@ pub(crate) async fn open(
             session: outbound.open_udp(target, bootstrap, dialer).await?,
             requested: target.clone(),
         }),
+        UdpOutbound::Autoselect(group) => {
+            // Dial through the selected member; on failure, fall back along
+            // the plan, feeding each outcome back into the selection.
+            group.state.note_traffic();
+            let plan = group.state.plan();
+            if plan.is_empty() {
+                return Err(CoreError::NoSupportedOutbound);
+            }
+            let mut last_err: Option<CoreError> = None;
+            for index in plan {
+                let Some(member) = group.member_udp(index) else {
+                    continue;
+                };
+                match Box::pin(open(
+                    member,
+                    target,
+                    destination,
+                    bootstrap,
+                    dialer,
+                    global_id,
+                ))
+                .await
+                {
+                    Ok(session) => {
+                        group.state.record_outcome(
+                            index,
+                            super::autoselect::Outcome::Success,
+                            None,
+                        );
+                        return Ok(session);
+                    }
+                    Err(err) => {
+                        let message = err.to_string();
+                        group.state.record_outcome(
+                            index,
+                            super::autoselect::Outcome::DialFailure,
+                            Some(&message),
+                        );
+                        last_err = Some(err);
+                    }
+                }
+            }
+            Err(last_err.unwrap_or(CoreError::NoSupportedOutbound))
+        }
         _ => Err(CoreError::UnsupportedOutboundNetwork),
     }
 }
@@ -91,6 +135,21 @@ pub(crate) async fn open_within_handshake(
         UdpOutbound::Vmess(outbound) => outbound.level(),
         UdpOutbound::Shadowsocks2022(outbound) => outbound.level(),
         UdpOutbound::Hysteria(_) | UdpOutbound::Wireguard(_) | UdpOutbound::Masque(_) => 0,
+        // The level of the member new connections go to right now; 0 when
+        // nothing is selected yet.
+        UdpOutbound::Autoselect(group) => group
+            .state
+            .selected_index()
+            .and_then(|index| group.member_udp(index))
+            .map(|member| match member {
+                UdpOutbound::Vless(outbound) => outbound.user().level,
+                UdpOutbound::Trojan(outbound) => outbound.level(),
+                UdpOutbound::Socks(outbound) => outbound.level(),
+                UdpOutbound::Vmess(outbound) => outbound.level(),
+                UdpOutbound::Shadowsocks2022(outbound) => outbound.level(),
+                _ => 0,
+            })
+            .unwrap_or(0),
         UdpOutbound::Freedom(_) => return Err(CoreError::UnsupportedOutboundNetwork),
     };
     let mut handshake = effective_policy_for_level(config, Some(level)).handshake;
