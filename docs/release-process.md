@@ -2,7 +2,7 @@
 
 How a stable `vMAJOR.MINOR.PATCH` release moves from candidate to published
 packages in this repository and in
-[DMcore-mobile](https://github.com/aimalygin/DMcore-mobile). Per-release
+[xray-rust-mobile](https://github.com/aimalygin/xray-rust-mobile). Per-release
 scope, owner decisions and results go in `docs/vXYZ-release.md`; this page
 covers only the steps shared by every release.
 
@@ -53,7 +53,7 @@ gate and publishes the GitHub prerelease itself.
 
 ## SDK
 
-The [SDK release process](https://github.com/aimalygin/DMcore-mobile/blob/main/docs/releasing.md)
+The [SDK release process](https://github.com/aimalygin/xray-rust-mobile/blob/main/docs/releasing.md)
 has the details. In order:
 
 1. Pin the core candidate commit (`XRAY_RUST_REF_KIND=commit`) for SDK CI and
