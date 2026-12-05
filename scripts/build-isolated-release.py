@@ -93,7 +93,7 @@ def main():
                         help='writes bin/NAME and build/NAME.json here; refuses to overwrite')
     parser.add_argument('--package', action='append', default=None,
                         help='cargo package to build (repeatable; default xray-cli)')
-    parser.add_argument('--binary', default='xray-rust', help='binary to freeze from target/release')
+    parser.add_argument('--binary', default='dmcore', help='binary to freeze from target/release')
     parser.add_argument('--keep', action='store_true', help='keep the temporary export and target directory')
     a = parser.parse_args()
     packages = a.package or ['xray-cli']
