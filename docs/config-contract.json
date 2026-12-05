@@ -544,6 +544,33 @@
       "notes": "random, roundRobin, leastPing and leastLoad only; settings are interpreted according to the selected strategy."
     },
     {
+      "context": "$.outbounds[].settings (autoselect)",
+      "fields": [
+        "outbounds",
+        "selector",
+        "probeURL",
+        "fallbackProbeURL",
+        "probeTimeout",
+        "activeInterval",
+        "standbyInterval",
+        "standbyCount",
+        "sweepInterval",
+        "idleAfter",
+        "switchRatio",
+        "switchMinGain",
+        "minDwell",
+        "retry",
+        "maxAttempts",
+        "maxReplayBytes",
+        "attemptBudget",
+        "initial",
+        "interruptStalled",
+        "concurrency"
+      ],
+      "id": "AUTOSELECT_SETTINGS",
+      "notes": "DMcore: a group of member outbounds; the healthiest carries every connection. Durations are Xray duration strings (\"5s\", \"30s\", \"10m\"); a zero or absent value means the built-in default. switchRatio is 0..1 (0.3 = 30%); at least one of outbounds/selector is required."
+    },
+    {
       "context": "$.outbounds[].settings (loopback)",
       "fields": [
         "inboundTag",
@@ -1453,7 +1480,9 @@
         "alpn",
         "pinnedPeerCertSha256",
         "verifyPeerCertByName",
-        "enableSessionResumption"
+        "enableSessionResumption",
+        "echConfigList",
+        "echSockopt"
       ],
       "id": "TLS",
       "notes": "allowInsecure=true is rejected. fromMitm is unsupported. Fingerprints, certificate pins and name constraints use parser validation. enableSessionResumption is a boolean with no effect on a uTLS-shaped handshake, which never resumes here or in Xray-core; with fingerprint unsafe, and on QUIC, rustls resumes sessions whatever its value."
