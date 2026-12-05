@@ -1243,7 +1243,7 @@ impl Parser<'_> {
 
         // Xray v26.7.28 applies this policy only to its simplified top-level
         // VLESS settings. Its legacy `vnext` path bypasses that validation.
-        // xray-rust supports the legacy shape and deliberately applies the
+        // DMcore supports the legacy shape and deliberately applies the
         // same fail-closed security policy here instead of preserving that
         // unsafe compatibility gap.
         let rejects_plaintext_server = match &settings {
