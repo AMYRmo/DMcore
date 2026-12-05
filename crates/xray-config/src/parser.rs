@@ -45,11 +45,11 @@ use xray_routing::{DomainMatcherSet, DomainMatcherSetBuilder, IpMatcherSet, IpMa
 use crate::model::build_domain_matcher_set;
 use crate::{
     geodata::{default_geodata_dirs, GeodataLoader},
-    AddressPortStrategy, AutoselectOutboundSettings, CoreConfig, CustomSocketOption, Diagnostic, DnsConfig, DnsFakeIpConfig,
-    DnsHostTarget, DnsIpFilter, DnsNameServerConfig, DnsOutboundRule, DnsOutboundRuleAction,
-    DnsOutboundSettings, DnsQTypeRange, DnsQueryStrategy, DnsServerConfig, DnsServerEndpoint,
-    DnsServerTransport, DomainHostIndex, DomainMatcher, DomainNameMode, DomainStrategy,
-    FreedomOutboundSettings, FreedomRedirect, GrpcSettings, HappyEyeballsSettings,
+    AddressPortStrategy, AutoselectOutboundSettings, CoreConfig, CustomSocketOption, Diagnostic,
+    DnsConfig, DnsFakeIpConfig, DnsHostTarget, DnsIpFilter, DnsNameServerConfig, DnsOutboundRule,
+    DnsOutboundRuleAction, DnsOutboundSettings, DnsQTypeRange, DnsQueryStrategy, DnsServerConfig,
+    DnsServerEndpoint, DnsServerTransport, DomainHostIndex, DomainMatcher, DomainNameMode,
+    DomainStrategy, FreedomOutboundSettings, FreedomRedirect, GrpcSettings, HappyEyeballsSettings,
     HttpUpgradeSettings, InboundConfig, InboundProtocol, InboundSniffingConfig, IpCidr, Network,
     ObservatoryConfig, OutboundConfig, OutboundProtocol, OutboundProxySettings, OutboundSettings,
     PolicyConfig, PolicyLevelConfig, PolicySystemConfig, QuicBbrProfile, QuicCongestion,
@@ -1568,16 +1568,10 @@ impl Parser<'_> {
         };
         self.reject_unknown_fields(settings, &settings_path, &surface::AUTOSELECT_SETTINGS);
 
-        let outbounds = self.string_array_at(
-            settings,
-            "outbounds",
-            format!("{settings_path}.outbounds"),
-        )?;
-        let selector = self.string_array_at(
-            settings,
-            "selector",
-            format!("{settings_path}.selector"),
-        )?;
+        let outbounds =
+            self.string_array_at(settings, "outbounds", format!("{settings_path}.outbounds"))?;
+        let selector =
+            self.string_array_at(settings, "selector", format!("{settings_path}.selector"))?;
         if outbounds.is_empty() && selector.is_empty() {
             self.error(
                 format!("{settings_path}.outbounds"),
@@ -1664,11 +1658,7 @@ impl Parser<'_> {
                 "minDwell",
                 format!("{settings_path}.minDwell"),
             )?,
-            retry: self.optional_bool_at(
-                settings,
-                "retry",
-                format!("{settings_path}.retry"),
-            ),
+            retry: self.optional_bool_at(settings, "retry", format!("{settings_path}.retry")),
             max_attempts: self
                 .optional_i32_at(
                     settings,
@@ -1893,12 +1883,7 @@ impl Parser<'_> {
         }
     }
 
-    fn string_array_at(
-        &mut self,
-        value: &Value,
-        key: &str,
-        path: String,
-    ) -> Option<Vec<String>> {
+    fn string_array_at(&mut self, value: &Value, key: &str, path: String) -> Option<Vec<String>> {
         match value.get(key) {
             None | Some(Value::Null) => Some(Vec::new()),
             Some(Value::Array(items)) => {
@@ -1933,12 +1918,18 @@ impl Parser<'_> {
             Some(Value::String(raw)) => match parse_xray_duration(raw) {
                 Some(duration) => Some(duration),
                 None => {
-                    self.error(path, format!("field `{key}` must be a valid Xray duration string"));
+                    self.error(
+                        path,
+                        format!("field `{key}` must be a valid Xray duration string"),
+                    );
                     None
                 }
             },
             Some(_) => {
-                self.error(path, format!("field `{key}` must be a duration string or null"));
+                self.error(
+                    path,
+                    format!("field `{key}` must be a duration string or null"),
+                );
                 None
             }
         }
