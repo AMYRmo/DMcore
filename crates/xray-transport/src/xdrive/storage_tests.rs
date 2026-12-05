@@ -138,6 +138,7 @@ fn http() -> HttpShared {
         verify_peer_cert_by_name: Vec::new(),
         alpn: Vec::new(),
         ech_config_list: None,
+        ech_dialer_proxy: None,
         fingerprint: None,
     };
     let dialer = ServiceDialer {
@@ -178,6 +179,7 @@ fn storage_configs_keep_drive_secrets_out_of_debug() {
                 verify_peer_cert_by_name: Vec::new(),
                 alpn: Vec::new(),
                 ech_config_list: None,
+                ech_dialer_proxy: None,
                 fingerprint: None,
             },
             fronting: None,
