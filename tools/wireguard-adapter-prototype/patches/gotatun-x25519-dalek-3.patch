@@ -1,0 +1,153 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 6e39906..e71c763 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -64,7 +64,7 @@ typed-builder = "0.21.0"
+ windows-sys = { version = ">=0.60, <=0.61" }
+ # NOTE: Must be same version that tun uses
+ wintun-bindings = { version = "0.7.39", default-features = false }
+-x25519-dalek = "2.0.1"
++x25519-dalek = "3"
+ zerocopy = "0.8.27"
+ 
+ [profile.bench]
+diff --git a/gotatun/Cargo.toml b/gotatun/Cargo.toml
+index 7a39037..7caa5c6 100644
+--- a/gotatun/Cargo.toml
++++ b/gotatun/Cargo.toml
+@@ -58,7 +58,7 @@ parking_lot = { workspace = true }
+ pcap-file = { workspace = true, optional = true }
+ rand = { workspace = true }
+ rand_chacha = { workspace = true }
+-rand_core = { workspace = true, features = ["getrandom"] }
++getrandom = "0.4"
+ ring = { workspace = true, optional = true }
+ socket2 = { workspace = true, features = ["all"], optional = true }
+ thiserror = { workspace = true }
+diff --git a/gotatun/src/device/integration_tests/mod.rs b/gotatun/src/device/integration_tests/mod.rs
+index f4336bf..255bca9 100644
+--- a/gotatun/src/device/integration_tests/mod.rs
++++ b/gotatun/src/device/integration_tests/mod.rs
+@@ -98,7 +98,7 @@ mod tests {
+         /// Create a new peer with a given endpoint and a list of allowed IPs
+         fn new(endpoint: SocketAddr, allowed_ips: Vec<AllowedIp>) -> Peer {
+             Peer {
+-                key: StaticSecret::random_from_rng(rand_core::OsRng),
++                key: StaticSecret::random_from_rng(&mut x25519_dalek::rand_core::UnwrapErr(getrandom::SysRng)),
+                 endpoint,
+                 allowed_ips,
+                 container_name: None,
+@@ -506,7 +506,7 @@ mod tests {
+     /// Test if wireguard starts and creates a unix socket that we can use to set settings
+     async fn test_wireguard_set() {
+         let port = next_port();
+-        let own_private_key = StaticSecret::random_from_rng(rand_core::OsRng);
++        let own_private_key = StaticSecret::random_from_rng(&mut x25519_dalek::rand_core::UnwrapErr(getrandom::SysRng));
+ 
+         let wg = WGHandle::init("192.0.2.0".parse().unwrap(), "::2".parse().unwrap()).await;
+         assert!(wg.wg_get().await.ends_with("errno=0\n\n"));
+@@ -520,7 +520,7 @@ mod tests {
+             format!("private_key={own_private_key}\nlisten_port={port}\nerrno=0\n\n",)
+         );
+ 
+-        let peer_private_key = StaticSecret::random_from_rng(rand_core::OsRng);
++        let peer_private_key = StaticSecret::random_from_rng(&mut x25519_dalek::rand_core::UnwrapErr(getrandom::SysRng));
+         let peer_pub_key = PublicKey::from(&peer_private_key);
+         let endpoint = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 0, 0, 1)), 50001);
+         let allowed_ips = [
+@@ -564,7 +564,7 @@ mod tests {
+     #[ignore]
+     async fn test_wg_start_ipv4() {
+         let port = next_port();
+-        let private_key = StaticSecret::random_from_rng(rand_core::OsRng);
++        let private_key = StaticSecret::random_from_rng(&mut x25519_dalek::rand_core::UnwrapErr(getrandom::SysRng));
+         let public_key = PublicKey::from(&private_key);
+         let addr_v4 = next_ip();
+         let addr_v6 = next_ip_v6();
+@@ -600,7 +600,7 @@ mod tests {
+     /// Test if wireguard can handle simple ipv6 connections
+     async fn test_wg_start_ipv6() {
+         let port = next_port();
+-        let private_key = StaticSecret::random_from_rng(rand_core::OsRng);
++        let private_key = StaticSecret::random_from_rng(&mut x25519_dalek::rand_core::UnwrapErr(getrandom::SysRng));
+         let public_key = PublicKey::from(&private_key);
+         let addr_v4 = next_ip();
+         let addr_v6 = next_ip_v6();
+@@ -636,7 +636,7 @@ mod tests {
+     #[cfg(target_os = "linux")] // Can't make docker work with ipv6 on macOS ATM
+     async fn test_wg_start_ipv6_endpoint() {
+         let port = next_port();
+-        let private_key = StaticSecret::random_from_rng(rand_core::OsRng);
++        let private_key = StaticSecret::random_from_rng(&mut x25519_dalek::rand_core::UnwrapErr(getrandom::SysRng));
+         let public_key = PublicKey::from(&private_key);
+         let addr_v4 = next_ip();
+         let addr_v6 = next_ip_v6();
+@@ -674,7 +674,7 @@ mod tests {
+     #[ignore]
+     async fn test_wg_concurrent() {
+         let port = next_port();
+-        let private_key = StaticSecret::random_from_rng(rand_core::OsRng);
++        let private_key = StaticSecret::random_from_rng(&mut x25519_dalek::rand_core::UnwrapErr(getrandom::SysRng));
+         let public_key = PublicKey::from(&private_key);
+         let addr_v4 = next_ip();
+         let addr_v6 = next_ip_v6();
+@@ -725,7 +725,7 @@ mod tests {
+     #[ignore]
+     async fn test_wg_concurrent_v6() {
+         let port = next_port();
+-        let private_key = StaticSecret::random_from_rng(rand_core::OsRng);
++        let private_key = StaticSecret::random_from_rng(&mut x25519_dalek::rand_core::UnwrapErr(getrandom::SysRng));
+         let public_key = PublicKey::from(&private_key);
+         let addr_v4 = next_ip();
+         let addr_v6 = next_ip_v6();
+diff --git a/gotatun/src/noise/handshake.rs b/gotatun/src/noise/handshake.rs
+index 66fa3be..cc8254a 100644
+--- a/gotatun/src/noise/handshake.rs
++++ b/gotatun/src/noise/handshake.rs
+@@ -775,7 +775,7 @@ impl Handshake {
+         let mut hash = INITIAL_CHAIN_HASH;
+         hash = b2s_hash(&hash, self.params.peer_static_public.as_bytes());
+         // initiator.ephemeral_private = DH_GENERATE()
+-        let ephemeral_private = x25519::ReusableSecret::random_from_rng(rand_core::OsRng);
++        let ephemeral_private = x25519::ReusableSecret::random_from_rng(&mut x25519_dalek::rand_core::UnwrapErr(getrandom::SysRng));
+         // msg.message_type = 1
+         // msg.reserved_zero = { 0, 0, 0 }
+         // msg.sender_index = little_endian(initiator.sender_index)
+@@ -862,7 +862,7 @@ impl Handshake {
+         };
+ 
+         // responder.ephemeral_private = DH_GENERATE()
+-        let ephemeral_private = x25519::ReusableSecret::random_from_rng(rand_core::OsRng);
++        let ephemeral_private = x25519::ReusableSecret::random_from_rng(&mut x25519_dalek::rand_core::UnwrapErr(getrandom::SysRng));
+         let local_index = self.index_table.new_index();
+         let local_index_val = local_index.value();
+         // msg.message_type = 2
+diff --git a/gotatun/src/noise/mod.rs b/gotatun/src/noise/mod.rs
+index ddf9444..4cd2c2e 100644
+--- a/gotatun/src/noise/mod.rs
++++ b/gotatun/src/noise/mod.rs
+@@ -664,10 +664,10 @@ mod tests {
+     }
+ 
+     fn create_two_tuns_with_keepalive(persistent_keepalive: Option<u16>) -> (Tunn, Tunn) {
+-        let my_secret_key = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
++        let my_secret_key = x25519_dalek::StaticSecret::random_from_rng(&mut x25519_dalek::rand_core::UnwrapErr(getrandom::SysRng));
+         let my_public_key = x25519_dalek::PublicKey::from(&my_secret_key);
+ 
+-        let their_secret_key = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
++        let their_secret_key = x25519_dalek::StaticSecret::random_from_rng(&mut x25519_dalek::rand_core::UnwrapErr(getrandom::SysRng));
+         let their_public_key = x25519_dalek::PublicKey::from(&their_secret_key);
+ 
+         let rate_limiter = Arc::new(RateLimiter::new(&my_public_key, HANDSHAKE_RATE_LIMIT));
+@@ -1150,9 +1150,9 @@ mod tests {
+ 
+         MockClock::set_time(Duration::ZERO);
+ 
+-        let my_secret_key = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
++        let my_secret_key = x25519_dalek::StaticSecret::random_from_rng(&mut x25519_dalek::rand_core::UnwrapErr(getrandom::SysRng));
+         let my_public_key = x25519_dalek::PublicKey::from(&my_secret_key);
+-        let their_secret_key = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
++        let their_secret_key = x25519_dalek::StaticSecret::random_from_rng(&mut x25519_dalek::rand_core::UnwrapErr(getrandom::SysRng));
+         let their_public_key = x25519_dalek::PublicKey::from(&their_secret_key);
+ 
+         let rate_limiter = Arc::new(RateLimiter::new(&my_public_key, HANDSHAKE_RATE_LIMIT));
