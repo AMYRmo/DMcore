@@ -1160,6 +1160,42 @@ pub enum OutboundProtocol {
     Socks,
     Http,
     Masque,
+    Autoselect,
+}
+
+/// Settings of the `autoselect` outbound (DMcore): a group of member outbounds
+/// that sends every connection through the healthiest member. Mirrors the Go
+/// fork's `proxy/autoselect` Config: a zero value means "use the built-in
+/// default", so the handler applies the defaults at construction.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AutoselectOutboundSettings {
+    /// Member outbound tags, in the caller's order of preference.
+    pub outbounds: Vec<String>,
+    /// Tag prefixes resolved against the outbound manager at runtime,
+    /// appended after `outbounds`.
+    pub selector: Vec<String>,
+    pub probe_url: String,
+    pub fallback_probe_url: String,
+    pub probe_timeout: std::time::Duration,
+    pub active_interval: std::time::Duration,
+    pub standby_interval: std::time::Duration,
+    pub standby_count: i32,
+    pub sweep_interval: std::time::Duration,
+    pub idle_after: std::time::Duration,
+    /// `switchRatio` as permille (300 = 0.3); 0 means "use the default".
+    pub switch_ratio_permille: u32,
+    pub switch_min_gain: std::time::Duration,
+    pub min_dwell: std::time::Duration,
+    /// `retry`; None means "use the default" (retry on).
+    pub retry: Option<bool>,
+    pub max_attempts: i32,
+    pub max_replay_bytes: i32,
+    pub attempt_budget: std::time::Duration,
+    /// Member to start on before any probe has answered.
+    pub initial: String,
+    /// `interruptStalled`; None means "use the default" (interrupt on).
+    pub interrupt_stalled: Option<bool>,
+    pub concurrency: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1177,6 +1213,7 @@ pub enum OutboundSettings {
     Socks(SocksOutboundSettings),
     Http(HttpOutboundSettings),
     Masque(MasqueOutboundSettings),
+    Autoselect(AutoselectOutboundSettings),
 }
 
 impl OutboundSettings {
@@ -1195,6 +1232,7 @@ impl OutboundSettings {
             Self::Socks(_) => OutboundProtocol::Socks,
             Self::Http(_) => OutboundProtocol::Http,
             Self::Masque(_) => OutboundProtocol::Masque,
+            Self::Autoselect(_) => OutboundProtocol::Autoselect,
         }
     }
 }
@@ -2881,10 +2919,13 @@ pub struct TlsSettings {
     /// `tlsSettings.echConfigList`, verbatim: a pinned base64 ECHConfigList,
     /// or a DNS URL (`https://`, `h2c://` or `udp://`, optionally prefixed
     /// with `<domain>+`) naming where the core fetches the list. `None`
-    /// means no ECH. The list is validated structurally at parse time; the
-    /// DNS fetch itself is not implemented yet, so a URL value parses but
-    /// fails at config build with a clear error.
+    /// means no ECH. The list is validated structurally at parse time; a
+    /// URL value is fetched in-core at dial time (slice 2).
     pub ech_config_list: Option<String>,
+    /// `tlsSettings.echSockopt.dialerProxy`, verbatim: the tag of the
+    /// outbound the ECH config fetch is sent through when
+    /// `ech_config_list` is a DNS URL. `None` means the fetch goes direct.
+    pub ech_dialer_proxy: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
