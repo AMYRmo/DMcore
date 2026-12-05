@@ -3,7 +3,7 @@
 Status: living document, last reviewed 2026-09-30 (America/Chicago).
 
 The current stable core and Mobile SDK versions are `0.7.0`, published on
-2026-09-27. See the [core release](https://github.com/aimalygin/xray-rust/releases/tag/v0.7.0),
+2026-09-27. See the [core release](https://github.com/AMYRmo/DMcore/releases/tag/v0.7.0),
 [SDK release](https://github.com/aimalygin/xray-rust-mobile/releases/tag/v0.7.0),
 and [accepted evidence and exceptions](v07-stable-promotion.md).
 Phases 1–4 below retain the delivery history. This roadmap is not a
@@ -22,7 +22,7 @@ delta and completed local verification.
 
 ## Product direction
 
-`xray-rust` aims to be a compact, fail-closed, Xray-compatible client core for
+`DMcore` aims to be a compact, fail-closed, Xray-compatible client core for
 embedded and mobile applications. Its primary product surface is:
 
 - VLESS with TLS, REALITY, Vision, UDP/XUDP, and XHTTP;
@@ -80,7 +80,7 @@ See [project status](status.md),
 
 ## Phase 1: `v0.4.1` pre-release hardening
 
-Goal: publish aligned Xray-core `v26.7.28` release candidates from `xray-rust`
+Goal: publish aligned Xray-core `v26.7.28` release candidates from `DMcore`
 and `xray-rust-mobile` before adding another proxy protocol or making a stable
 public package release.
 
@@ -103,7 +103,7 @@ adapters change.
 
 ### Completed in RC3
 
-- source-only, non-latest GitHub RC publication for `xray-rust`, with an
+- source-only, non-latest GitHub RC publication for `DMcore`, with an
   idempotent draft/resume/verify path and no registry publication;
 - matching mobile RC packaging with XCFramework, standalone AAR, raw
   `LICENSE`, third-party notices, manifest, and checksums; GitHub Packages and
@@ -157,7 +157,7 @@ adapters change.
 ### Pre-release packaging policy
 
 - Create matching annotated `v0.4.1-rc.N` tags and GitHub pre-releases in
-  `xray-rust` and `xray-rust-mobile`. Do not mark either candidate as the latest
+  `DMcore` and `xray-rust-mobile`. Do not mark either candidate as the latest
   stable release.
 - Add or parameterize a pre-release workflow that stops after verified GitHub
   assets are uploaded. Do not invoke the current stable-publication path for an
@@ -1088,7 +1088,7 @@ VMess AEAD is required for 0.8 alongside Trojan and SS2022.
 
 ### Work kept separate from the 0.8 protocol target
 
-The [Android WireGuard diagnostics PR](https://github.com/aimalygin/xray-rust/pull/38)
+The [Android WireGuard diagnostics PR](https://github.com/AMYRmo/DMcore/pull/38)
 remains open/draft as of this review. It separates a reference-fixture defect
 from a missing carrier response whose cause remains unresolved; it is not a
 confirmed product fix. Review it independently and carry relevant regression
