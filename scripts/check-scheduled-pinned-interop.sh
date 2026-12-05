@@ -80,8 +80,8 @@ env \
     --skip rust_socks_client_reaches_target_through_remote_xhttp_profile \
     --nocapture --test-threads=1
 
-cargo build --locked --release -p xray-cli --bin xray-rust
-xray_rust_binary="${CARGO_TARGET_DIR:-target}/release/xray-rust"
+cargo build --locked --release -p xray-cli --bin dmcore
+xray_rust_binary="${CARGO_TARGET_DIR:-target}/release/dmcore"
 if [[ "$xray_rust_binary" != /* ]]; then
   xray_rust_binary="$repository_root/$xray_rust_binary"
 fi
