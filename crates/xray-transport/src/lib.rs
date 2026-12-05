@@ -119,6 +119,11 @@ pub struct TlsClientConfig {
     /// `tlsSettings.echConfigList`, verbatim: a pinned base64 ECHConfigList,
     /// or a DNS URL for slice 2. `None` means no ECH.
     pub ech_config_list: Option<String>,
+    /// `tlsSettings.echSockopt.dialerProxy`: the tag of the outbound the
+    /// ECH config fetch is sent through when `ech_config_list` is a DNS
+    /// URL. `None` means the fetch goes direct. It never reaches rustls:
+    /// it only selects the dialer the fetch uses.
+    pub ech_dialer_proxy: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
