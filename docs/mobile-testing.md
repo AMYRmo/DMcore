@@ -395,7 +395,7 @@ against Xray-core v26.10.21 on the phone's loopback
 ([report](benchmarks/results/2026-11-01-android-oneplus15-protocols/README.md)).
 It measured an unreleased integration build and is not release evidence. It
 found the Mux download reset, with a fix proposed in
-[#138](https://github.com/aimalygin/xray-rust/pull/138), TUN drops with the
+[#138](https://github.com/AMYRmo/DMcore/pull/138), TUN drops with the
 `Mobile` profile at 256 concurrent flows, and the packet-up upload ceiling of
 XHTTP over TLS.
 
