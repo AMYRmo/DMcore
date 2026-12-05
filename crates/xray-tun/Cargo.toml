@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "Bounded packet queues and TUN abstractions for xray-rust"
+description = "Bounded packet queues and TUN abstractions for DMcore"
 
 [dependencies]
 bytes.workspace = true
