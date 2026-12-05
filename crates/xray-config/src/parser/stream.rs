@@ -1638,6 +1638,12 @@ impl Parser<'_> {
         if let Some(list) = ech_config_list.as_deref() {
             self.validate_ech_config_list(list, &format!("{path}.echConfigList"));
         }
+        // `echSockopt.dialerProxy` names the outbound the ECH config fetch
+        // goes through; without it the fetch goes direct.
+        let ech_dialer_proxy = tls_settings
+            .and_then(|settings| settings.get("echSockopt"))
+            .and_then(|sockopt| self.string_at(sockopt, "dialerProxy"))
+            .map(ToOwned::to_owned);
 
         TlsSettings {
             server_name: tls_settings
@@ -1649,6 +1655,7 @@ impl Parser<'_> {
             allow_insecure,
             alpn,
             ech_config_list,
+            ech_dialer_proxy,
         }
     }
 
