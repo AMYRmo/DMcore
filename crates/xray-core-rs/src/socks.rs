@@ -997,6 +997,25 @@ pub(crate) fn tcp_relay_policy(
                 outbound_policy.relay_buffer_size(),
             )
         }
+        TcpOutbound::Autoselect(dialer) => {
+            // The relay policy of the member new connections go to; level 0
+            // while nothing is selected yet.
+            match dialer
+                .state
+                .selected_index()
+                .and_then(|index| dialer.member_tcp(index))
+            {
+                Some(member) => tcp_relay_policy(config, policy, member),
+                None => {
+                    let outbound_policy = effective_policy_for_level(config, Some(0));
+                    (
+                        outbound_policy.handshake,
+                        policy.relay_timeouts(outbound_policy),
+                        outbound_policy.relay_buffer_size(),
+                    )
+                }
+            }
+        }
         TcpOutbound::Chained { .. } => unreachable!("primary outbound is never a chain wrapper"),
     }
 }
