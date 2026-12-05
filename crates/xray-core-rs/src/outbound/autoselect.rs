@@ -29,9 +29,9 @@
 //!   machine and the status; the monitor drives `due_probes` / `record_probe`.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rand::Rng;
@@ -109,13 +109,12 @@ pub struct AutoselectSettings {
 impl AutoselectSettings {
     pub fn from_config(cfg: &AutoselectOutboundSettings) -> Self {
         let ms = |d: Duration, def: Duration| if d.is_zero() { def } else { d };
-        let switch_ratio_permille = if cfg.switch_ratio_permille == 0
-            || cfg.switch_ratio_permille >= 1000
-        {
-            DEFAULT_SWITCH_RATIO_PERMILLE
-        } else {
-            cfg.switch_ratio_permille
-        };
+        let switch_ratio_permille =
+            if cfg.switch_ratio_permille == 0 || cfg.switch_ratio_permille >= 1000 {
+                DEFAULT_SWITCH_RATIO_PERMILLE
+            } else {
+                cfg.switch_ratio_permille
+            };
         Self {
             outbounds: cfg.outbounds.clone(),
             selector: cfg.selector.clone(),
@@ -386,8 +385,6 @@ fn jittered(d: Duration) -> Duration {
     d.mul_f64(factor)
 }
 
-
-
 /// Reduces an error chain to the part that names the cause, like Go's
 /// `shortError`: the innermost ` > `-separated segment, package prefixes and
 /// retry-helper brackets stripped, capped at 200 chars.
@@ -613,8 +610,7 @@ impl AutoselectGroup {
                 && (m
                     .last_passive_ok
                     .is_some_and(|t| now.duration_since(t) < active_interval)
-                    || m
-                        .last_bytes_at
+                    || m.last_bytes_at
                         .is_some_and(|t| now.duration_since(t) < active_interval))
             {
                 // Real traffic already proved it works; a probe adds nothing.
@@ -891,8 +887,7 @@ impl GroupInner {
             }
             let Some(s) = m.score(now) else { continue };
             if s < best_score
-                || (s == best_score
-                    && best.is_some_and(|b| m.order < self.members[b].order))
+                || (s == best_score && best.is_some_and(|b| m.order < self.members[b].order))
             {
                 best = Some(i);
                 best_score = s;
@@ -950,7 +945,11 @@ impl GroupInner {
             }
             let s = m.score(now);
             match (m.state, s) {
-                (MemberState::Alive, Some(s)) => list.push(Ranked { index: i, tier: 0, score: s }),
+                (MemberState::Alive, Some(s)) => list.push(Ranked {
+                    index: i,
+                    tier: 0,
+                    score: s,
+                }),
                 (MemberState::Alive, None) | (MemberState::Unknown, _) => list.push(Ranked {
                     index: i,
                     tier: 1,
@@ -973,15 +972,21 @@ impl GroupInner {
                         .last_success_at
                         .map(|t| t.elapsed().as_millis() as f64)
                         .unwrap_or(f64::INFINITY);
-                    list.push(Ranked { index: i, tier: 3, score });
+                    list.push(Ranked {
+                        index: i,
+                        tier: 3,
+                        score,
+                    });
                 }
             }
         }
         // Stable sort by (tier, score), like Go's SliceStable.
         list.sort_by(|a, b| {
-            a.tier
-                .cmp(&b.tier)
-                .then(a.score.partial_cmp(&b.score).unwrap_or(std::cmp::Ordering::Equal))
+            a.tier.cmp(&b.tier).then(
+                a.score
+                    .partial_cmp(&b.score)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
         });
         list.into_iter().map(|r| r.index).collect()
     }
@@ -1189,8 +1194,7 @@ impl GroupInner {
                     }
                     MemberState::Dead => {}
                 }
-                if matches!(state, MemberState::Suspect | MemberState::Unknown) && !fresh_passive
-                {
+                if matches!(state, MemberState::Suspect | MemberState::Unknown) && !fresh_passive {
                     self.mark_dead_locked(index, now);
                 }
             }
