@@ -253,6 +253,7 @@ pub(super) fn build_connector(
                 verify_peer_cert_by_name: tls.verify_peer_cert_by_name.clone(),
                 alpn: tls.alpn.clone(),
                 ech_config_list: tls.ech_config_list.clone(),
+                ech_dialer_proxy: None,
                 fingerprint: tls.fingerprint.clone(),
             })
         }
@@ -732,6 +733,7 @@ pub(super) fn realm_config(
                 .unwrap_or_default(),
             alpn: Vec::new(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
             fingerprint: None,
         }
     });
