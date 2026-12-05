@@ -124,10 +124,8 @@ impl RoutedDnsQueryTransport {
         }
     }
 
-    /// The TLS connector the DoH/DoT exchanges verify with. The ECH fetcher
-    /// sets it to the dialer's connector, so a fetch trusts the same roots
-    /// as the dialer carrying it, instead of a second system connector.
-    pub(crate) fn with_tls_connector(mut self, tls_connector: Arc<TlsConnector>) -> Self {
+    #[cfg(test)]
+    fn with_tls_connector(mut self, tls_connector: Arc<TlsConnector>) -> Self {
         self.tls_connector = Ok(tls_connector);
         self
     }
