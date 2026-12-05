@@ -1,4 +1,4 @@
-//! `xray-rust run` stops gracefully on SIGINT and on SIGTERM, as Xray-core
+//! `dmcore run` stops gracefully on SIGINT and on SIGTERM, as Xray-core
 //! does: the core's shutdown runs and the process exits with status 0. Under
 //! the default disposition SIGTERM would end the process at once, and its wait
 //! status would carry the signal instead of an exit code.
@@ -43,7 +43,7 @@ fn assert_graceful_stop(signal: libc::c_int, name: &str) {
     fs::write(&config_path, CONFIG).expect("write config");
     let stdout_path = temp_dir.path.join("stdout.log");
     let stderr_path = temp_dir.path.join("stderr.log");
-    let child = Command::new(env!("CARGO_BIN_EXE_xray-rust"))
+    let child = Command::new(env!("CARGO_BIN_EXE_dmcore"))
         .arg("run")
         .arg("-config")
         .arg(&config_path)
@@ -51,7 +51,7 @@ fn assert_graceful_stop(signal: libc::c_int, name: &str) {
         .stdout(fs::File::create(&stdout_path).expect("create stdout log"))
         .stderr(fs::File::create(&stderr_path).expect("create stderr log"))
         .spawn()
-        .expect("spawn xray-rust");
+        .expect("spawn DMcore");
     let mut child = ChildGuard(child);
     let logs = || {
         format!(
@@ -67,12 +67,12 @@ fn assert_graceful_stop(signal: libc::c_int, name: &str) {
         .lines()
         .any(|line| line.starts_with(READY_LINE))
     {
-        if let Some(status) = child.0.try_wait().expect("poll xray-rust") {
-            panic!("xray-rust exited before it was ready: {status}\n{}", logs());
+        if let Some(status) = child.0.try_wait().expect("poll DMcore") {
+            panic!("DMcore exited before it was ready: {status}\n{}", logs());
         }
         assert!(
             Instant::now() < deadline,
-            "xray-rust did not report its inbound within {READY_TIMEOUT:?}\n{}",
+            "DMcore did not report its inbound within {READY_TIMEOUT:?}\n{}",
             logs()
         );
         sleep(POLL_INTERVAL);
@@ -87,19 +87,19 @@ fn assert_graceful_stop(signal: libc::c_int, name: &str) {
 
     let status = wait_until(&mut child.0, sent + STOP_TIMEOUT).unwrap_or_else(|| {
         panic!(
-            "xray-rust did not exit within {STOP_TIMEOUT:?} of {name}\n{}",
+            "DMcore did not exit within {STOP_TIMEOUT:?} of {name}\n{}",
             logs()
         )
     });
     assert_eq!(
         status.signal(),
         None,
-        "{name} killed xray-rust without its graceful shutdown ({status})\n{}",
+        "{name} killed DMcore without its graceful shutdown ({status})\n{}",
         logs()
     );
     assert!(
         status.success(),
-        "xray-rust exited with {status} after {name}\n{}",
+        "DMcore exited with {status} after {name}\n{}",
         logs()
     );
     eprintln!("{name}: exit 0 after {:?}", sent.elapsed());
@@ -107,7 +107,7 @@ fn assert_graceful_stop(signal: libc::c_int, name: &str) {
 
 fn wait_until(child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
     loop {
-        if let Some(status) = child.try_wait().expect("poll xray-rust") {
+        if let Some(status) = child.try_wait().expect("poll DMcore") {
             return Some(status);
         }
         if Instant::now() >= deadline {
