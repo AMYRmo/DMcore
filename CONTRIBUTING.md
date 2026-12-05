@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for helping improve `xray-rust`. The project prioritizes security,
+Thanks for helping improve `DMcore`. The project prioritizes security,
 protocol compatibility, and bounded resource use over feature breadth.
 
 ## Development setup
@@ -17,7 +17,7 @@ The default Rust validation is:
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features --locked -- \
   -D warnings -W clippy::perf -W clippy::suspicious
-cargo test --workspace --exclude xray-rust-fuzz --all-targets --locked
+cargo test --workspace --exclude DMcore-fuzz --all-targets --locked
 bash scripts/tests/check-mobile-toolchains.test.sh
 bash scripts/tests/check-public-fixtures.test.sh
 ```
