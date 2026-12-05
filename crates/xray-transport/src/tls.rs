@@ -315,6 +315,10 @@ impl TlsConnector {
                     alpn,
                     fingerprint,
                     ech_config_list,
+                    // The dialer proxy only selects which outbound fetches
+                    // the ECH list; it does not change the rustls config,
+                    // so the cache key ignores it.
+                    ech_dialer_proxy: _,
                 } = config;
                 let key = ClientConfigKey {
                     allow_insecure: *allow_insecure,
@@ -1380,6 +1384,7 @@ mod http3_tests {
             verify_peer_cert_by_name: Vec::new(),
             alpn: alpn.iter().map(|value| (*value).to_owned()).collect(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
             fingerprint: fingerprint.map(str::to_owned),
         }
     }
@@ -1533,6 +1538,7 @@ mod http3_tests {
             verify_peer_cert_by_name: Vec::new(),
             alpn: Vec::new(),
             ech_config_list: Some(list.to_owned()),
+            ech_dialer_proxy: None,
             fingerprint: Some(fingerprint.to_owned()),
         }
     }
