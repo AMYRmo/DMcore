@@ -9,7 +9,8 @@ The exact source is modified by
 `tools/wireguard-adapter-prototype/patches/gotatun-mobile-memory.patch`, then
 `tools/wireguard-adapter-prototype/patches/gotatun-psk-hygiene.patch`, then
 `tools/wireguard-adapter-prototype/patches/gotatun-mobile-build.patch`, then
-`tools/wireguard-adapter-prototype/patches/gotatun-mobile-progress.patch`.
+`tools/wireguard-adapter-prototype/patches/gotatun-mobile-progress.patch`, then
+`tools/wireguard-adapter-prototype/patches/gotatun-x25519-dalek-3.patch`.
 It adds opt-in bounded device resources; see that directory's README for the
 changed files and scope. The second patch replaces owned PSK arrays with a
 redacted `PresharedKey(Box<Zeroizing<[u8; 32]>>)` through peer, update and Noise
@@ -42,3 +43,9 @@ archive for offline provenance checks.
 MPL-2.0 and upstream BSD notices are retained in LICENSE and LICENSE-CLOUDFLARE.
 Production selects only `ring,device`; no kernel TUN, UAPI, PCAP or DAITA feature
 is enabled. The runtime accepts one peer with optional PSK and rejects nonzero reserved bytes.
+
+The x25519-dalek patch moves the workspace dependency from 2.0.1 to 3
+(curve25519-dalek 5.1.0, fixing RUSTSEC-2026-0620) and replaces the
+`rand_core::OsRng` ephemeral-key source with `getrandom::SysRng` behind
+`UnwrapErr`, since rand_core 0.10 no longer ships an `OsRng`. The Noise
+handshake and cryptographic algorithms are unchanged.
