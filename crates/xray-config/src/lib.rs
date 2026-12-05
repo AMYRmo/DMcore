@@ -13,7 +13,7 @@ pub use diagnostic::{Diagnostic, DiagnosticSeverity};
 pub use model::{
     compile_dns_domain_matchers, compile_domain_matchers, deciding_final_rule, go_lowercase,
     mux_tcp_concurrency, AddressFamilies, AddressPortRecords, AddressPortStrategy,
-    ConfigModelError, ContentAttributes, CoreConfig, CustomSocketOption, DnsConfig,
+    AutoselectOutboundSettings, ConfigModelError, ContentAttributes, CoreConfig, CustomSocketOption, DnsConfig,
     DnsFakeIpConfig, DnsHostTarget, DnsIpFilter, DnsNameServerConfig, DnsOutboundRule,
     DnsOutboundRuleAction, DnsOutboundSettings, DnsQTypeRange, DnsQueryStrategy, DnsServerConfig,
     DnsServerEndpoint, DnsServerTransport, DomainHostIndex, DomainMatcher, DomainMatcherSet,
@@ -51,7 +51,8 @@ pub use model::{
 pub use model::{MasqueOutboundSettings, MasqueSettings, MasqueWarpSettings, MASQUE_DEFAULT_XMUX};
 pub use parser::{
     parse_xray_json, parse_xray_json_with_exclusive_geodata_dirs, parse_xray_json_with_geodata_dir,
-    parse_xray_json_with_geodata_dirs, ConfigParseError, ParsedConfig, MAX_CONFIG_DOMAIN_MATCHERS,
+    parse_xray_json_with_geodata_dirs, valid_ech_config_list_bytes, ConfigParseError, ParsedConfig,
+    MAX_CONFIG_DOMAIN_MATCHERS,
 };
 
 pub fn version() -> &'static str {
