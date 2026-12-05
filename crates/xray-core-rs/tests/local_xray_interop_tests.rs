@@ -267,6 +267,7 @@ async fn rust_socks_clients_open_parallel_echo_flows_through_local_xray_vless_tl
                     verify_peer_cert_by_name: Vec::new(),
                     alpn: Vec::new(),
                     ech_config_list: None,
+                    ech_dialer_proxy: None,
                 }),
                 None,
             );
@@ -574,6 +575,7 @@ fn rust_tls_core_config_and_dialer(
             verify_peer_cert_by_name: Vec::new(),
             alpn: Vec::new(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
         }),
         flow,
     );
@@ -938,6 +940,7 @@ async fn run_local_xray_vless_shaped_tls_burst_interop(fingerprint: &str, flow_c
             verify_peer_cert_by_name: Vec::new(),
             alpn: Vec::new(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
         }),
         None,
     );
@@ -2718,6 +2721,7 @@ async fn run_local_xray_stream_transport_interop(
                 verify_peer_cert_by_name: Vec::new(),
                 alpn: Vec::new(),
                 ech_config_list: None,
+                ech_dialer_proxy: None,
             }),
             None,
         )
@@ -3040,6 +3044,7 @@ async fn run_local_xray_xhttp_interop_with(
                 verify_peer_cert_by_name: Vec::new(),
                 alpn: vec!["http/1.1".to_owned()],
                 ech_config_list: None,
+                ech_dialer_proxy: None,
             }),
         ),
         XhttpInteropSecurity::H2Tls => (
@@ -3053,6 +3058,7 @@ async fn run_local_xray_xhttp_interop_with(
                 verify_peer_cert_by_name: Vec::new(),
                 alpn: vec!["h2".to_owned()],
                 ech_config_list: None,
+                ech_dialer_proxy: None,
             }),
         ),
         XhttpInteropSecurity::H2Reality => (
@@ -3071,6 +3077,7 @@ async fn run_local_xray_xhttp_interop_with(
                 verify_peer_cert_by_name: Vec::new(),
                 alpn: vec!["h3".to_owned()],
                 ech_config_list: None,
+                ech_dialer_proxy: None,
             }),
         ),
     };
@@ -3688,6 +3695,7 @@ fn grpc_client_security(security: XrayInboundSecurity) -> StreamSecurity {
             // fact that the profile is what supplies `h2`.
             alpn: Vec::new(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
         }),
         // The same fingerprint the base Vision REALITY scenario uses; REALITY
         // negotiates no ALPN of its own, so nothing here turns on the choice.
@@ -4238,6 +4246,7 @@ async fn udp_hop_xhttp_h3_keeps_a_flow_across_hops_to_xray() {
                 verify_peer_cert_by_name: Vec::new(),
                 alpn: vec!["h3".to_owned()],
                 ech_config_list: None,
+                ech_dialer_proxy: None,
             }),
             XhttpMode::StreamOne,
         );
@@ -4322,6 +4331,7 @@ async fn xhttp_h3_chrome_parrot_keeps_a_flow_across_network_changes() {
                 verify_peer_cert_by_name: Vec::new(),
                 alpn: vec!["h3".to_owned()],
                 ech_config_list: None,
+                ech_dialer_proxy: None,
             }),
             XhttpMode::StreamOne,
         );
@@ -4410,6 +4420,7 @@ async fn xhttp_h3_bbr_profiles_interop() {
                     verify_peer_cert_by_name: Vec::new(),
                     alpn: vec!["h3".to_owned()],
                     ech_config_list: None,
+                    ech_dialer_proxy: None,
                 }),
                 XhttpMode::StreamOne,
             );
@@ -4497,6 +4508,7 @@ async fn xhttp_h3_chrome_parrot_interop() {
                     verify_peer_cert_by_name: Vec::new(),
                     alpn: vec!["h3".to_owned()],
                     ech_config_list: None,
+                    ech_dialer_proxy: None,
                 }),
                 XhttpMode::StreamOne,
             );
@@ -4606,6 +4618,7 @@ async fn header_custom_udp_xhttp_h3_modes_and_noise_order() {
             verify_peer_cert_by_name: Vec::new(),
             alpn: vec!["h3".to_owned()],
             ech_config_list: None,
+            ech_dialer_proxy: None,
         })
     };
     let noise = serde_json::json!({"type":"noise","settings":{"noise":[
