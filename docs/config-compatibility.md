@@ -1,10 +1,10 @@
 # Configuration compatibility
 
-`xray-rust` reads Xray-style JSON, but only the subset described here. It is not
+`DMcore` reads Xray-style JSON, but only the subset described here. It is not
 a schema-compatible replacement for Xray-core. Unsupported modeled fields
 normally fail parsing with a JSON path instead of being silently approximated.
 
-Use `xray-rust config check --config client.json --json` for exact parser
+Use `dmcore config check --config client.json --json` for exact parser
 validation without starting the core. [Configuration tooling](config-tooling.md)
 documents the generated [machine-readable contract](config-contract.json),
 canonical examples, geodata lookup and the boundary between parser acceptance
@@ -674,7 +674,7 @@ in Xray.
 The pinned VLESS inbound restricts a Vision account's Mux connection to UDP
 children and drops the whole connection on the first TCP child — the same
 rule its XHTTP inbound applies. Xray's client still sends TCP children there;
-xray-rust refuses the combination up front instead: with
+DMcore refuses the combination up front instead: with
 `xtls-rprx-vision` or `xtls-rprx-vision-udp443`, `mux.concurrency` must be
 negative (`$.outbounds[i].mux.concurrency` otherwise), and
 `xudpConcurrency` pools XUDP while every TCP stream keeps its own Vision
@@ -883,7 +883,7 @@ The HTTP inbound reads `accounts` as Xray-core does, or `users` when
 `accounts` is absent or `null`, so an empty `accounts` requires nothing. Each
 account is an object of a `user` and a `pass`, any strings, an absent or
 `null` field reading as empty. A later account replaces an earlier one with
-the same `user`. xray-rust takes at most 64 accounts, as for SOCKS; Xray-core
+the same `user`. DMcore takes at most 64 accounts, as for SOCKS; Xray-core
 has no limit.
 
 Common fields are `tag`, `protocol`, `listen`, `port`, `settings`, and
@@ -1159,7 +1159,7 @@ that no rule matches is allowed.
   over `delay` when both are set.
 - `logLevel` is the severity at which Xray-core logs a rule's blocked
   connections: `none`, `debug`, `info` (the default, also empty), `warning`
-  or `error`, matched without case; any other value is refused. xray-rust
+  or `error`, matched without case; any other value is refused. DMcore
   writes no log line for a blocked connection, so the level is checked and
   has no other effect.
 - `delay`, `blockDelay` and a nonempty `logLevel` belong to block rules. An
@@ -1171,7 +1171,7 @@ that no rule matches is allowed.
   is not the last hop, and Xray-core ignores its rules; the parser warns and
   drops them.
 - Xray-core's default rules, which block private addresses for connections
-  from its server inbounds, do not arise: xray-rust has only client inbounds.
+  from its server inbounds, do not arise: DMcore has only client inbounds.
   Its default for the connections a [VLESS reverse proxy](#vless-reverse-proxy)'s
   portal opens does: after the rules, every address is blocked.
 
@@ -1244,7 +1244,7 @@ present `response` must be an object whose case-insensitive `type` is `none`
 (the default), `http` or `custom`. `custom` sends the bytes of
 `customResponseData`, which must be padded standard base64 as Go's
 `StdEncoding` decodes it; an absent or `null` value sends nothing, and other
-types ignore the field, as Xray does. xray-rust also limits the decoded reply
+types ignore the field, as Xray does. DMcore also limits the decoded reply
 to 65,535 bytes, so that a UDP flow can receive it in one datagram; Xray sets
 no limit. As in Xray, a `null` or non-object response, a missing or `null`
 type, and any other type fail parsing; unknown keys also fail here, where Go
@@ -1260,7 +1260,7 @@ The handler never resolves a destination, dials, or opens a socket:
   byte-for-byte, as Go's `http.Response.Write` builds it (`HTTP/1.1 403
   Forbidden`, `Cache-Control: max-age=3600, public`, `Connection: close`,
   `Content-Length: 0`, with CRLF line endings), and half-closes; `custom` writes its bytes the same way. Xray holds the link for one second after that
-  reply; xray-rust instead discards late client bytes for at most one second,
+  reply; DMcore instead discards late client bytes for at most one second,
   so unread input does not turn the close into a reset.
 - TUN TCP completes the client handshake in the userspace stack, as Xray's TUN
   inbound does, then sends FIN, preceded by the reply for `http`. Client
@@ -1275,7 +1275,7 @@ The handler never resolves a destination, dials, or opens a socket:
   datagrams of the flow are discarded rather than routed again, until the
   flow has been idle for the 60-second UDP idle timeout (Xray waits for 30 to
   90 seconds of inactivity), the host closes it, or the SOCKS association
-  ends. Unlike xray-rust, Xray keeps one SOCKS UDP link per client source
+  ends. Unlike DMcore, Xray keeps one SOCKS UDP link per client source
   address, routed by its first destination, and that link also carries the
   client's datagrams to later destinations.
 
@@ -1466,7 +1466,7 @@ shapes of Xray-core v26.7.28, the flat form and the legacy `servers` form:
 ```
 
 The two forms cannot be mixed: Xray silently prefers the flat `address` when
-both are present, while xray-rust rejects the combination. `servers` must hold
+both are present, while DMcore rejects the combination. `servers` must hold
 exactly one entry and `users` at most one, as in Xray. The address is an IP
 literal (brackets allowed) or a domain of 1–255 characters without whitespace
 or control characters, and the port must be nonzero (Xray accepts zero).
@@ -1477,7 +1477,7 @@ type-checked and ignored. Unknown keys fail parsing.
 Credentials are optional. `user` and `pass` are both absent, which offers only
 the no-authentication method, or both strings of 1–255 UTF-8 bytes, which
 offers only RFC 1929 username/password authentication. Xray silently drops a
-`pass` without `user` and sends empty credentials for `users: [{}]`; xray-rust
+`pass` without `user` and sends empty credentials for `users: [{}]`; DMcore
 fails closed on a lone `user` or `pass`, an empty or oversized value, and a
 `users` entry without credentials. Credentials are redacted from the parsed
 model's debug output and are never echoed in diagnostics.
@@ -1491,7 +1491,7 @@ model's debug output and are never echoed in diagnostics.
   encrypted and never take the transport.
 - The request declares the relay socket's real port with an unspecified IP,
   where Xray always sends `0.0.0.0:0`. Servers that admit only the declared
-  client endpoint, such as a password-protected xray-rust SOCKS inbound, pair
+  client endpoint, such as a password-protected DMcore SOCKS inbound, pair
   that port with the control connection's source IP, and Xray-core's own
   SOCKS server admits datagrams only from that IP; the control connection and
   the socket therefore use the same address family, trying the server's
@@ -1549,7 +1549,7 @@ and XHTTP (`packet-up`) in plaintext, the same four over TLS (XHTTP
 (`stream-one`).
 
 Mobile carrier preparation is tracked separately in
-[PR #86](https://github.com/aimalygin/xray-rust/pull/86). UDP support does not
+[PR #86](https://github.com/AMYRmo/DMcore/pull/86). UDP support does not
 remove the requirement to pin proxy hostnames before entering `StaticOnly`
 mode or to install Apple carrier exclusions. The HTTP outbound from #79 is
 described [below](#http-outbound).
@@ -1587,7 +1587,7 @@ Credentials are absent, which sends no `Proxy-Authorization`, or a `user` of
 may contain control characters, which RFC 7617 excludes. A missing `pass` is
 the empty password, so a token-only proxy works as in Xray. Xray silently drops
 a flat `pass` without `user`, ignores an empty `user`, and sends empty Basic
-credentials for `users: [{}]`; xray-rust rejects all three. Credentials are
+credentials for `users: [{}]`; DMcore rejects all three. Credentials are
 redacted from the parsed model's debug output and never echoed in diagnostics.
 
 `headers` adds request headers, set on each `CONNECT` as Xray-core v26.10.31
@@ -1634,7 +1634,7 @@ rather than being converted to Punycode as Go does.
 - Only status 200 opens the tunnel, as in the pinned Xray client, although RFC
   9110 allows any 2xx; 407 and every other status fail the flow without echoing
   the proxy's reason phrase. Xray-core tries a failed tunnel five times, each
-  retry 100 ms later than the one before, a refusal included; xray-rust tries
+  retry 100 ms later than the one before, a refusal included; DMcore tries
   once. The status line must be `HTTP/1.0` or `HTTP/1.1`,
   header lines must be well formed (bare `LF` line ends and obs-fold are
   accepted), and `Content-Length` or `Transfer-Encoding` on the 200 are ignored
@@ -1911,7 +1911,7 @@ The accepted `xhttpSettings` surface is:
 - `xmux`, with `maxConcurrency`, `maxConnections`, `cMaxReuseTimes`,
   `hMaxRequestTimes`, `hMaxReusableSecs`, and `hKeepAlivePeriod`.
 
-`h2StreamReceiveWindow` is an optional **xray-rust extension**, in bytes.
+`h2StreamReceiveWindow` is an optional **DMcore extension**, in bytes.
 It accepts an integer from **65,535 through 16,777,216** inclusive. An absent
 field or `null` selects **4,194,304 bytes (4 MiB)**; zero, fractional numbers,
 strings and ranges are rejected. It controls the receive window of each
@@ -2003,7 +2003,7 @@ count, and reusable lifetime. Enabling positive `maxConnections` together with
 positive `maxConcurrency` is rejected as Xray rejects it. An explicit default
 settings block (`"xhttpSettings": {}`) uses v26.7.28's three-client-slot
 `maxConnections` pool. If both settings pointers are absent or null, Xray
-skips `SplitHTTPConfig.Build` and leaves XMUX zero-valued; xray-rust preserves
+skips `SplitHTTPConfig.Build` and leaves XMUX zero-valued; DMcore preserves
 that distinction. H2/H3 keep capacity-aware reusable connection pools; H1
 reuses only packet-upload sockets whose response was fully consumed. The
 scheduler is shared by every cached selection of one outbound, including TCP
@@ -3228,7 +3228,7 @@ xdns and xicmp.
 Xray-core v26.11.9 registers `filter` in both `finalmask.tcp` and
 `finalmask.udp`. A server uses it to drop incoming connections and
 datagrams by their source address; on a client, `WrapConnClient` and
-`WrapPacketConnClient` return the connection unchanged. xray-rust does
+`WrapPacketConnClient` return the connection unchanged. DMcore does
 what Xray-core's client does: it reads and validates every filter, on any
 outbound and in either list, then leaves it out, so a carrier with filters
 sends exactly what it sends without them.
@@ -3507,7 +3507,7 @@ config id, key and payload are drawn per connection, as uTLS draws them.
 
 uTLS varies two further fields per connection, and so do we:
 
-| Field | uTLS | xray-rust |
+| Field | uTLS | DMcore |
 | --- | --- | --- |
 | HPKE AEAD, Firefox profiles | draws AES-128-GCM or ChaCha20-Poly1305 | drawn per connection |
 | HPKE AEAD, Chrome profiles | AES-128-GCM only (`BoringGREASEECH` declares one suite) | fixed, matching |
@@ -3619,7 +3619,7 @@ fails. An endpoint written as an IP address is dialed as it is.
 Xray-core v26.10.31 deprecates freedom's own `settings.domainStrategy` (and
 `settings.targetStrategy`, which wins when nonempty), as well as an outbound
 `targetStrategy` on freedom, and migrates them into `sockopt.domainStrategy`.
-xray-rust migrates them the same way, with equivalent notices: the
+DMcore migrates them the same way, with equivalent notices: the
 outbound `targetStrategy` wins, then the freedom setting, and either one
 replaces a `sockopt` value. On freedom, config verdicts for these fields match
 `xray run -test`.
@@ -3627,15 +3627,15 @@ replaces a `sockopt` value. On freedom, config verdicts for these fields match
 Differences from Xray-core:
 
 - Xray-core resolves with its DNS client, and when a `Use` strategy finds
-  nothing it hands the domain to the system resolver. xray-rust's freedom
+  nothing it hands the domain to the system resolver. DMcore's freedom
   resolves through the managed resolver in both cases, as it already does for
   `AsIs`, where Xray-core uses the system resolver. A name known only to
   `dns.hosts` therefore still connects after a `Use` fallback.
 - Xray-core dials one random permitted address per attempt and retries up to
-  five times. xray-rust tries the permitted addresses in order, as for any
+  five times. DMcore tries the permitted addresses in order, as for any
   other candidates, and a UDP flow takes the first one.
 - Xray-core's WireGuard picks one of the addresses kept at random.
-  xray-rust's takes the first. MASQUE reads it for its server's address the
+  DMcore's takes the first. MASQUE reads it for its server's address the
   same way.
 - Outbounds other than freedom accept only `AsIs` in `targetStrategy`, and
   those other than freedom, WireGuard and MASQUE only `AsIs` in
