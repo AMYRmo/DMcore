@@ -5,13 +5,13 @@ SDKs for VPN apps on iOS, tvOS, macOS and Android.**
 
 [![CI](https://github.com/AMYRmo/DMcore/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AMYRmo/DMcore/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/AMYRmo/DMcore?sort=semver)](https://github.com/AMYRmo/DMcore/releases/latest)
-[![Maven Central](https://img.shields.io/maven-central/v/io.github.aimalygin/DMcore-mobile?label=maven%20central)](https://central.sonatype.com/artifact/io.github.aimalygin/DMcore-mobile)
+[![Maven Central](https://img.shields.io/maven-central/v/io.github.aimalygin/xray-rust-mobile?label=maven%20central)](https://central.sonatype.com/artifact/io.github.aimalygin/xray-rust-mobile)
 [![License: MPL 2.0](https://img.shields.io/badge/license-MPL--2.0-blue)](LICENSE)
 ![Platforms](https://img.shields.io/badge/platforms-iOS%20%7C%20tvOS%20%7C%20macOS%20%7C%20Android-lightgrey)
 ![Rust](https://img.shields.io/badge/rust-1.96-orange)
 
 [Website](https://DMcore.aimalygin.chatgpt.site) ·
-[Mobile SDK](https://github.com/aimalygin/DMcore-mobile) ·
+[Mobile SDK](https://github.com/aimalygin/xray-rust-mobile) ·
 [Status](docs/status.md) ·
 [Config compatibility](docs/config-compatibility.md) ·
 [Benchmarks](#benchmarks) ·
@@ -312,14 +312,14 @@ ID, endpoint, or subscription URL.
 ### Android
 
 Prebuilt SDK packages are published from
-[`DMcore-mobile`](https://github.com/aimalygin/DMcore-mobile); each mobile
+[`xray-rust-mobile`](https://github.com/aimalygin/xray-rust-mobile); each mobile
 release pins a reviewed core commit and ships checksums and a release manifest.
 Stable versions are on Maven Central, no GitHub credentials needed; each
 release also carries the standalone AAR:
 
 ```kotlin
 dependencies {
-    implementation("io.github.aimalygin:DMcore-mobile:0.10.0")
+    implementation("io.github.aimalygin:xray-rust-mobile:0.10.0")
 }
 ```
 
@@ -341,7 +341,7 @@ class AppVpnService : XrayVpnService() {
 ```
 
 The host app still owns `VpnService.prepare`, the foreground notification and
-service type. See the [mobile SDK guide](https://github.com/aimalygin/DMcore-mobile#android-with-gradle)
+service type. See the [mobile SDK guide](https://github.com/aimalygin/xray-rust-mobile#android-with-gradle)
 and [Android integration](platform/android/README.md).
 
 ### Apple
@@ -351,7 +351,7 @@ Add the Swift Package:
 ```swift
 dependencies: [
     .package(
-        url: "https://github.com/aimalygin/DMcore-mobile.git",
+        url: "https://github.com/aimalygin/xray-rust-mobile.git",
         exact: "0.10.0"
     ),
 ]
@@ -368,7 +368,7 @@ final class PacketTunnelProvider: XrayPacketTunnelProvider {}
 ```
 
 Starting a real tunnel needs signing and the Packet Tunnel Network Extension
-entitlement. See the [mobile SDK guide](https://github.com/aimalygin/DMcore-mobile#apple-platforms-with-swift-package-manager)
+entitlement. See the [mobile SDK guide](https://github.com/aimalygin/xray-rust-mobile#apple-platforms-with-swift-package-manager)
 and [Apple integration](platform/apple/README.md).
 
 <details>
@@ -474,7 +474,7 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) first. Run the same Rust checks used by 
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features --locked -- \
   -D warnings -W clippy::perf -W clippy::suspicious
-cargo test --workspace --exclude DMcore-fuzz --all-targets --locked
+cargo test --workspace --exclude xray-rust-fuzz --all-targets --locked
 ```
 
 For a self-contained data-path test that needs no external server:
