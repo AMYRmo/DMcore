@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "Routing matchers and policy evaluation for xray-rust"
+description = "Routing matchers and policy evaluation for DMcore"
 
 [dependencies]
 aho-corasick.workspace = true
