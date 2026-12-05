@@ -26,7 +26,7 @@ use crate::CoreError;
 pub(crate) const XRAY_HTTP_403_RESPONSE: &[u8] = b"HTTP/1.1 403 Forbidden\r\nCache-Control: max-age=3600, public\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
 
 /// Xray keeps a link open for one second after writing a response so that the
-/// client can read it. xray-rust half-closes right after the response and
+/// client can read it. DMcore half-closes right after the response and
 /// spends at most this long discarding late client bytes, so unread input
 /// does not turn the close into a reset that could discard the response.
 pub(crate) const BLACKHOLE_RESPONSE_GRACE: Duration = Duration::from_secs(1);
