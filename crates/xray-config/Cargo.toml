@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "Bounded Xray JSON and geodata parser for xray-rust"
+description = "Bounded Xray JSON and geodata parser for DMcore"
 
 [dependencies]
 base64.workspace = true
