@@ -1070,7 +1070,7 @@ pub enum FreedomRuleAction {
 }
 
 /// The severity at which Xray-core logs the connections a block rule holds,
-/// its `finalRules.logLevel`. xray-rust writes no log line for a blocked
+/// its `finalRules.logLevel`. DMcore writes no log line for a blocked
 /// connection, so the level is read and checked as Xray-core reads it and
 /// changes nothing else.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -2093,7 +2093,7 @@ pub struct RealmMask {
     /// `tlsConfig`, for an HTTPS rendezvous.
     pub tls: Option<TlsSettings>,
     pub ip_mode: RealmIpMode,
-    /// `portMapping`, which xray-rust reads but does not act on yet.
+    /// `portMapping`, which DMcore reads but does not act on yet.
     pub port_mapping: Option<RealmPortMapping>,
 }
 
