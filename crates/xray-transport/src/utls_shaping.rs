@@ -316,7 +316,9 @@ pub(crate) fn apply_utls_profile(
 
     if !profile.supported_versions.is_empty() {
         plan = plan.with_advertised_supported_versions(advertised_supported_versions(
-            profile, draws, ech_enabled,
+            profile,
+            draws,
+            ech_enabled,
         )?);
     }
     if !profile.supported_groups.is_empty() {
