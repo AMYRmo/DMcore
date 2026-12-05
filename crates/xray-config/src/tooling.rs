@@ -74,10 +74,10 @@ pub fn configuration_contract() -> Value {
     json!({
         "schemaVersion": CONFIG_TOOLING_VERSION,
         "coreVersion": crate::version(),
-        "kind": "xray-rust-executable-config-contract",
+        "kind": "dmcore-executable-config-contract",
         "validation": {
             "scope": "parser",
-            "command": ["xray-rust", "config", "check", "--config", "-", "--json"],
+            "command": ["dmcore", "config", "check", "--config", "-", "--json"],
             "rustFunction": "xray_config::tooling::validate_xray_json",
             "acceptance": "Exactly the linked xray-config parser with the same geodata search paths. Warnings do not invalidate an input.",
             "fieldSemantics": "Recognized keys include compatibility-only and restricted fields. Unknown keys fail when their grammar node is parsed. Activation, value types, aliases, cross-field constraints and budgets are enforced by the executable validator.",
