@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "Bounded client protocol primitives for xray-rust"
+description = "Bounded client protocol primitives for DMcore"
 
 [features]
 fuzzing = []
