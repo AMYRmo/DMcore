@@ -1,6 +1,6 @@
 # Project status
 
-`xray-rust` is a mobile/client-first core with a focused compatibility surface
+`DMcore` is a mobile/client-first core with a focused compatibility surface
 for local proxy and mobile TUN integrations. The architecture is designed for
 an embeddable client runtime today and can grow to cover server-side protocols
 in future releases.
@@ -26,7 +26,7 @@ references. Host functional success does not establish performance parity.
 
 The earlier `v0.6.0` stable source preserves the runtime and dependencies of the
 published candidate
-[`v0.6.0-rc.1`](https://github.com/aimalygin/xray-rust/releases/tag/v0.6.0-rc.1),
+[`v0.6.0-rc.1`](https://github.com/AMYRmo/DMcore/releases/tag/v0.6.0-rc.1),
 with the matching [mobile SDK](https://github.com/aimalygin/xray-rust-mobile/releases/tag/v0.6.0-rc.1).
 It adds `IPOnDemand` routing, bounded VLESS 1-RTT/0-RTT encryption with mixed
 relay chains and configurable padding, independent XHTTP `downloadSettings`
@@ -35,7 +35,7 @@ release CI and candidate-bound performance/physical-device gates passed.
 [Published evidence](v06-release-evidence.md#published-v060-rc1) records the
 exact revisions, artifacts and bounded coverage. The original RC remains a
 GitHub-only prerelease; stable core/mobile publication results are available
-from [core v0.6.0](https://github.com/aimalygin/xray-rust/releases/tag/v0.6.0)
+from [core v0.6.0](https://github.com/AMYRmo/DMcore/releases/tag/v0.6.0)
 and [mobile v0.6.0](https://github.com/aimalygin/xray-rust-mobile/releases/tag/v0.6.0).
 The owner confirmed real-application profile import, connect, disconnect and
 reconnect on 2026-09-08 and authorized [stable v0.6.0 publication](v06-stable-promotion.md).
@@ -71,7 +71,7 @@ recorded with its original RC identity.
 | Hysteria 2 / WireGuard | Supported subset since 0.7 | Bounded TCP/UDP client paths, shared imports, native adapters and independent-server tests; v0.8 adds Hysteria Salamander/port hopping, host stream budgets and Android rebind; [configuration limits](config-compatibility.md) and [0.7 performance evidence](v07-performance.md) retain their original acceptance boundaries. |
 | Trojan / Shadowsocks 2022 / VMess AEAD | Implemented in development 0.8 | TCP/UDP, IPv4/IPv6/domains, SOCKS/HTTP/TUN/DNS, shared imports and Swift/Kotlin protocol capabilities introduced in ABI 1.8; current ABI is 1.11. Pinned Xray and independent sing-box matrices pass. SS2022 supports all three 2022 methods and AES identity chains; the same `shadowsocks` outbound also accepts the classic AEAD methods (`aes-128-gcm`, `aes-256-gcm`, `chacha20-poly1305`, `xchacha20-poly1305` and Xray aliases) with Go-derived vectors and live pinned-Xray TCP/UDP/Mux interop. VMess requires absent/zero alterId. Physical-device and release acceptance remain open; see [bounds and evidence](v08-implementation-plan.md). |
 | Shared Mux/XUDP | Implemented in development 0.8 | Bounded pooling for VLESS, Trojan, Shadowsocks (2022 and AEAD) and VMess with cancellation/backpressure tests. XHTTP and VLESS Vision permit UDP Mux only, as the pinned server does; VLESS pools over every carrier, with TLS or REALITY and with VLESS encryption, and is verified against Xray-core `v26.10.21` on SOCKS and TUN (`scripts/check-mux-interop.sh`). VMess also supports standalone XUDP. Exact pool, queue and transport limits are in [configuration compatibility](config-compatibility.md). |
-| SOCKS5 outbound | Implemented in development | Xray `socks` client settings in the flat and legacy `servers` forms, with optional RFC 1929 credentials that travel in cleartext without TLS. TCP `CONNECT` and UDP `UDP ASSOCIATE` over every transport (raw, WebSocket, HTTPUpgrade, gRPC, XHTTP) with none, TLS or REALITY for the control connection since 0.10.0; the association declares the relay socket's real port, ends when the server closes the control connection, and drops bad relay datagrams one by one. Mux is rejected, and `proxySettings` chaining follows the TCP subset. Parser, tooling-fixture, wire and round-trip handshake tests, plus runtime tests through a password-protected xray-rust SOCKS upstream (TCP and UDP echo, rejected login) and a scripted upstream (declared endpoint, control close, malformed and fragmented datagrams), and pinned Xray-core `v26.7.28` TCP/UDP interop in both forms, plain/TLS control, IPv4/IPv6/domain destinations, and TUN UDP/DNS with static bootstrap (`scripts/check-socks-interop.sh`), plus TCP and UDP over each transport and security against Xray-core `v26.10.31`'s SOCKS inbound (`scripts/check-v08-carrier-interop.sh`). The reverse-direction Go-client test preserves the password-UDP restriction; mobile bootstrap is tracked in PR #86; [configuration limits](config-compatibility.md#socks-outbound) |
+| SOCKS5 outbound | Implemented in development | Xray `socks` client settings in the flat and legacy `servers` forms, with optional RFC 1929 credentials that travel in cleartext without TLS. TCP `CONNECT` and UDP `UDP ASSOCIATE` over every transport (raw, WebSocket, HTTPUpgrade, gRPC, XHTTP) with none, TLS or REALITY for the control connection since 0.10.0; the association declares the relay socket's real port, ends when the server closes the control connection, and drops bad relay datagrams one by one. Mux is rejected, and `proxySettings` chaining follows the TCP subset. Parser, tooling-fixture, wire and round-trip handshake tests, plus runtime tests through a password-protected DMcore SOCKS upstream (TCP and UDP echo, rejected login) and a scripted upstream (declared endpoint, control close, malformed and fragmented datagrams), and pinned Xray-core `v26.7.28` TCP/UDP interop in both forms, plain/TLS control, IPv4/IPv6/domain destinations, and TUN UDP/DNS with static bootstrap (`scripts/check-socks-interop.sh`), plus TCP and UDP over each transport and security against Xray-core `v26.10.31`'s SOCKS inbound (`scripts/check-v08-carrier-interop.sh`). The reverse-direction Go-client test preserves the password-UDP restriction; mobile bootstrap is tracked in PR #86; [configuration limits](config-compatibility.md#socks-outbound) |
 | HTTP outbound | Implemented in development | Xray `http` client settings in the flat and legacy `servers` forms with optional Basic credentials, which travel in cleartext without TLS. `CONNECT` over every transport (raw, WebSocket, HTTPUpgrade, gRPC, XHTTP) with none, TLS or REALITY since 0.10.0, status 200 required: HTTP/2 when the raw transport's TLS picks `h2`, with tunnels sharing the connection as in Xray-core v26.10.31, and HTTP/1.1 otherwise; custom `headers` with Go templates are sent as Xray-core v26.10.31 sends them (checked byte for byte against it over HTTP/1.1, field by field over HTTP/2); UDP and Mux are refused, and `proxySettings` chaining follows the TCP subset. Wire, parser, tooling-fixture and in-process runtime tests (IPv4/IPv6/domain targets, early tunnel bytes, refused statuses, HTTP/2 tunnels and shared connections, the HTTP version TLS picks, chaining, probes), Android/Apple carrier bootstrap, and pinned Xray-core `v26.7.28` HTTP-inbound interop in both forms over plain and TLS plus a byte comparison with the Go client's `CONNECT` (`scripts/check-http-interop.sh`); [configuration limits](config-compatibility.md#http-outbound) |
 | Blackhole outbound | Supported | Xray-compatible `none`/`http` responses for SOCKS, HTTP, TUN TCP, and UDP; a UDP flow is dispatched once and discards its datagrams until idle. Works with rules, defaults, and balancer fallbacks. SOCKS/HTTP/TUN integration tests assert the byte-exact 403 reply, FIN close, reset of continued upload, one recorded session per UDP flow, and that no outbound socket is allocated |
 | VLESS reverse proxy (bridge) | Implemented in development 0.10 | A VLESS outbound with `reverse` keeps tunnels to its portal as Xray-core v26.10.31's does, over every carrier, VLESS encryption and Vision included, and serves the portal's TCP and UDP sessions as from an inbound tagged `reverse.tag`, with the portal's client as source and the outbound's email as user; freedom refuses them unless its `finalRules` allow. The portal's frames, the bridge's answers, its control messages and the tunnel request compared with Xray-core's own code on every run, 47 configuration cases against `xray run -test` (45 matching, 2 deliberate), each accepted one building a core but two the core refuses, and live interop with Xray-core as the portal over raw, VLESS encryption, TLS with Vision, WebSocket, gRPC and XHTTP: TCP and UDP services behind the bridge, freedom's refusal, a wrong UUID, the second tunnel after a drain (`scripts/check-reverse-interop.sh`). The portal's side is not supported; [configuration](config-compatibility.md#vless-reverse-proxy) |
@@ -105,7 +105,7 @@ routing rule selects another tagged outbound.
 
 See [configuration compatibility](config-compatibility.md) for accepted values.
 Since `0.6`, the core includes a generated [configuration contract and tooling](config-tooling.md):
-`xray-rust config check --config client.json --json` reports exact parser
+`dmcore config check --config client.json --json` reports exact parser
 diagnostics without starting the core, and `config example` exports canonical
 starting profiles. Parser acceptance is separate from core compilation and host
 runtime validation.
@@ -145,7 +145,7 @@ The default test suite is hermetic and does not require a network connection.
 Local tests that directly launch a user-supplied Go reference binary remain
 ignored by default. Release-candidate tags add a blocking `rc-interop` job that
 checks out exact Xray-core `v26.7.28` commit
-`5ca6f4b7d4dc20a881d4330e498892697627ec0c`, builds the release xray-rust
+`5ca6f4b7d4dc20a881d4330e498892697627ec0c`, builds the release DMcore
 binary, and runs the bounded supported-surface matrix. A weekly pinned job runs
 the broader ignored matrix and resource checks; a separate warning-only weekly
 smoke records the resolved Xray-core `main` revision. Upstream-main evidence
