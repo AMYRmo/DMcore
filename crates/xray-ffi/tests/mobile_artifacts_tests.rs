@@ -564,6 +564,12 @@ fn android_adapter_declares_vpn_service_jni_and_socket_protection() {
     assert!(jni.contains("Java_org_xrayrust_mobile_XrayCore_nativeOutboundHealthSnapshotJson"));
     assert!(jni.contains("Java_org_xrayrust_mobile_XrayCore_nativeConnectionSnapshotJson"));
     assert!(jni.contains("Java_org_xrayrust_mobile_XrayCore_nativeOutboundAccountingSnapshotJson"));
+    assert!(jni.contains("xray_core_autoselect_status_json"));
+    assert!(jni.contains("xray_core_autoselect_pin"));
+    assert!(jni.contains("xray_core_autoselect_network_changed"));
+    assert!(jni.contains("Java_org_xrayrust_mobile_XrayCore_nativeAutoselectStatusJson"));
+    assert!(jni.contains("Java_org_xrayrust_mobile_XrayCore_nativeAutoselectPin"));
+    assert!(jni.contains("Java_org_xrayrust_mobile_XrayCore_nativeAutoselectNetworkChanged"));
     assert!(jni.contains("Java_org_xrayrust_mobile_XrayCore_nativeCloseConnection"));
     assert!(jni.contains("Java_org_xrayrust_mobile_XrayCore_nativePollTunDiagnosticEvent"));
     assert!(jni.contains("xray_tun_poll_tcp_slow_flow_event"));
