@@ -157,6 +157,14 @@ before importing. It is a different parser from `XrayVlessUrlImporter` below
 and accepts a different set of links; see the
 [VLESS import contract](../../docs/vless-profile-import.md).
 
+Development ABI 1.18 additionally provides the DMcore `autoselect`
+outbound: a group of member outbounds with in-core probing, scoring and
+failover (the ZedSecure policy). Read it with
+`XrayCore.autoselectStatusJson()` (a JSON array of group snapshots), pin a
+member with `autoselectPin(group, member)` (empty member unpins), and
+report network changes with `autoselectNetworkChanged()`. All three
+require the `Autoselect` capability.
+
 `XrayVlessUrlImporter.profile(rawUrl)` returns an `XrayImportedProfile` with a
 display name, server address, and JSON config ready for `XrayCore.create` or
 `XrayVpnService.startXrayTunnel`. It accepts a bare link, a link embedded in
