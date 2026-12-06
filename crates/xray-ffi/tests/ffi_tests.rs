@@ -27,7 +27,7 @@ use xray_ffi::{
     XrayTcpFlowSummaryEvent, XrayTcpOpenErrorEvent, XrayTcpRemoteWriteSlowEvent,
     XrayTcpSlowFlowEvent, XrayTunFdClosePolicy, XrayTunFdPacketFormat, XrayTunRuntimeProfile,
     XrayTunStats, XrayUdpQuicBlockedEvent, XrayUdpResponseGapEvent, XrayUdpSlowFlowEvent,
-    XRAY_FFI_ABI_MAJOR, XRAY_FFI_ABI_MINOR, XRAY_FFI_CAPABILITIES,
+    XRAY_FFI_ABI_MAJOR, XRAY_FFI_ABI_MINOR, XRAY_FFI_CAPABILITIES, XRAY_FFI_CAPABILITY_AUTOSELECT,
     XRAY_FFI_CAPABILITY_CONFIG_WARNINGS, XRAY_FFI_CAPABILITY_CONNECTION_MANAGEMENT,
     XRAY_FFI_CAPABILITY_DNS_BOOTSTRAP_POLICY, XRAY_FFI_CAPABILITY_FILE_LOGGING,
     XRAY_FFI_CAPABILITY_GEODATA_SEARCH, XRAY_FFI_CAPABILITY_HYSTERIA2_OUTBOUND,
@@ -736,7 +736,8 @@ fn ffi_reports_exact_current_capabilities() {
         | xray_ffi::XRAY_FFI_CAPABILITY_HTTP_PROFILE_IMPORT
         | xray_ffi::XRAY_FFI_CAPABILITY_OUTBOUND_PROBE_CANCEL
         | xray_ffi::XRAY_FFI_CAPABILITY_TUN_MTU
-        | xray_ffi::XRAY_FFI_CAPABILITY_VLESS_PROFILE_IMPORT;
+        | xray_ffi::XRAY_FFI_CAPABILITY_VLESS_PROFILE_IMPORT
+        | XRAY_FFI_CAPABILITY_AUTOSELECT;
 
     assert_eq!(XRAY_FFI_CAPABILITIES, expected);
     assert_eq!(xray_ffi_capabilities(), expected);
