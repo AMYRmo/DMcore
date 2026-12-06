@@ -3,7 +3,7 @@
 ## Purpose
 
 This document defines the intended shape of a maintained `rustls` fork used by
-`xray-rust`.
+`DMcore`.
 
 The fork repository name is `shaped-rustls`.
 
@@ -19,21 +19,21 @@ behavior in Rust without:
 - switching the whole transport stack to BoringSSL.
 
 The fork must provide a small, generic ClientHello customization surface inside
-`rustls`. `xray-rust` will use that surface to implement Xray-core fingerprint
+`rustls`. `DMcore` will use that surface to implement Xray-core fingerprint
 profiles and REALITY handshake behavior.
 
 This repository is not an Xray implementation. It is a TLS customization layer.
 
 ## Desired End State
 
-`xray-rust` should be able to build a TLS connection through `tokio-rustls`
+`DMcore` should be able to build a TLS connection through `tokio-rustls`
 while still controlling the exact ClientHello shape required by Xray-core
 REALITY fingerprints.
 
 The intended dependency graph is:
 
 ```text
-xray-rust
+DMcore
   |-- rustls        -> this fork
   `-- tokio-rustls
        `-- rustls   -> this same fork
@@ -72,7 +72,7 @@ release, `rustls 0.23.40`.
 Do not use `rustls 0.24.0-dev.0` as the baseline. It is a development
 pre-release, and `tokio-rustls 0.26.4` targets the `rustls 0.23.x` API line.
 
-`xray-rust` should consume the fork through Cargo patching:
+`DMcore` should consume the fork through Cargo patching:
 
 ```toml
 [patch.crates-io]
@@ -117,7 +117,7 @@ not encode Xray-core fingerprint names directly.
 
 ## What Must Stay Outside This Fork
 
-The following belong in `xray-rust`, not in this `rustls` fork:
+The following belong in `DMcore`, not in this `rustls` fork:
 
 - Xray JSON config parsing.
 - VLESS.
@@ -130,7 +130,7 @@ The following belong in `xray-rust`, not in this `rustls` fork:
 - Mapping strings such as `hellochrome_120`, `hellofirefox_120`,
   `randomizednoalpn`, or `safari` to concrete ClientHello profiles.
 
-This fork should provide the mechanism. `xray-rust` should provide the policy.
+This fork should provide the mechanism. `DMcore` should provide the policy.
 
 ## Why This Exists
 
@@ -139,7 +139,7 @@ fingerprint string selects a uTLS `ClientHelloID`. During REALITY setup, Xray
 builds a uTLS handshake state, mutates the ClientHello SessionId with REALITY
 authentication data, and then continues the same TLS handshake.
 
-For compatibility, `xray-rust` needs more than ordinary TLS configuration. It
+For compatibility, `DMcore` needs more than ordinary TLS configuration. It
 needs controlled ClientHello construction and exact transcript continuity.
 
 Plain `rustls` is excellent as a TLS implementation, but it is intentionally not
@@ -161,7 +161,7 @@ by Xray-core:
 
 BoringSSL is also a larger dependency and changes the memory/build profile of
 the project. C/C++ dependencies may be acceptable in general, but the preferred
-path for `xray-rust` is a Rust-first implementation that keeps the current
+path for `DMcore` is a Rust-first implementation that keeps the current
 `rustls`/`tokio-rustls` architecture.
 
 ## Why Not craftls Directly
@@ -172,8 +172,8 @@ customization inside a `rustls` fork. However, it should not be used directly:
 - it is based on `rustls 0.22`,
 - it appears stale,
 - it has only a small set of predefined profiles,
-- it does not expose the full REALITY hooks required by `xray-rust`,
-- `xray-rust` should use `tokio 1.52.3`, `tokio-rustls 0.26.4`, and
+- it does not expose the full REALITY hooks required by `DMcore`,
+- `DMcore` should use `tokio 1.52.3`, `tokio-rustls 0.26.4`, and
   `rustls 0.23.40` for this integration line.
 
 This fork can learn from the craftls approach, but it should be maintained as a
@@ -314,25 +314,25 @@ The plan should not contain Xray-specific fields.
 
 The fork should be able to support this downstream sequence:
 
-1. `xray-rust` selects a fingerprint profile.
-2. `xray-rust` generates or requests a ClientHello plan.
+1. `DMcore` selects a fingerprint profile.
+2. `DMcore` generates or requests a ClientHello plan.
 3. The plan fixes ClientHello random and X25519 key share material.
-4. `xray-rust` derives the REALITY auth key from the local X25519 private key
+4. `DMcore` derives the REALITY auth key from the local X25519 private key
    and server public key.
-5. `xray-rust` constructs and encrypts the REALITY SessionId.
+5. `DMcore` constructs and encrypts the REALITY SessionId.
 6. The fork emits a ClientHello containing that encrypted SessionId.
 7. The exact emitted ClientHello bytes are captured.
 8. The TLS handshake continues using those exact bytes in the transcript.
 
 The fork does not need to understand REALITY. It only needs to provide enough
-mechanism for `xray-rust` to do this safely.
+mechanism for `DMcore` to do this safely.
 
 ## Fingerprint Compatibility Target
 
 The downstream target is Xray-core's supported REALITY fingerprint behavior.
 
 Xray-core maps fingerprint strings to uTLS `ClientHelloID` values. The
-downstream `xray-rust` profile registry should eventually cover all names that
+downstream `DMcore` profile registry should eventually cover all names that
 Xray-core accepts for REALITY, excluding values that Xray-core itself rejects in
 REALITY mode.
 
@@ -346,7 +346,7 @@ At the time of this design, the important profile families include:
 - No-ALPN randomized variants.
 - Legacy uTLS profile names where Xray-core still accepts them.
 
-The profile registry belongs in `xray-rust`. The fork should only make these
+The profile registry belongs in `DMcore`. The fork should only make these
 profiles possible to express.
 
 ## Implementation Principles
@@ -375,7 +375,7 @@ Avoid:
 
 ## Memory And Performance Expectations
 
-`xray-rust` is performance and memory sensitive. The fork must avoid unnecessary
+`DMcore` is performance and memory sensitive. The fork must avoid unnecessary
 runtime cost on the default path.
 
 Requirements:
@@ -423,7 +423,7 @@ The test suite should include:
 9. Tests proving the captured ClientHello is the one used in the transcript.
 10. Negative tests for unsupported or internally inconsistent plans.
 
-Downstream `xray-rust` should add:
+Downstream `DMcore` should add:
 
 - Xray-core/uTLS byte fixtures,
 - REALITY interop tests,
@@ -445,7 +445,7 @@ Maintenance flow:
 3. When upstream releases a security update, merge or rebase promptly.
 4. Run upstream tests.
 5. Run custom ClientHello tests.
-6. Run downstream `xray-rust` integration tests.
+6. Run downstream `DMcore` integration tests.
 7. Document any conflict caused by upstream handshake changes.
 
 Do not let this fork drift into an unrelated TLS implementation.
@@ -484,7 +484,7 @@ Tasks:
 - Add tests for GREASE placeholders if required by the selected first profile.
 
 The first downstream profile should be a single Chrome-like profile, enough to
-replace the current `chrome`-only behavior in `xray-rust`.
+replace the current `chrome`-only behavior in `DMcore`.
 
 ## Third Milestone
 
@@ -494,7 +494,7 @@ Tasks:
 
 - Keep fork API stable.
 - Add missing generic hooks only when required by real Xray-core profiles.
-- Build the Xray/uTLS profile registry in `xray-rust`.
+- Build the Xray/uTLS profile registry in `DMcore`.
 - Add byte-level fixtures against Xray-core or Go uTLS output.
 - Add REALITY interop tests.
 
@@ -512,7 +512,7 @@ The fork should still avoid knowing Xray fingerprint names.
 ## Working Rule For Future Agents
 
 If a proposed change adds Xray concepts to the `rustls` fork, stop and move that
-logic to `xray-rust`.
+logic to `DMcore`.
 
 If a proposed change breaks default `rustls` behavior, stop and redesign it as
 an opt-in customization.

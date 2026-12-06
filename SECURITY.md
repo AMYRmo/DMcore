@@ -10,7 +10,7 @@ configuration, or unredacted logs in a public issue.
 
 Use GitHub's private vulnerability reporting page:
 
-https://github.com/aimalygin/xray-rust/security/advisories/new
+https://github.com/AMYRmo/DMcore/security/advisories/new
 
 If private reporting is unavailable, open a public issue containing no
 sensitive details and ask the maintainer to establish a private channel.

@@ -26,7 +26,7 @@ version = "0.10.1"
 edition = "2021"
 rust-version = "1.96"
 license = "MPL-2.0"
-repository = "https://github.com/aimalygin/xray-rust"
+repository = "https://github.com/AMYRmo/DMcore"
 publish = false
 
 [workspace.dependencies]

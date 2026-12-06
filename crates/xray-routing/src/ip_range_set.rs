@@ -24,7 +24,7 @@ use std::ops::{BitAnd, BitOr, Not};
 /// broadcast, unspecified, benchmarking and TEST-NET ranges. Xray-core
 /// v26.10.31 rewrote its own copy from the IANA special-purpose registries,
 /// but uses it only for freedom's default block-private rule on server
-/// inbounds, which xray-rust does not have; its plaintext-server exemption
+/// inbounds, which DMcore does not have; its plaintext-server exemption
 /// no longer uses this set either.
 pub const PRIVATE_NETWORKS: [Cidr; 18] = [
     Cidr::new_const(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 8),

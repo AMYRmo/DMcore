@@ -39,7 +39,7 @@ gate and publishes the GitHub prerelease itself.
 6. **GitHub release.** Download the record and assemble the assets:
 
    ```bash
-   gh run download <tag-ci-run> --repo aimalygin/xray-rust --name source-tag-validation --dir stv
+   gh run download <tag-ci-run> --repo AMYRmo/DMcore --name source-tag-validation --dir stv
    python3 scripts/make-release-records.py --tag vX.Y.Z \
      --report-commit <main commit from step 4> \
      --report-dir docs/device-results/<YYYY-MM-DD-name> \

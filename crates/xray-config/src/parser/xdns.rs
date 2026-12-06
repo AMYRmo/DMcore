@@ -178,7 +178,7 @@ impl Parser<'_> {
                 if entry.get(key).is_some_and(|value| !value.is_null()) {
                     self.error(
                         format!("{path}.{key}"),
-                        "tlsConfig and quicConfig are for DNS over HTTPS resolvers, which xray-rust does not support yet",
+                        "tlsConfig and quicConfig are for DNS over HTTPS resolvers, which DMcore does not support yet",
                     );
                     valid = false;
                 }
@@ -375,7 +375,7 @@ fn resolver_address(addr: &str) -> Result<XdnsResolver, String> {
         "udp" => XdnsProtocol::Udp,
         "tcp" => XdnsProtocol::Tcp,
         "https" => {
-            return Err("DNS over HTTPS resolvers are not supported by xray-rust yet".into());
+            return Err("DNS over HTTPS resolvers are not supported by DMcore yet".into());
         }
         _ => {
             return Err(format!(
@@ -404,7 +404,7 @@ fn resolver_address(addr: &str) -> Result<XdnsResolver, String> {
     } else {
         let (host, port) = host_port.rsplit_once(':').unwrap_or((host_port, ""));
         let ip = host.parse::<std::net::Ipv4Addr>().map_err(|_| {
-            format!("an xdns resolver must be an IP address, not {host:?}: xray-rust does not resolve resolver names yet")
+            format!("an xdns resolver must be an IP address, not {host:?}: DMcore does not resolve resolver names yet")
         })?;
         (std::net::IpAddr::V4(ip), port)
     };

@@ -521,7 +521,7 @@
       ]
     }
   },
-  "kind": "xray-rust-executable-config-contract",
+  "kind": "dmcore-executable-config-contract",
   "objects": [
     {
       "context": "$.routing.balancers[]",
@@ -1855,7 +1855,7 @@
   "validation": {
     "acceptance": "Exactly the linked xray-config parser with the same geodata search paths. Warnings do not invalidate an input.",
     "command": [
-      "xray-rust",
+      "dmcore",
       "config",
       "check",
       "--config",

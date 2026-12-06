@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for helping improve `xray-rust`. The project prioritizes security,
+Thanks for helping improve `DMcore`. The project prioritizes security,
 protocol compatibility, and bounded resource use over feature breadth.
 
 ## Development setup

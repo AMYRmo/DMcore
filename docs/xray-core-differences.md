@@ -1,14 +1,14 @@
 # Xray-core differences and verification gaps
 
 This records compatibility decisions and unfinished integration work from
-[issues #79](https://github.com/aimalygin/xray-rust/issues/79) and
-[#81](https://github.com/aimalygin/xray-rust/issues/81), and PRs
-[#74](https://github.com/aimalygin/xray-rust/pull/74),
-[#80](https://github.com/aimalygin/xray-rust/pull/80),
-[#82](https://github.com/aimalygin/xray-rust/pull/82),
-[#84](https://github.com/aimalygin/xray-rust/pull/84),
-[#86](https://github.com/aimalygin/xray-rust/pull/86), and
-[#87](https://github.com/aimalygin/xray-rust/pull/87).
+[issues #79](https://github.com/AMYRmo/DMcore/issues/79) and
+[#81](https://github.com/AMYRmo/DMcore/issues/81), and PRs
+[#74](https://github.com/AMYRmo/DMcore/pull/74),
+[#80](https://github.com/AMYRmo/DMcore/pull/80),
+[#82](https://github.com/AMYRmo/DMcore/pull/82),
+[#84](https://github.com/AMYRmo/DMcore/pull/84),
+[#86](https://github.com/AMYRmo/DMcore/pull/86), and
+[#87](https://github.com/AMYRmo/DMcore/pull/87).
 The [configuration contract](config-compatibility.md) remains authoritative for
 accepted fields. This document records consequences, evidence, and follow-up
 checks; it does not expand the supported configuration surface.
@@ -43,13 +43,13 @@ peer restart, response authentication and replay rejection.
 
 ## Reference and evidence
 
-Integration status reviewed on 2026-10-25 against xray-rust main
+Integration status reviewed on 2026-10-25 against DMcore main
 `957827b26c3afdc3420f85bb7ef0568824cebfa5` and Xray-core **v26.7.28**,
 `5ca6f4b7d4dc20a881d4330e498892697627ec0c`. The active (newer) pin is enforced by
 [verify-oracle-fixtures.py](../scripts/verify-oracle-fixtures.py). These historical findings
 do not establish compatibility with every later Xray-core revision.
 
-The [main CI run](https://github.com/aimalygin/xray-rust/actions/runs/40207537967)
+The [main CI run](https://github.com/AMYRmo/DMcore/actions/runs/40207537967)
 passed rust, android, apple, go-oracles, supply-chain, and secrets after #85,
 #86, and #87 were merged. Passing a job establishes the scenarios it exercises,
 not every protocol/platform/transport/API combination or physical-device routing.
@@ -62,8 +62,8 @@ The [changelog](../CHANGELOG.md#unreleased) tracks them as unreleased.
 
 | Change | Evidence | Integration state |
 | --- | --- | --- |
-| [#86: mobile SOCKS carrier bootstrap](https://github.com/aimalygin/xray-rust/pull/86), `312f26477b696789a7978e71e7b293fadcc74127` | Flat/legacy server settings, static mappings and aliases, IPv4/IPv6 literals, and tunnel-owned address rejection; [PR CI](https://github.com/aimalygin/xray-rust/actions/runs/40120289548) and combined main CI passed | Merged |
-| [#87: SOCKS UDP outbound](https://github.com/aimalygin/xray-rust/pull/87), final head `08eba9d87f22c3e5a02a1795a889dd33f4c6c40c` | Declared UDP endpoint and association lifecycle, both relay-address review fixes, pinned UDP/TLS/TUN interop, and the reverse-direction restriction test below; [final PR CI](https://github.com/aimalygin/xray-rust/actions/runs/40157752393) and combined main CI passed | Merged |
+| [#86: mobile SOCKS carrier bootstrap](https://github.com/AMYRmo/DMcore/pull/86), `312f26477b696789a7978e71e7b293fadcc74127` | Flat/legacy server settings, static mappings and aliases, IPv4/IPv6 literals, and tunnel-owned address rejection; [PR CI](https://github.com/AMYRmo/DMcore/actions/runs/40120289548) and combined main CI passed | Merged |
+| [#87: SOCKS UDP outbound](https://github.com/AMYRmo/DMcore/pull/87), final head `08eba9d87f22c3e5a02a1795a889dd33f4c6c40c` | Declared UDP endpoint and association lifecycle, both relay-address review fixes, pinned UDP/TLS/TUN interop, and the reverse-direction restriction test below; [final PR CI](https://github.com/AMYRmo/DMcore/actions/runs/40157752393) and combined main CI passed | Merged |
 
 The combined main run passed all four pinned SOCKS interop tests, both
 relay-address regressions, the foreign-first-sender isolation tests, and the
@@ -141,7 +141,7 @@ a declared `127.0.0.1` endpoint is answered `05 07 00 01 00 00 00 00 00 00` and
 the connection is closed. Under `password` the same reply follows a successful
 login. `CONNECT` succeeds on each of these inbounds; `"udp": true` relays.
 
-xray-rust now gives the explicit `false` case the same reply, creates no relay
+DMcore now gives the explicit `false` case the same reply, creates no relay
 socket, dials nothing and closes the control connection, for noauth and
 password inbounds; `CONNECT` is unchanged. The
 [runtime tests](../crates/xray-core-rs/tests/runtime_data_path_tests/socks_inbound_udp.rs)
@@ -247,8 +247,8 @@ fallback, and that an IPv4-mapped IPv6 proxy literal needs an IPv4 UDP socket,
 matching the TCP connection and #86's Apple carrier exclusions.
 
 The earlier UDP/TUN cases passed locally and in combined main CI. On 2026-10-28,
-the extended suite passed locally at xray-rust
-[`b39987b560b59a213cd0f22e56cd2b208bd3678f`](https://github.com/aimalygin/xray-rust/commit/b39987b560b59a213cd0f22e56cd2b208bd3678f)
+the extended suite passed locally at DMcore
+[`b39987b560b59a213cd0f22e56cd2b208bd3678f`](https://github.com/AMYRmo/DMcore/commit/b39987b560b59a213cd0f22e56cd2b208bd3678f)
 against the clean Xray-core v26.10.21 checkout
 `1b1647cd9ddf0abc34b981d4611fc03bcac1ca74`: eight SOCKS runtime tests and the
 separate TUN UDP/DNS test, with no failures or skips in that script. The affected
@@ -300,7 +300,7 @@ the HTTP/1.1 CONNECT runtime limits below. Imported profiles are exercised by
 `check-http-interop.sh` against the currently pinned Xray-core v26.11.9; HTTPS
 trust/name failures are covered by the local TLS fixture.
 
-The [#79 proposal](https://github.com/aimalygin/xray-rust/issues/79#issuecomment-6400188060)
+The [#79 proposal](https://github.com/AMYRmo/DMcore/issues/79#issuecomment-6400188060)
 is implemented against the HTTP/1.1 path of the pinned
 [Xray HTTP client](https://github.com/XTLS/Xray-core/blob/5ca6f4b7d4dc20a881d4330e498892697627ec0c/proxy/http/client.go).
 The decisions it asked for, with their evidence:
@@ -853,7 +853,7 @@ looked up, as in Xray-core. Deliberate differences:
   that every waiter gave up on still completes and keeps its token, as in
   Xray-core, and Drive's throttle counter, which only its tests read, is not
   kept. The `local` service's retry of Windows sharing violations has no
-  counterpart: xray-rust does not run on Windows.
+  counterpart: DMcore does not run on Windows.
 - Unknown fields in `xdriveSettings`, `s3` and `xmux` fail, as everywhere;
   Go's JSON ignores them and matches field names in any case. Over
   `tlsSettings.alpn` other than exactly `["h3"]` the UDP masks, Salamander
@@ -1446,7 +1446,7 @@ client does not hang up mid-handshake. It verifies the certificate as
 ordinary Web PKI for the server name, finishes TLS, crawls the site over
 HTTP/2 like a browser and only then fails the connection
 (`transport/internet/reality/reality.go` `UClient` and `VerifyPeerCertificate`,
-v26.10.31 lines 101-140 and 207-298). xray-rust does the same:
+v26.10.31 lines 101-140 and 207-298). DMcore does the same:
 
 - a certificate that fails Web PKI verification still aborts the handshake,
   as Go's `x509` check does (against the bundled Web PKI roots the TLS
@@ -1516,12 +1516,12 @@ probe URL carrying `utils.TryDefaultHeadersWith(req.Header, "nav")`, the same
 Chrome navigation persona as its other masqueraded requests, and any response
 counts as alive, the status is never read (`app/observatory/observer.go`
 lines 177-200; `burstObservatory` does the same in
-`app/observatory/burst/ping.go`). xray-rust's observatory now does both: the
+`app/observatory/burst/ping.go`). DMcore's observatory now does both: the
 request head is Xray's `nav` persona in `net/http` order (`Host`,
 `User-Agent`, the sorted map, then the transport's `Accept-Encoding: gzip`),
 and a `503` from the probe URL keeps the outbound healthy. The startup probe
 and the on-demand `probeOutboundUrl` send the same head, so no probe names the
-client, but they are xray-rust APIs with no Go counterpart and keep their
+client, but they are DMcore APIs with no Go counterpart and keep their
 documented 2xx/3xx rule and `HTTP_STATUS` failure.
 
 Differences: probes still speak HTTP/1.1 over a TLS handshake without ALPN,
@@ -1536,7 +1536,7 @@ and `ReadIdleTimeout` set). With x/net v0.62.0, the version v26.11.9 pins
 (its `http2` package is the one v0.61.0 shipped),
 its first SETTINGS frame is ENABLE_PUSH=0, INITIAL_WINDOW_SIZE=4 MiB,
 MAX_FRAME_SIZE=1 MiB, MAX_HEADER_LIST_SIZE=10 MiB, in that order
-(`http2/transport.go` `newClientConn`). xray-rust's XHTTP HTTP/2 client sends
+(`http2/transport.go` `newClientConn`). DMcore's XHTTP HTTP/2 client sends
 the same four settings in the same order (INITIAL_WINDOW_SIZE follows
 `xhttpSettings` when a smaller stream window is configured).
 
@@ -1551,7 +1551,7 @@ so a server SETTINGS that is already buffered is acknowledged first.
 quic-go's `http3` client, which Xray's XHTTP H3 dial uses, opens its control
 stream with a SETTINGS frame holding only MAX_FIELD_SECTION_SIZE = 10 MiB
 (`http3/client.go`, `defaultMaxResponseHeaderBytes`; datagrams and extended
-CONNECT are off, so their settings are absent). xray-rust now announces the
+CONNECT are off, so their settings are absent). DMcore now announces the
 same 10 MiB limit, where h3 used to announce 2^62-1, and the vendored h3 no
 longer sends ENABLE_CONNECT_PROTOCOL, ENABLE_WEBTRANSPORT, H3_DATAGRAM and
 WEBTRANSPORT_MAX_SESSIONS as 0 (`vendor/h3/XRAY-PATCH.md`).
@@ -1566,7 +1566,7 @@ in h3's `finish` is what surfaces it for unknown-length uploads.
 ## uTLS per-connection draws
 
 uTLS draws three parts of every hello per connection, and so does
-xray-rust, on TLS and REALITY alike (resolved in 0.10.0, against uTLS
+DMcore, on TLS and REALITY alike (resolved in 0.10.0, against uTLS
 20261108164504):
 
 - GREASE values. Each hello reads sixteen bytes of BoringSSL GREASE seeds, as
@@ -1763,7 +1763,7 @@ interface, x86-64 and a freedom outbound with `fragment` were not measured.
   for 0.10.0, against uTLS 20261108164504 (Xray-core v26.11.9); see
   [uTLS per-connection draws](#utls-per-connection-draws).
 
-When an item is resolved, update its status, the tested xray-rust and upstream
+When an item is resolved, update its status, the tested DMcore and upstream
 revisions, and links to durable tests/results in the same PR. Update
 [config-compatibility.md](config-compatibility.md) and the generated parser
 contract whenever supported fields change. A green workflow alone does not

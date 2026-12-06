@@ -11,7 +11,7 @@ use xray_core_rs::{TunFdClosePolicy, TunFdPacketFormat, TunRuntimeOptions, TunRu
 
 #[test]
 fn parses_run_dash_config() {
-    let args = parse_cli_args(["xray-rust", "run", "-config", "client.json"]).unwrap();
+    let args = parse_cli_args(["dmcore", "run", "-config", "client.json"]).unwrap();
 
     assert_eq!(
         args,
@@ -23,7 +23,7 @@ fn parses_run_dash_config() {
 
 #[test]
 fn parses_run_double_dash_config() {
-    let args = parse_cli_args(["xray-rust", "run", "--config", "client.json"]).unwrap();
+    let args = parse_cli_args(["dmcore", "run", "--config", "client.json"]).unwrap();
 
     assert_eq!(
         args,
@@ -35,7 +35,7 @@ fn parses_run_double_dash_config() {
 
 #[test]
 fn rejects_unknown_command() {
-    let error = parse_cli_args(["xray-rust", "version"]).unwrap_err();
+    let error = parse_cli_args(["dmcore", "version"]).unwrap_err();
 
     assert!(matches!(
         error,
@@ -45,7 +45,7 @@ fn rejects_unknown_command() {
 
 #[test]
 fn rejects_missing_config_path() {
-    let error = parse_cli_args(["xray-rust", "run", "-config"]).unwrap_err();
+    let error = parse_cli_args(["dmcore", "run", "-config"]).unwrap_err();
 
     assert!(matches!(
         error,
@@ -271,7 +271,7 @@ async fn run_with_shutdown_starts_and_stops_core() {
 
 #[tokio::test]
 async fn run_cli_with_shutdown_rejects_missing_config() {
-    let result = run_cli_with_shutdown(["xray-rust", "run", "-config"], async {}).await;
+    let result = run_cli_with_shutdown(["dmcore", "run", "-config"], async {}).await;
 
     assert!(result.is_err());
     assert!(result

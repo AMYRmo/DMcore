@@ -203,7 +203,7 @@ def main():
     parser.add_argument("--suite", choices=sorted(SUITES), required=True)
     parser.add_argument("--reference-binary", type=Path, required=True)
     parser.add_argument("--reference-sha256", help="pinned binary SHA-256 instead of a Go VCS stamp check")
-    parser.add_argument("--client-binary", type=Path, required=True, help="candidate xray-rust CLI")
+    parser.add_argument("--client-binary", type=Path, required=True, help="candidate DMcore CLI")
     parser.add_argument("--work-dir", type=Path, required=True, help="new private directory")
     args = parser.parse_args()
     os.umask(0o077)

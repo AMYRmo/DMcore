@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "Process, routing, TUN, and protocol benchmark harness for xray-rust"
+description = "Process, routing, TUN, and protocol benchmark harness for DMcore"
 
 [[bin]]
 name = "xray-bench"

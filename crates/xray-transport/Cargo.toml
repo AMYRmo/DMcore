@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "TCP, TLS, REALITY, DNS, and dialing transports for xray-rust"
+description = "TCP, TLS, REALITY, DNS, and dialing transports for DMcore"
 
 [features]
 fuzzing = []

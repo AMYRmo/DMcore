@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Builds the pinned Xray-core and holds the ClientHellos it sends for an empty
 # fingerprint, `chrome`, `hellochrome_155` and `hellochrome_133` to the uTLS
-# fixtures xray-rust's profiles are compared with byte for byte, then runs the
+# fixtures DMcore's profiles are compared with byte for byte, then runs the
 # Rust tests that make that comparison.
 
 readonly WORKSPACE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"

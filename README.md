@@ -1,16 +1,16 @@
-# xray-rust
+# DMcore
 
 **A Rust client core that reads Xray-style configurations, with Swift and Kotlin
 SDKs for VPN apps on iOS, tvOS, macOS and Android.**
 
-[![CI](https://github.com/aimalygin/xray-rust/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/aimalygin/xray-rust/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/aimalygin/xray-rust?sort=semver)](https://github.com/aimalygin/xray-rust/releases/latest)
+[![CI](https://github.com/AMYRmo/DMcore/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AMYRmo/DMcore/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/AMYRmo/DMcore?sort=semver)](https://github.com/AMYRmo/DMcore/releases/latest)
 [![Maven Central](https://img.shields.io/maven-central/v/io.github.aimalygin/xray-rust-mobile?label=maven%20central)](https://central.sonatype.com/artifact/io.github.aimalygin/xray-rust-mobile)
 [![License: MPL 2.0](https://img.shields.io/badge/license-MPL--2.0-blue)](LICENSE)
 ![Platforms](https://img.shields.io/badge/platforms-iOS%20%7C%20tvOS%20%7C%20macOS%20%7C%20Android-lightgrey)
 ![Rust](https://img.shields.io/badge/rust-1.96-orange)
 
-[Website](https://xray-rust.aimalygin.chatgpt.site) ·
+[Website](https://DMcore.aimalygin.chatgpt.site) ·
 [Mobile SDK](https://github.com/aimalygin/xray-rust-mobile) ·
 [Status](docs/status.md) ·
 [Config compatibility](docs/config-compatibility.md) ·
@@ -31,7 +31,7 @@ If you find this project useful, consider supporting its development with a dona
 
 Thank you for your support!
 
-## Why xray-rust
+## Why DMcore
 
 - **Rust core with bounded resources.** Flow budgets, bounded queues,
   timeouts and backpressure bound the TUN path and relays; config, wire-format
@@ -53,7 +53,7 @@ Thank you for your support!
   pinned Xray-core ([verification](docs/verification.md)).
 
 > [!NOTE]
-> `xray-rust` is a client-side core. Security audits are done with Fable 5.1 and
+> `DMcore` is a client-side core. Security audits are done with Fable 5.1 and
 > GPT-6 Sol Daybreak, not by an independent auditor. "Supported" means
 > implemented and covered by tests, not complete behavioral parity with every
 > Xray-core release; see [project status](docs/status.md) and
@@ -149,7 +149,7 @@ flowchart TB
     end
 
     SDK -->|"JSON config, packets or TUN fd,<br/>socket protection"| FFI["xray-ffi<br/>C ABI + Tokio runtime"]
-    CLI["xray-cli<br/>xray-rust run"]
+    CLI["xray-cli<br/>dmcore run"]
     FFI --> Config["xray-config<br/>Xray JSON subset, geodata"]
     CLI --> Config
     Config --> Core
@@ -180,11 +180,11 @@ data paths, and the [C ABI contract](docs/ffi.md) for lifecycle and threading.
 ## Benchmarks
 
 Synthetic same-host comparison from the [2026-10-30 three-engine group](docs/benchmarks/results/2026-10-30-v26.10.21-three-engine/README.md):
-xray-rust `123b9d8d` against Xray-core `v26.10.21` and stable sing-box
+DMcore `123b9d8d` against Xray-core `v26.10.21` and stable sing-box
 `v1.14.4` on an Apple M6 with 32 GB RAM and macOS 27.0. Values are medians of
 five release runs.
 
-| Scenario (lower is better unless noted) | xray-rust | Xray-core | sing-box |
+| Scenario (lower is better unless noted) | DMcore | Xray-core | sing-box |
 | --- | ---: | ---: | ---: |
 | Idle memory, MiB | **4.6** | 27.4 | 30.8 |
 | 1,000 idle SOCKS flows, MiB | **22.7** | 78.6 | omitted |
@@ -197,17 +197,17 @@ five release runs.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/benchmarks/results/2026-10-30-v26.10.21-three-engine/media/memory-rss-dark.svg">
-  <img alt="Peak resident set size, lower is better. Idle: xray-rust 4.6 MiB, Xray-core 27.4, sing-box 30.8. 100 idle flows: xray-rust 7.0, Xray-core 34.6, sing-box 37.6. 1000 idle flows: xray-rust 22.7, Xray-core 78.6, sing-box omitted." src="docs/benchmarks/results/2026-10-30-v26.10.21-three-engine/media/memory-rss-light.svg">
+  <img alt="Peak resident set size, lower is better. Idle: DMcore 4.6 MiB, Xray-core 27.4, sing-box 30.8. 100 idle flows: DMcore 7.0, Xray-core 34.6, sing-box 37.6. 1000 idle flows: DMcore 22.7, Xray-core 78.6, sing-box omitted." src="docs/benchmarks/results/2026-10-30-v26.10.21-three-engine/media/memory-rss-light.svg">
 </picture>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/benchmarks/results/2026-10-30-v26.10.21-three-engine/media/reality-throughput-dark.svg">
-  <img alt="Bulk TCP throughput through a VLESS + REALITY + Vision tunnel, higher is better: xray-rust 22.1 Gbps and Xray-core 19.1; stable sing-box omitted at the recorded client compatibility boundary." src="docs/benchmarks/results/2026-10-30-v26.10.21-three-engine/media/reality-throughput-light.svg">
+  <img alt="Bulk TCP throughput through a VLESS + REALITY + Vision tunnel, higher is better: DMcore 22.1 Gbps and Xray-core 19.1; stable sing-box omitted at the recorded client compatibility boundary." src="docs/benchmarks/results/2026-10-30-v26.10.21-three-engine/media/reality-throughput-light.svg">
 </picture>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/benchmarks/results/2026-10-30-v26.10.21-three-engine/media/geo-memory-dark.svg">
-  <img alt="Peak memory with real geodata loaded, lower is better: xray-rust 9.9 MiB and Xray-core 33.4 MiB." src="docs/benchmarks/results/2026-10-30-v26.10.21-three-engine/media/geo-memory-light.svg">
+  <img alt="Peak memory with real geodata loaded, lower is better: DMcore 9.9 MiB and Xray-core 33.4 MiB." src="docs/benchmarks/results/2026-10-30-v26.10.21-three-engine/media/geo-memory-light.svg">
 </picture>
 
 What these numbers do not show:
@@ -217,7 +217,7 @@ What these numbers do not show:
 - Stable sing-box is omitted from REALITY: its client removes the
   X25519MLKEM768 key share that v26.9.8 and later servers require. Its
   1,000-flow runs did not complete on this host.
-- Setup is slower than Xray-core's: xray-rust replies to SOCKS `CONNECT`
+- Setup is slower than Xray-core's: DMcore replies to SOCKS `CONNECT`
   after routing and dialing, Xray-core before them (see the measurement
   asymmetry note in [benchmark methodology](docs/benchmarks.md)).
 - At `123b9d8d`, 32 parallel XHTTP H3 uploads peaked at 163.3 MiB against
@@ -234,7 +234,7 @@ the method is in [benchmark methodology](docs/benchmarks.md). For 0.7
 regression checks and Hysteria2/WireGuard comparisons, see the
 [0.7 performance record](docs/v07-performance.md). The
 [2026-08-31 RC4 group](docs/benchmarks/results/2026-08-31-v26.7.28/README.md),
-the earlier Xray-core v26.5.9 and the xray-rust DNS charts remain available as
+the earlier Xray-core v26.5.9 and the DMcore DNS charts remain available as
 [historical evidence](docs/benchmarks/results.md).
 
 <details>
@@ -280,13 +280,13 @@ numbers beyond run-to-run spread
 
 ### CLI
 
-Build the `xray-rust` binary, export a starting profile, validate it and run it:
+Build the `DMcore` binary, export a starting profile, validate it and run it:
 
 ```sh
-cargo build --locked -p xray-cli          # produces target/debug/xray-rust
-target/debug/xray-rust config example vless-tls > client.json
-target/debug/xray-rust config check --config client.json --json
-target/debug/xray-rust run -config client.json
+cargo build --locked -p xray-cli          # produces target/debug/dmcore
+target/debug/dmcore config example vless-tls > client.json
+target/debug/dmcore config check --config client.json --json
+target/debug/dmcore run -config client.json
 ```
 
 `config check` parses the profile without starting the core or touching the
@@ -423,7 +423,7 @@ This produces
 
 ```text
 crates/
-├── xray-cli               xray-rust command: run, config check/example/contract
+├── xray-cli               DMcore command: run, config check/example/contract
 ├── xray-config            Xray JSON subset and geodata parser with path-aware diagnostics
 ├── xray-core-rs           lifecycle, inbounds, routing, outbound selection, DNS, TUN runtime
 ├── xray-ffi               stable C ABI with an embedded Tokio runtime

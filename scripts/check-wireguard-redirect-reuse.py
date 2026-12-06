@@ -159,7 +159,7 @@ def main():
     profile = json.loads((args.fixture_dir/'v07-probe.json').read_text())
     client_config = json.loads(profile['cases'][0]['configJSON'])
     client = next(o['settings'] for o in client_config['outbounds'] if o['protocol']=='wireguard')
-    report = {'scope': 'Pinned Xray-core server and official wireguard-go raw client in isolated Linux network namespace; no xray-rust client code', 'xraySha256': hashlib.sha256(pathlib.Path(args.xray_binary).read_bytes()).hexdigest(), 'goReferenceSha256': hashlib.sha256(pathlib.Path(args.go_binary).read_bytes()).hexdigest(), 'cases': []}
+    report = {'scope': 'Pinned Xray-core server and official wireguard-go raw client in isolated Linux network namespace; no DMcore client code', 'xraySha256': hashlib.sha256(pathlib.Path(args.xray_binary).read_bytes()).hexdigest(), 'goReferenceSha256': hashlib.sha256(pathlib.Path(args.go_binary).read_bytes()).hexdigest(), 'cases': []}
     for redirect in [True, False]:
         report['cases'].append(run_case(args, config, client, redirect, args.fixture_dir.parent))
     args.output.write_text(json.dumps(report, indent=2)+'\n')

@@ -6,6 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "Generated uTLS ClientHello profile data used by xray-rust"
+description = "Generated uTLS ClientHello profile data used by DMcore"
 
 [dependencies]

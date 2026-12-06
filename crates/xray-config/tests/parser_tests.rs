@@ -361,7 +361,7 @@ fn parses_the_config_the_apple_vless_url_importer_generates() {
 #[test]
 fn parses_xray_core_reality_split_routing_fixture() {
     // Xray-core oracle:
-    // REPO_ROOT=/path/to/xray-rust
+    // REPO_ROOT=/path/to/DMcore
     // go run ./main run -test -format json \
     //   < "$REPO_ROOT/tests/fixtures/configs/xray_core_reality_split_routing_full.json"
     // Expected: Configuration OK.
@@ -4682,7 +4682,7 @@ fn plaintext_vless_accepts_xray_private_test_and_dotless_servers() {
 #[test]
 fn plaintext_vless_intentionally_rejects_public_legacy_vnext_servers() {
     // Xray v26.7.28 accidentally applies this guard only to its simplified
-    // top-level VLESS shape. The supported xray-rust `vnext` shape is stricter
+    // top-level VLESS shape. The supported DMcore `vnext` shape is stricter
     // by design so a legacy profile cannot silently retain public plaintext.
     for address in [
         "8.8.8.8",

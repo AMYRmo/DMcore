@@ -79,7 +79,7 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           version="${RELEASE_TAG#v}"
-          archive_root="xray-rust-${version}"
+          archive_root="dmcore-${version}"
           output_dir="$RUNNER_TEMP/github-prerelease"
           archive="$output_dir/${archive_root}.tar.gz"
           mkdir -p "$output_dir"
@@ -548,7 +548,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - name: Check out scheduled xray-rust revision
+      - name: Check out scheduled DMcore revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -584,7 +584,7 @@ jobs:
     timeout-minutes: 30
     continue-on-error: true
     steps:
-      - name: Check out scheduled xray-rust revision
+      - name: Check out scheduled DMcore revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -1025,7 +1025,7 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           cd release-bundle
-          archive="xray-rust-${RELEASE_TAG#v}.tar.gz"
+          archive="dmcore-${RELEASE_TAG#v}.tar.gz"
           if [[ ! -f "$archive" ]]; then
             echo "source archive is missing: $archive" >&2
             exit 1
@@ -1035,7 +1035,7 @@ jobs:
             exit 1
           fi
 
-          expected_title="xray-rust $RELEASE_TAG"
+          expected_title="dmcore $RELEASE_TAG"
           expected_body="$(cat release-notes.md)"
 
           expected_tag_object="$(sed -n 's/^tag_object=//p' release-metadata.txt)"

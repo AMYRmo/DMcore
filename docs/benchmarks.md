@@ -220,7 +220,7 @@ same phone's loopback. It uses `devicehost` with a test-only patch and its own
 adb scripts, not this harness, and an unreleased integration build: `main`
 `fbc0e49f` with eight open pull requests. VLESS + Mux downloads failed in all
 ten runs; the shared Mux runtime resets a child whose queue overflows
-([#138](https://github.com/aimalygin/xray-rust/pull/138)).
+([#138](https://github.com/AMYRmo/DMcore/pull/138)).
 
 ## Historical RC4 publication
 
@@ -380,7 +380,7 @@ cargo run --release -p xray-bench -- phase2-probe --iterations 10000 --members 6
 scripts/run-v05-pre-device-benchmarks.sh target/benchmarks/v05-pre-device
 ```
 
-By default, the harness uses `target/debug/xray-rust` or builds it with:
+By default, the harness uses `target/debug/dmcore` or builds it with:
 
 ```sh
 cargo build -p xray-cli --bin xray-rust
@@ -627,7 +627,7 @@ for transport in ws httpupgrade grpc xhttp-h1 xhttp-h2 xhttp-h3; do
         --traffic "$traffic" "${xhttp_args[@]}" \
         --connections "$flows" --iterations 4096 --payload-size 65536 \
         --runs 5 --run-timeout-ms 300000 \
-        --xray-rust-bin target/release/xray-rust \
+        --xray-rust-bin target/release/dmcore \
         --xray-core-dir Xray-core --sing-box-bin "$SING_BOX_BIN"
     done
   done
@@ -645,7 +645,7 @@ for transport in xhttp-h1 xhttp-h2 xhttp-h3; do
       --traffic packet-up --xhttp-mode packet-up \
       --connections "$flows" --iterations 4096 --payload-size 16384 \
       --runs 5 --run-timeout-ms 300000 \
-      --xray-rust-bin target/release/xray-rust --xray-core-dir Xray-core
+      --xray-rust-bin target/release/dmcore --xray-core-dir Xray-core
   done
 done
 ```
@@ -658,7 +658,7 @@ cargo run --release -p xray-bench -- compare \
   --traffic full-duplex --xhttp-mode stream-one \
   --connections 32 --iterations 4096 --payload-size 65536 \
   --runs 5 --run-timeout-ms 300000 \
-  --xray-rust-bin target/release/xray-rust --xray-core-dir Xray-core
+  --xray-rust-bin target/release/dmcore --xray-core-dir Xray-core
 ```
 
 `uplink_write_ops_per_second` counts payload-bearing `write_all` operations
@@ -872,7 +872,7 @@ cargo run -p xray-bench -- compare --workload udp-xudp --xray-core-dir ../../Xra
 cargo run -p xray-bench -- compare --workload vision-xudp --xray-core-dir ../../Xray-core --runs 5 --connections 1 --iterations 1000 --payload-size 512
 ```
 
-The compare command auto-builds `target/debug/xray-rust`, an Xray-core binary, and a sing-box binary under the run directory unless `--no-auto-build` is provided. Every guarded Xray-core auto-build recompiles the exact pinned checkout and replaces its revision-scoped output artifact; xray-rust and sing-box outputs may be reused within a benchmark group. Use `--xray-core-bin <path>` and `--sing-box-bin <path>` to benchmark existing binaries without rebuilding.
+The compare command auto-builds `target/debug/dmcore`, an Xray-core binary, and a sing-box binary under the run directory unless `--no-auto-build` is provided. Every guarded Xray-core auto-build recompiles the exact pinned checkout and replaces its revision-scoped output artifact; xray-rust and sing-box outputs may be reused within a benchmark group. Use `--xray-core-bin <path>` and `--sing-box-bin <path>` to benchmark existing binaries without rebuilding.
 
 ## Publishing Numbers and Charts
 
@@ -896,7 +896,7 @@ published group.
 export SING_BOX_BIN=/path/to/sing-box
 cargo build --release -p xray-cli --bin xray-rust
 cargo run --release -p xray-bench -- compare --workload tcp-bulk-throughput \
-  --xray-rust-bin target/release/xray-rust --xray-core-dir Xray-core \
+  --xray-rust-bin target/release/dmcore --xray-core-dir Xray-core \
   --sing-box-bin "$SING_BOX_BIN" \
   --runs 5 --connections 1 --iterations 2048 --payload-size 4194304 --run-timeout-ms 300000
 ```
@@ -973,34 +973,34 @@ logical clients, and 1000 iterations:
 cargo build --release -p xray-cli --bin xray-rust
 
 cargo run --release -p xray-bench -- run --engine xray-rust \
-  --xray-rust-bin target/release/xray-rust --workload tun-fake-dns \
+  --xray-rust-bin target/release/dmcore --workload tun-fake-dns \
   --runs 5 --connections 16 --iterations 1000 --run-timeout-ms 120000
 cargo run --release -p xray-bench -- run --engine xray-rust \
-  --xray-rust-bin target/release/xray-rust --workload tun-fake-dns-tcp \
+  --xray-rust-bin target/release/dmcore --workload tun-fake-dns-tcp \
   --runs 5 --connections 16 --iterations 1000 --run-timeout-ms 120000
 
 cargo run --release -p xray-bench -- run --engine xray-rust \
-  --xray-rust-bin target/release/xray-rust --workload tun-dns-proxy \
+  --xray-rust-bin target/release/dmcore --workload tun-dns-proxy \
   --transport udp --dns-upstream-transport classic \
   --runs 5 --connections 16 --iterations 1000 --run-timeout-ms 120000
 cargo run --release -p xray-bench -- run --engine xray-rust \
-  --xray-rust-bin target/release/xray-rust --workload tun-dns-proxy \
+  --xray-rust-bin target/release/dmcore --workload tun-dns-proxy \
   --transport tcp --dns-upstream-transport classic \
   --runs 5 --connections 16 --iterations 1000 --run-timeout-ms 120000
 cargo run --release -p xray-bench -- run --engine xray-rust \
-  --xray-rust-bin target/release/xray-rust --workload tun-dns-proxy \
+  --xray-rust-bin target/release/dmcore --workload tun-dns-proxy \
   --transport udp --dns-upstream-transport tcp-routed \
   --runs 5 --connections 16 --iterations 1000 --run-timeout-ms 120000
 cargo run --release -p xray-bench -- run --engine xray-rust \
-  --xray-rust-bin target/release/xray-rust --workload tun-dns-proxy \
+  --xray-rust-bin target/release/dmcore --workload tun-dns-proxy \
   --transport tcp --dns-upstream-transport tcp-routed \
   --runs 5 --connections 16 --iterations 1000 --run-timeout-ms 120000
 cargo run --release -p xray-bench -- run --engine xray-rust \
-  --xray-rust-bin target/release/xray-rust --workload tun-dns-proxy \
+  --xray-rust-bin target/release/dmcore --workload tun-dns-proxy \
   --transport udp --dns-upstream-transport tcp-local \
   --runs 5 --connections 16 --iterations 1000 --run-timeout-ms 120000
 cargo run --release -p xray-bench -- run --engine xray-rust \
-  --xray-rust-bin target/release/xray-rust --workload tun-dns-proxy \
+  --xray-rust-bin target/release/dmcore --workload tun-dns-proxy \
   --transport tcp --dns-upstream-transport tcp-local \
   --runs 5 --connections 16 --iterations 1000 --run-timeout-ms 120000
 ```

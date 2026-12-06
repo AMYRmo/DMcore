@@ -4,7 +4,7 @@ All notable changes will be documented in this file.
 
 In this changelog, the stable channel means a non-prerelease tag eligible for
 registry publication. Published packages are listed in
-[GitHub Releases](https://github.com/aimalygin/xray-rust/releases). All versions
+[GitHub Releases](https://github.com/AMYRmo/DMcore/releases). All versions
 below 1.0 remain pre-1.0 in API and security maturity and do not imply a
 long-term supported release series.
 
@@ -79,7 +79,7 @@ qualification are pending.
 
 Published on 2026-11-15 with exact-candidate release evidence and the
 owner-accepted limitations in the
-[0.10.0 release](https://github.com/aimalygin/xray-rust/releases/tag/v0.10.0).
+[0.10.0 release](https://github.com/AMYRmo/DMcore/releases/tag/v0.10.0).
 
 - A QUIC connection that takes a fresh socket when the OS network changes
   goes on receiving on the socket it left, for three seconds after the first
@@ -1370,7 +1370,7 @@ owner-accepted limitations in the
 
 Published on 2026-11-03 with exact-candidate release evidence and the
 owner-accepted limitations in the
-[0.9.0 release](https://github.com/aimalygin/xray-rust/releases/tag/v0.9.0).
+[0.9.0 release](https://github.com/AMYRmo/DMcore/releases/tag/v0.9.0).
 
 - Require versioned exact-candidate Apple/Android evidence for 0.9 publication.
   SOCKS, HTTP and classic Shadowsocks AEAD each need every device transition on
