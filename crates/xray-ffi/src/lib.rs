@@ -30,7 +30,7 @@ use xray_tun::TunTcpSlowFlowKind;
 use zeroize::Zeroize;
 
 pub const XRAY_FFI_ABI_MAJOR: u32 = 1;
-pub const XRAY_FFI_ABI_MINOR: u32 = 17;
+pub const XRAY_FFI_ABI_MINOR: u32 = 18;
 
 pub const XRAY_FFI_CAPABILITY_CONFIG_WARNINGS: u64 = 1 << 0;
 pub const XRAY_FFI_CAPABILITY_GEODATA_SEARCH: u64 = 1 << 1;
@@ -64,6 +64,7 @@ pub const XRAY_FFI_CAPABILITY_HTTP_PROFILE_IMPORT: u64 = 1 << 27;
 pub const XRAY_FFI_CAPABILITY_OUTBOUND_PROBE_CANCEL: u64 = 1 << 28;
 pub const XRAY_FFI_CAPABILITY_TUN_MTU: u64 = 1 << 29;
 pub const XRAY_FFI_CAPABILITY_VLESS_PROFILE_IMPORT: u64 = 1 << 30;
+pub const XRAY_FFI_CAPABILITY_AUTOSELECT: u64 = 1 << 31;
 
 pub const XRAY_FFI_CAPABILITIES: u64 = XRAY_FFI_CAPABILITY_CONFIG_WARNINGS
     | XRAY_FFI_CAPABILITY_GEODATA_SEARCH
@@ -95,7 +96,8 @@ pub const XRAY_FFI_CAPABILITIES: u64 = XRAY_FFI_CAPABILITY_CONFIG_WARNINGS
     | XRAY_FFI_CAPABILITY_HTTP_PROFILE_IMPORT
     | XRAY_FFI_CAPABILITY_OUTBOUND_PROBE_CANCEL
     | XRAY_FFI_CAPABILITY_TUN_MTU
-    | XRAY_FFI_CAPABILITY_VLESS_PROFILE_IMPORT;
+    | XRAY_FFI_CAPABILITY_VLESS_PROFILE_IMPORT
+    | XRAY_FFI_CAPABILITY_AUTOSELECT;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1502,6 +1504,151 @@ pub unsafe extern "C" fn xray_core_outbound_accounting_snapshot_json(
     }
 }
 
+/// Copies the DMcore autoselect status JSON document (ABI 1.18,
+/// `AUTOSELECT`): an array of group snapshots ordered by group tag, shaped
+/// like the Go core's `StatusJSON`. An empty array means no autoselect
+/// outbound is configured.
+///
+/// Buffer and concurrency semantics match
+/// `xray_core_outbound_selection_snapshot_json`.
+///
+/// # Safety
+///
+/// The pointer and concurrency requirements are the same as
+/// `xray_core_outbound_selection_snapshot_json`.
+#[no_mangle]
+pub unsafe extern "C" fn xray_core_autoselect_status_json(
+    handle: *const XrayCoreHandle,
+    buffer: *mut c_char,
+    buffer_len: usize,
+    written: *mut usize,
+    error: *mut *mut XrayError,
+) -> XrayStatus {
+    unsafe {
+        ffi_status(error, || {
+            xray_core_snapshot_json_inner(
+                handle,
+                buffer,
+                buffer_len,
+                written,
+                SnapshotKind::Autoselect,
+                error,
+            )
+        })
+    }
+}
+
+/// Pins an autoselect group to one member (ABI 1.18, `AUTOSELECT`); an empty
+/// `member_tag` returns to automatic selection. `pinned` receives 1 when the
+/// group and member exist, 0 otherwise.
+///
+/// # Safety
+///
+/// `handle` must either be null or a live core handle. `group_tag` and
+/// `member_tag` must point to valid NUL-terminated UTF-8 strings and
+/// `pinned` to one writable `int32_t`. This function may run concurrently
+/// with data-path and snapshot calls, but not lifecycle calls or
+/// `xray_core_free`.
+#[no_mangle]
+pub unsafe extern "C" fn xray_core_autoselect_pin(
+    handle: *mut XrayCoreHandle,
+    group_tag: *const c_char,
+    member_tag: *const c_char,
+    pinned: *mut i32,
+    error: *mut *mut XrayError,
+) -> XrayStatus {
+    unsafe {
+        ffi_status(error, || {
+            xray_core_autoselect_pin_inner(handle, group_tag, member_tag, pinned, error)
+        })
+    }
+}
+
+unsafe fn xray_core_autoselect_pin_inner(
+    handle: *mut XrayCoreHandle,
+    group_tag: *const c_char,
+    member_tag: *const c_char,
+    pinned: *mut i32,
+    error: *mut *mut XrayError,
+) -> XrayStatus {
+    unsafe {
+        clear_error(error);
+    }
+    if pinned.is_null() {
+        unsafe {
+            set_error(error, XrayStatus::NullArgument, "pinned output is null");
+        }
+        return XrayStatus::NullArgument;
+    }
+    unsafe {
+        *pinned = 0;
+    }
+    let handle = match unsafe { shared_handle(handle, error) } {
+        Ok(handle) => handle,
+        Err(status) => return status,
+    };
+    let group_tag =
+        match unsafe { required_utf8_argument(group_tag, "autoselect group tag", error) } {
+            Ok(group_tag) => group_tag,
+            Err(status) => return status,
+        };
+    if member_tag.is_null() {
+        unsafe {
+            set_error(
+                error,
+                XrayStatus::NullArgument,
+                "autoselect member tag is null",
+            );
+        }
+        return XrayStatus::NullArgument;
+    }
+    let member_tag = match unsafe { CStr::from_ptr(member_tag) }.to_str() {
+        Ok(member_tag) => member_tag,
+        Err(source) => unsafe {
+            set_error(
+                error,
+                XrayStatus::InvalidUtf8,
+                format!("autoselect member tag is not valid UTF-8: {source}"),
+            );
+            return XrayStatus::InvalidUtf8;
+        },
+    };
+    let core = match unsafe { loaded_core(handle, error) } {
+        Ok(core) => core,
+        Err(status) => return status,
+    };
+    if core.autoselect_pin(group_tag, member_tag) {
+        unsafe {
+            *pinned = 1;
+        }
+    }
+    XrayStatus::Ok
+}
+
+/// Tells every autoselect group the network changed (ABI 1.18,
+/// `AUTOSELECT`): members are re-measured now.
+///
+/// # Safety
+///
+/// `handle` must either be null or a live core handle. This function may run
+/// concurrently with data-path and snapshot calls, but not lifecycle calls
+/// or `xray_core_free`.
+#[no_mangle]
+pub unsafe extern "C" fn xray_core_autoselect_network_changed(
+    handle: *mut XrayCoreHandle,
+    error: *mut *mut XrayError,
+) -> XrayStatus {
+    unsafe {
+        ffi_result_status(error, || {
+            clear_error(error);
+            let handle = shared_handle(handle, error)?;
+            let core = loaded_core(handle, error)?;
+            core.autoselect_network_changed();
+            Ok(XrayStatus::Ok)
+        })
+    }
+}
+
 /// Requests cancellation of one active or opening managed connection.
 ///
 /// # Safety
@@ -1850,6 +1997,7 @@ enum SnapshotKind {
     Health,
     Connections,
     Accounting,
+    Autoselect,
 }
 
 impl SnapshotKind {
@@ -1859,6 +2007,7 @@ impl SnapshotKind {
             Self::Selection | Self::Health => "outbound snapshot",
             Self::Connections => "connection snapshot",
             Self::Accounting => "outbound accounting snapshot",
+            Self::Autoselect => "autoselect status",
         }
     }
 }
@@ -1891,6 +2040,7 @@ unsafe fn xray_core_snapshot_json_inner(
         SnapshotKind::Health => outbound_health_snapshot_json(core),
         SnapshotKind::Connections => connection_snapshot_json(core),
         SnapshotKind::Accounting => outbound_accounting_snapshot_json(core),
+        SnapshotKind::Autoselect => core.autoselect_status_json(),
     };
     unsafe {
         write_utf8_output(
