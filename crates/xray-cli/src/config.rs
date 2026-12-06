@@ -15,8 +15,7 @@ use xray_config::{
 
 use crate::{geodata_dirs_for_config, CliError};
 
-const HELP: &str =
-    "usage: dmcore config check -config <file|-> [--json] [--geodata-dir <dir>]...
+const HELP: &str = "usage: dmcore config check -config <file|-> [--json] [--geodata-dir <dir>]...
        dmcore config contract
        dmcore config example <name>
 
