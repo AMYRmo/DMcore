@@ -4056,7 +4056,21 @@ impl OutboundFactory {
             .count() as u64
     }
 
-    /// Returns the shared brain of the autoselect group at `node`, creating
+    /// Every autoselect group in the graph, creating each shared brain on
+    /// first use. Groups whose members do not resolve are skipped here; the
+    /// dial path refuses them with the same error when traffic arrives.
+    pub(crate) fn autoselect_groups(&self) -> Vec<Arc<autoselect::AutoselectGroup>> {
+        let mut groups: Vec<Arc<autoselect::AutoselectGroup>> = self
+            .graph
+            .nodes()
+            .iter()
+            .filter(|node| node.kind() == OutboundNodeKind::Autoselect)
+            .filter_map(|node| self.autoselect_state(node.id()).ok())
+            .collect();
+        groups.sort_by(|a, b| a.tag.cmp(&b.tag));
+        groups
+    }
+
     /// Returns the shared brain of the autoselect group at `node`, creating
     /// it on first use from the node's config. Member tags resolve against
     /// the graph in config order, then selector prefixes (sorted, like a
