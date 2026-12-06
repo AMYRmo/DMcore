@@ -787,6 +787,66 @@ Java_org_xrayrust_mobile_XrayCore_nativeOutboundAccountingSnapshotJson(
       "xray returned an invalid outbound accounting snapshot length");
 } XRAY_JNI_CATCH_RETURN(env, nullptr)
 
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_xrayrust_mobile_XrayCore_nativeAutoselectStatusJson(
+    JNIEnv *env,
+    jobject,
+    jlong handle) try {
+  return snapshot_json(
+      env,
+      core_from_handle(handle),
+      xray_core_autoselect_status_json,
+      "xray returned an invalid autoselect status length");
+} XRAY_JNI_CATCH_RETURN(env, nullptr)
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_xrayrust_mobile_XrayCore_nativeAutoselectPin(
+    JNIEnv *env,
+    jobject,
+    jlong handle,
+    jstring group_tag,
+    jstring member_tag) try {
+  NativeCore *native = core_from_handle(handle);
+  if (native == nullptr || native->core == nullptr) {
+    return JNI_FALSE;
+  }
+
+  std::string utf8_group_tag;
+  std::string utf8_member_tag;
+  if (!jstring_to_utf8(env, group_tag, &utf8_group_tag) ||
+      !jstring_to_utf8(env, member_tag, &utf8_member_tag)) {
+    return JNI_FALSE;
+  }
+
+  int32_t pinned = 0;
+  XrayError *error = nullptr;
+  XrayStatus status = xray_core_autoselect_pin(
+      native->core,
+      utf8_group_tag.c_str(),
+      utf8_member_tag.c_str(),
+      &pinned,
+      &error);
+  if (!check_status(env, status, error)) {
+    return JNI_FALSE;
+  }
+  return pinned != 0 ? JNI_TRUE : JNI_FALSE;
+} XRAY_JNI_CATCH_RETURN(env, JNI_FALSE)
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_xrayrust_mobile_XrayCore_nativeAutoselectNetworkChanged(
+    JNIEnv *env,
+    jobject,
+    jlong handle) try {
+  NativeCore *native = core_from_handle(handle);
+  if (native == nullptr || native->core == nullptr) {
+    return;
+  }
+
+  XrayError *error = nullptr;
+  XrayStatus status = xray_core_autoselect_network_changed(native->core, &error);
+  check_status(env, status, error);
+} XRAY_JNI_CATCH_VOID(env)
+
 extern "C" JNIEXPORT void JNICALL
 Java_org_xrayrust_mobile_XrayCore_nativeCloseConnection(
     JNIEnv *env,
