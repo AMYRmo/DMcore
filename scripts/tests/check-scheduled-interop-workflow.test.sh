@@ -278,7 +278,7 @@ expected_scheduled_pinned="$(cat <<'EXPECTED'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - name: Check out scheduled xray-rust revision
+      - name: Check out scheduled DMcore revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
@@ -312,7 +312,7 @@ expected_main_smoke="$(cat <<'EXPECTED'
     timeout-minutes: 30
     continue-on-error: true
     steps:
-      - name: Check out scheduled xray-rust revision
+      - name: Check out scheduled DMcore revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false

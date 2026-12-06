@@ -246,7 +246,7 @@ engine_hashes = {
 }
 workspace = pathlib.Path("/tmp/xray-rust-benchmark-workspace")
 engine_paths = {
-    "xray-rust": workspace / "target/release/xray-rust",
+    "xray-rust": workspace / "target/release/dmcore",
     "xray-core": workspace / "target/bench-bin/xray-core-v26.7.28",
     "sing-box": workspace
     / "target/benchmarks/2026-08-29-v26.7.28/comparators/bin/sing-box-v1.13.20",

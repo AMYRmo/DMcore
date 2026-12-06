@@ -110,10 +110,10 @@ common = [
     "--settle-ms", "5000",
     "--runs", "5",
     "--out-dir", "target/benchmarks/xhttp-memory",
-    "--xray-rust-bin", "target/release/xray-rust",
+    "--xray-rust-bin", "target/release/dmcore",
     "--xray-core-dir", "Xray-core",
 ]
-expected = [["build", "--locked", "--release", "-p", "xray-cli", "--bin", "xray-rust"]]
+expected = [["build", "--locked", "--release", "-p", "xray-cli", "--bin", "dmcore"]]
 for flows in (1, 16, 32):
     expected.append(common + [
         "--xhttp-max-post-bytes", "500000",
@@ -246,10 +246,10 @@ common = [
     "--settle-ms", "1",
     "--runs", "5",
     "--out-dir", output,
-    "--xray-rust-bin", "target/release/xray-rust",
+    "--xray-rust-bin", "target/release/dmcore",
     "--xray-core-dir", core_dir,
 ]
-expected = [["build", "--locked", "--release", "-p", "xray-cli", "--bin", "xray-rust"]]
+expected = [["build", "--locked", "--release", "-p", "xray-cli", "--bin", "dmcore"]]
 for flows in (1, 16, 32):
     expected.append(common + [
         "--xhttp-max-post-bytes", "500000",
