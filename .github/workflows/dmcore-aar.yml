@@ -1,0 +1,80 @@
+name: DMcore AAR
+
+# Builds the DMcore Android AAR and publishes it as a draft release
+# (dmcore-v<version>) with SHA256SUMS, for Damavand-rust's
+# tools/fetch-xray-rust-aar.sh. Manual dispatch only.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  AAR_VERSION: 0.10.1-dmcore.1
+
+jobs:
+  android-aar:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select JDK 17
+        run: |
+          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
+
+      - name: Install pinned Android SDK components
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platforms;android-35" \
+            "build-tools;36.0.0" \
+            "ndk;26.3.11579264" \
+            "cmake;3.22.1"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/26.3.11579264" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/26.3.11579264" >> "$GITHUB_ENV"
+
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal
+          rustup default 1.96.0
+          rustup target add --toolchain 1.96.0 \
+            aarch64-linux-android \
+            armv7-linux-androideabi \
+            i686-linux-android \
+            x86_64-linux-android
+
+      - name: Build and verify Android AAR
+        run: bash scripts/build-android-adapter.sh
+
+      - name: Package AAR with checksums
+        run: |
+          mkdir -p "$RUNNER_TEMP/dmcore-aar"
+          cp platform/android/xraymobile/build/outputs/aar/xraymobile-debug.aar \
+            "$RUNNER_TEMP/dmcore-aar/dmcore-mobile-${AAR_VERSION}.aar"
+          cd "$RUNNER_TEMP/dmcore-aar"
+          sha256sum "dmcore-mobile-${AAR_VERSION}.aar" > SHA256SUMS
+          cat SHA256SUMS
+          ls -l
+
+      - name: Publish draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="dmcore-v${AAR_VERSION}"
+          cd "$RUNNER_TEMP/dmcore-aar"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber \
+              "dmcore-mobile-${AAR_VERSION}.aar" SHA256SUMS
+          else
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
+              --draft \
+              --target "$GITHUB_SHA" \
+              --title "DMcore ${AAR_VERSION}" \
+              --notes "DMcore Android AAR ${AAR_VERSION} (autoselect in core, ABI 1.18)." \
+              "dmcore-mobile-${AAR_VERSION}.aar" SHA256SUMS
+          fi

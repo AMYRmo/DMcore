@@ -61,6 +61,7 @@ pub const OUTCOME_SAMPLES: usize = 12;
 pub const OUTCOME_LIFETIME: Duration = Duration::from_secs(5 * 60);
 pub const EVENTS_KEPT: usize = 16;
 pub const STALLED_AFTER: Duration = Duration::from_secs(8);
+pub const MONITOR_TICK: Duration = Duration::from_millis(500);
 pub const DEAD_BACKOFF: [Duration; 6] = [
     Duration::from_secs(15),
     Duration::from_secs(30),
@@ -445,6 +446,9 @@ struct GroupInner {
     events: Vec<SwitchEvent>,
     last_traffic: Option<Instant>,
     idle: bool,
+    /// Last sampled group-level downlink counter (accounting is per selected
+    /// outbound node, and the group is that node).
+    group_counter_value: u64,
 }
 
 /// The shared brain of one autoselect group: selection policy, member health
@@ -504,6 +508,7 @@ impl AutoselectGroup {
                 // for idleAfter after creation and only then goes idle.
                 last_traffic: Some(now),
                 idle: false,
+                group_counter_value: 0,
             }),
             notify: Notify::new(),
             started: AtomicBool::new(false),
@@ -661,6 +666,31 @@ impl AutoselectGroup {
                 }
                 m.counter_value = downlink;
             }
+        }
+    }
+
+    /// The monitor could not launch a due probe (concurrency full): unmark it
+    /// so a later tick launches it, like Go's semaphore default branch.
+    pub fn release_probe(&self, index: usize) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(m) = inner.members.get_mut(index) {
+            m.probing = false;
+            m.probe_started = None;
+        }
+    }
+
+    /// Group-level downlink accounting: the registry counts bytes under the
+    /// group tag, not the member's, so a moving counter is credited to the
+    /// member currently selected.
+    pub fn note_group_bytes(&self, downlink: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        if downlink != inner.group_counter_value {
+            if downlink > 0 {
+                if let Some(sel) = inner.selected {
+                    inner.members[sel].last_bytes_at = Some(Instant::now());
+                }
+            }
+            inner.group_counter_value = downlink;
         }
     }
 
@@ -1306,5 +1336,93 @@ impl AutoselectTcpDialer {
 impl AutoselectUdpDialer {
     pub fn member_udp(&self, index: usize) -> Option<&super::UdpOutbound> {
         self.members.get(index)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn group(members: &[&str]) -> Arc<AutoselectGroup> {
+        AutoselectGroup::new(
+            "proxy".to_owned(),
+            AutoselectSettings::from_config(&AutoselectOutboundSettings::default()),
+            members.iter().map(|tag| (*tag).to_owned()).collect(),
+        )
+    }
+
+    #[test]
+    fn first_selection_is_first_usable_member() {
+        let g = group(&["proxy@0", "proxy@1"]);
+        assert_eq!(g.select(), Some(0));
+        assert_eq!(g.selected_tag().as_deref(), Some("proxy@0"));
+    }
+
+    #[test]
+    fn probe_success_marks_alive_and_status_json_matches_go_shape() {
+        let g = group(&["proxy@0", "proxy@1"]);
+        g.record_probe(0, Ok(Duration::from_millis(120)));
+        let status: serde_json::Value = serde_json::from_str(&g.status_json()).unwrap();
+        assert_eq!(status["tag"], "proxy");
+        assert_eq!(status["selected"], "proxy@0");
+        assert_eq!(status["members"][0]["state"], "alive");
+        assert_eq!(status["members"][0]["delayMs"], 120);
+        assert_eq!(status["members"][0]["samples"], 1);
+        assert_eq!(status["members"][1]["delayMs"], -1);
+        assert!(status.get("pinned").is_none());
+    }
+
+    #[test]
+    fn probe_failure_kills_unknown_member_and_fails_over() {
+        let g = group(&["proxy@0", "proxy@1"]);
+        assert_eq!(g.select(), Some(0));
+        g.record_probe(1, Ok(Duration::from_millis(200)));
+        g.record_probe(0, Err("dial failed".to_owned()));
+        let status: serde_json::Value = serde_json::from_str(&g.status_json()).unwrap();
+        assert_eq!(status["members"][0]["state"], "dead");
+        assert_eq!(status["selected"], "proxy@1");
+    }
+
+    #[test]
+    fn faster_member_wins_during_startup_grace() {
+        let g = group(&["proxy@0", "proxy@1"]);
+        g.record_probe(0, Ok(Duration::from_millis(500)));
+        g.record_probe(1, Ok(Duration::from_millis(100)));
+        assert_eq!(g.selected_tag().as_deref(), Some("proxy@1"));
+    }
+
+    #[test]
+    fn pin_forces_member_and_empty_tag_unpins() {
+        let g = group(&["proxy@0", "proxy@1"]);
+        assert!(g.pin("proxy@1"));
+        assert_eq!(g.selected_tag().as_deref(), Some("proxy@1"));
+        assert!(!g.pin("proxy@9"));
+        assert!(g.pin(""));
+        let status: serde_json::Value = serde_json::from_str(&g.status_json()).unwrap();
+        assert!(status.get("pinned").is_none());
+    }
+
+    #[test]
+    fn due_probes_mark_and_release_unmarks() {
+        let g = group(&["proxy@0", "proxy@1"]);
+        let due = g.due_probes();
+        assert_eq!(due, vec![0, 1]);
+        assert!(g.due_probes().is_empty());
+        g.release_probe(0);
+        assert_eq!(g.due_probes(), vec![0]);
+    }
+
+    #[test]
+    fn plan_is_bounded_by_max_attempts() {
+        let g = group(&["proxy@0", "proxy@1", "proxy@2", "proxy@3", "proxy@4"]);
+        assert_eq!(g.plan().len(), DEFAULT_MAX_ATTEMPTS as usize);
+    }
+
+    #[test]
+    fn short_error_keeps_innermost_cause() {
+        assert_eq!(
+            short_error("transport/internet/websocket: failed to dial > connection reset by peer"),
+            "connection reset by peer"
+        );
     }
 }

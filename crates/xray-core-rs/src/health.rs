@@ -1,3 +1,4 @@
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -6,10 +7,12 @@ use tokio::task::JoinSet;
 use xray_config::{ObservatoryConfig, OBSERVATORY_PROBE_TIMEOUT};
 use xray_transport::{DnsResolver, TransportDialer};
 
+use crate::outbound::autoselect::{AutoselectGroup, MONITOR_TICK};
 use crate::outbound::{OutboundNodeId, OutboundRouter, OutboundSelectionOverlay};
 use crate::startup_probe::{
     run_outbound_url_probe, ProbeStatusPolicy, StartupProbeError, StartupProbeOptions,
 };
+use crate::ConnectionRegistry;
 
 const MAX_CONCURRENT_HEALTH_PROBES: usize = 4;
 
@@ -241,6 +244,173 @@ async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
             return;
         }
     }
+}
+
+/// DMcore: one monitor per autoselect group, mirroring Go `monitor.go`. The
+/// group state machine decides who is due; this loop only launches probes,
+/// samples the downlink counters, and folds results back in.
+pub(crate) struct AutoselectRuntime {
+    group: Arc<AutoselectGroup>,
+    outbound_router: Arc<OutboundRouter>,
+    destination_resolver: Arc<dyn DnsResolver>,
+    bootstrap_resolver: Arc<dyn DnsResolver>,
+    transport_dialer: Arc<TransportDialer>,
+    connection_registry: Arc<ConnectionRegistry>,
+}
+
+impl AutoselectRuntime {
+    pub(crate) fn new(
+        group: Arc<AutoselectGroup>,
+        outbound_router: Arc<OutboundRouter>,
+        destination_resolver: Arc<dyn DnsResolver>,
+        bootstrap_resolver: Arc<dyn DnsResolver>,
+        transport_dialer: Arc<TransportDialer>,
+        connection_registry: Arc<ConnectionRegistry>,
+    ) -> Self {
+        Self {
+            group,
+            outbound_router,
+            destination_resolver,
+            bootstrap_resolver,
+            transport_dialer,
+            connection_registry,
+        }
+    }
+}
+
+pub(crate) async fn run_autoselect_monitor(
+    runtime: AutoselectRuntime,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    runtime.group.started.store(true, Ordering::Release);
+    let concurrency = runtime.group.settings.concurrency.max(1) as usize;
+    let mut tasks: JoinSet<(usize, Result<Duration, String>)> = JoinSet::new();
+    loop {
+        sample_autoselect_counters(&runtime);
+        for index in runtime.group.due_probes() {
+            if tasks.len() >= concurrency {
+                // Too many probes in flight; it stays due for a later tick.
+                runtime.group.release_probe(index);
+                continue;
+            }
+            let group = Arc::clone(&runtime.group);
+            let outbound_router = Arc::clone(&runtime.outbound_router);
+            let destination_resolver = Arc::clone(&runtime.destination_resolver);
+            let bootstrap_resolver = Arc::clone(&runtime.bootstrap_resolver);
+            let transport_dialer = Arc::clone(&runtime.transport_dialer);
+            tasks.spawn(async move {
+                let result = probe_autoselect_member(
+                    &group,
+                    index,
+                    &outbound_router,
+                    &destination_resolver,
+                    &bootstrap_resolver,
+                    &transport_dialer,
+                )
+                .await;
+                (index, result)
+            });
+        }
+
+        tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut shutdown) => {
+                tasks.abort_all();
+                return;
+            }
+            joined = tasks.join_next(), if !tasks.is_empty() => {
+                if let Some(Ok((index, result))) = joined {
+                    runtime.group.record_probe(index, result);
+                }
+            }
+            () = runtime.group.notified() => {}
+            () = tokio::time::sleep(MONITOR_TICK) => {}
+        }
+    }
+}
+
+fn sample_autoselect_counters(runtime: &AutoselectRuntime) {
+    let snapshot = runtime.connection_registry.accounting_snapshot();
+    for outbound in snapshot.outbounds {
+        let Some(tag) = outbound.outbound_tag.as_deref() else {
+            continue;
+        };
+        let downlink = outbound
+            .downlink_bytes
+            .saturating_add(outbound.active_downlink_bytes);
+        if tag == runtime.group.tag {
+            runtime.group.note_group_bytes(downlink);
+        } else {
+            runtime.group.note_bytes(tag, downlink);
+        }
+    }
+}
+
+async fn probe_autoselect_member(
+    group: &AutoselectGroup,
+    index: usize,
+    outbound_router: &OutboundRouter,
+    destination_resolver: &Arc<dyn DnsResolver>,
+    bootstrap_resolver: &Arc<dyn DnsResolver>,
+    transport_dialer: &TransportDialer,
+) -> Result<Duration, String> {
+    let Some(tag) = group.member_tags().get(index).cloned() else {
+        return Err("autoselect member index out of range".to_owned());
+    };
+    let primary = probe_autoselect_url(
+        group,
+        &tag,
+        &group.settings.probe_url,
+        outbound_router,
+        destination_resolver,
+        bootstrap_resolver,
+        transport_dialer,
+    )
+    .await;
+    if primary.is_err() && !group.settings.fallback_probe_url.is_empty() {
+        let fallback = probe_autoselect_url(
+            group,
+            &tag,
+            &group.settings.fallback_probe_url,
+            outbound_router,
+            destination_resolver,
+            bootstrap_resolver,
+            transport_dialer,
+        )
+        .await;
+        if fallback.is_ok() {
+            return fallback;
+        }
+    }
+    primary
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn probe_autoselect_url(
+    group: &AutoselectGroup,
+    tag: &str,
+    url: &str,
+    outbound_router: &OutboundRouter,
+    destination_resolver: &Arc<dyn DnsResolver>,
+    bootstrap_resolver: &Arc<dyn DnsResolver>,
+    transport_dialer: &TransportDialer,
+) -> Result<Duration, String> {
+    // Any HTTP response counts, like Go's probe: getting one at all proves
+    // the path through the member works.
+    run_outbound_url_probe(
+        outbound_router,
+        StartupProbeOptions {
+            url: url.to_owned(),
+            timeout: group.settings.probe_timeout,
+            outbound_tag: Some(tag.to_owned()),
+        },
+        destination_resolver.as_ref(),
+        bootstrap_resolver.as_ref(),
+        transport_dialer,
+        ProbeStatusPolicy::AnyResponse,
+    )
+    .await
+    .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

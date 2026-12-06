@@ -47,6 +47,7 @@ enum class XrayFfiCapability(val mask: Long) {
     OutboundProbeCancel(1L shl 28),
     TunMtu(1L shl 29),
     VlessProfileImport(1L shl 30),
+    Autoselect(1L shl 31),
 }
 
 /** Concurrent flows per Hysteria outbound; all inbounds share one bounded session. */
@@ -793,6 +794,33 @@ class XrayCore private constructor(handle: Long) : Closeable {
         )
     }
 
+    /**
+     * DMcore autoselect status as raw JSON: an array of group snapshots
+     * ordered by group tag, shaped like the Go core's StatusJSON. An empty
+     * array means no autoselect outbound is configured. Requires ABI 1.18.
+     */
+    fun autoselectStatusJson(): String {
+        requireFeature(18, XrayFfiCapability.Autoselect)
+        return withDataPathHandle { nativeAutoselectStatusJson(it) }
+    }
+
+    /**
+     * Pins an autoselect group to one member; an empty [memberTag] returns
+     * to automatic selection. Returns whether group and member exist.
+     * Requires ABI 1.18.
+     */
+    fun autoselectPin(groupTag: String, memberTag: String): Boolean {
+        requireFeature(18, XrayFfiCapability.Autoselect)
+        require(groupTag.isNotEmpty()) { "autoselect group tag must not be empty" }
+        return withDataPathHandle { nativeAutoselectPin(it, groupTag, memberTag) }
+    }
+
+    /** Tells every autoselect group the network changed. Requires ABI 1.18. */
+    fun autoselectNetworkChanged() {
+        requireFeature(18, XrayFfiCapability.Autoselect)
+        withDataPathHandle { nativeAutoselectNetworkChanged(it) }
+    }
+
     fun closeConnection(id: Long) {
         requireCapability(XrayFfiCapability.ConnectionManagement)
         require(id > 0) { "connection id must be positive" }
@@ -1097,6 +1125,9 @@ class XrayCore private constructor(handle: Long) : Closeable {
     private external fun nativeOutboundHealthSnapshotJson(handle: Long): String
     private external fun nativeConnectionSnapshotJson(handle: Long): String
     private external fun nativeOutboundAccountingSnapshotJson(handle: Long): String
+    private external fun nativeAutoselectStatusJson(handle: Long): String
+    private external fun nativeAutoselectPin(handle: Long, groupTag: String, memberTag: String): Boolean
+    private external fun nativeAutoselectNetworkChanged(handle: Long)
     private external fun nativeCloseConnection(handle: Long, connectionId: Long)
     private external fun nativeRebindHysteria(handle: Long): Long
     private external fun nativeRebindWireGuard(handle: Long): Long

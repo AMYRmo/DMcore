@@ -1025,6 +1025,41 @@ impl Core {
         self.connection_registry.accounting_snapshot()
     }
 
+    /// DMcore autoselect status: a JSON array of group snapshots, ordered by
+    /// group tag, shaped like the Go core's `StatusJSON` so hosts parse it
+    /// the way ZedSecure parses its core. Empty array when no autoselect
+    /// outbound is configured.
+    pub fn autoselect_status_json(&self) -> String {
+        let groups = self.outbound_factory().autoselect_groups();
+        let mut out = String::from("[");
+        for (index, group) in groups.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            out.push_str(&group.status_json());
+        }
+        out.push(']');
+        out
+    }
+
+    /// Pins an autoselect group to one member; an empty member tag returns
+    /// to automatic selection. Reports whether group and member exist.
+    pub fn autoselect_pin(&self, group_tag: &str, member_tag: &str) -> bool {
+        self.outbound_factory()
+            .autoselect_groups()
+            .iter()
+            .filter(|group| group.tag == group_tag)
+            .any(|group| group.pin(member_tag))
+    }
+
+    /// Tells every autoselect group the network changed: members are
+    /// re-measured now and the next pick ignores the dwell hysteresis.
+    pub fn autoselect_network_changed(&self) {
+        for group in self.outbound_factory().autoselect_groups() {
+            group.kick();
+        }
+    }
+
     pub fn close_connection(&self, id: ConnectionId) -> Result<u64, ConnectionCloseError> {
         self.connection_registry.close(id)
     }
@@ -1582,6 +1617,26 @@ impl Core {
                     .tasks
                     .push(task);
             }
+        }
+
+        for group in outbound_router.factory().autoselect_groups() {
+            let runtime = health::AutoselectRuntime::new(
+                group,
+                Arc::clone(&outbound_router),
+                Arc::clone(&runtime_dns_resolvers.destination),
+                Arc::clone(&runtime_dns_resolvers.bootstrap),
+                Arc::clone(&self.transport_dialer),
+                Arc::clone(&self.connection_registry),
+            );
+            let task = tokio::spawn(health::run_autoselect_monitor(
+                runtime,
+                self.shutdown.subscribe(),
+            ));
+            self.runtime
+                .as_mut()
+                .expect("running core retains runtime state")
+                .tasks
+                .push(task);
         }
 
         Ok(())

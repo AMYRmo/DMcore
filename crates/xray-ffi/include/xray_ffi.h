@@ -247,7 +247,8 @@ typedef enum XrayFfiCapability {
   XRAY_FFI_CAPABILITY_HTTP_PROFILE_IMPORT = 1 << 27,
   XRAY_FFI_CAPABILITY_OUTBOUND_PROBE_CANCEL = 1 << 28,
   XRAY_FFI_CAPABILITY_TUN_MTU = 1 << 29,
-  XRAY_FFI_CAPABILITY_VLESS_PROFILE_IMPORT = 1 << 30
+  XRAY_FFI_CAPABILITY_VLESS_PROFILE_IMPORT = 1 << 30,
+  XRAY_FFI_CAPABILITY_AUTOSELECT = 1u << 31
 } XrayFfiCapability;
 
 /* ABI 1.9. Outcome written by xray_core_probe_outbound_url through an int32_t.
@@ -378,6 +379,30 @@ XrayStatus xray_core_outbound_accounting_snapshot_json(
     char *buffer,
     size_t buffer_len,
     size_t *written,
+    XrayError **error);
+/* ABI 1.18, AUTOSELECT. DMcore autoselect status: a JSON array of group
+ * snapshots ordered by group tag, shaped like the Go core's StatusJSON.
+ * Empty array when no autoselect outbound is configured. Buffer semantics
+ * match the snapshot documents above. */
+XrayStatus xray_core_autoselect_status_json(
+    const XrayCoreHandle *handle,
+    char *buffer,
+    size_t buffer_len,
+    size_t *written,
+    XrayError **error);
+/* ABI 1.18, AUTOSELECT. Pins a group to one member; an empty member_tag
+ * returns to automatic selection. pinned receives 1 when group and member
+ * exist, 0 otherwise. */
+XrayStatus xray_core_autoselect_pin(
+    XrayCoreHandle *handle,
+    const char *group_tag,
+    const char *member_tag,
+    int32_t *pinned,
+    XrayError **error);
+/* ABI 1.18, AUTOSELECT. Tells every autoselect group the network changed;
+ * members are re-measured now. */
+XrayStatus xray_core_autoselect_network_changed(
+    XrayCoreHandle *handle,
     XrayError **error);
 XrayStatus xray_core_close_connection(
     XrayCoreHandle *handle,
