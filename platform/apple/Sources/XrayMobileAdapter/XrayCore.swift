@@ -169,6 +169,9 @@ public struct XrayFFICapabilities: OptionSet, Equatable, Sendable {
     public static let vlessProfileImport = Self(
         rawValue: UInt64(XRAY_FFI_CAPABILITY_VLESS_PROFILE_IMPORT.rawValue)
     )
+    public static let autoselect = Self(
+        rawValue: UInt64(XRAY_FFI_CAPABILITY_AUTOSELECT.rawValue)
+    )
 }
 
 /// MTU of the host's TUN interface (ABI 1.16). Give the interface and the core
