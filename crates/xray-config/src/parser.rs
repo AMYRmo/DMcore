@@ -45,11 +45,11 @@ use xray_routing::{DomainMatcherSet, DomainMatcherSetBuilder, IpMatcherSet, IpMa
 use crate::model::build_domain_matcher_set;
 use crate::{
     geodata::{default_geodata_dirs, GeodataLoader},
-    AddressPortStrategy, CoreConfig, CustomSocketOption, Diagnostic, DnsConfig, DnsFakeIpConfig,
-    DnsHostTarget, DnsIpFilter, DnsNameServerConfig, DnsOutboundRule, DnsOutboundRuleAction,
-    DnsOutboundSettings, DnsQTypeRange, DnsQueryStrategy, DnsServerConfig, DnsServerEndpoint,
-    DnsServerTransport, DomainHostIndex, DomainMatcher, DomainNameMode, DomainStrategy,
-    FreedomOutboundSettings, FreedomRedirect, GrpcSettings, HappyEyeballsSettings,
+    AddressPortStrategy, AutoselectOutboundSettings, CoreConfig, CustomSocketOption, Diagnostic,
+    DnsConfig, DnsFakeIpConfig, DnsHostTarget, DnsIpFilter, DnsNameServerConfig, DnsOutboundRule,
+    DnsOutboundRuleAction, DnsOutboundSettings, DnsQTypeRange, DnsQueryStrategy, DnsServerConfig,
+    DnsServerEndpoint, DnsServerTransport, DomainHostIndex, DomainMatcher, DomainNameMode,
+    DomainStrategy, FreedomOutboundSettings, FreedomRedirect, GrpcSettings, HappyEyeballsSettings,
     HttpUpgradeSettings, InboundConfig, InboundProtocol, InboundSniffingConfig, IpCidr, Network,
     ObservatoryConfig, OutboundConfig, OutboundProtocol, OutboundProxySettings, OutboundSettings,
     PolicyConfig, PolicyLevelConfig, PolicySystemConfig, QuicBbrProfile, QuicCongestion,
@@ -275,6 +275,40 @@ pub struct ParsedConfig {
 #[error("xray config parse failed")]
 pub struct ConfigParseError {
     pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Structural check of an ECHConfigList (RFC 9849 §4): a uint16 total
+/// length followed by that many bytes of ECHConfig structs, each
+/// `version (0xfe0d, ECH v18) + uint16 contents length + contents`.
+/// At least one entry is required. Shared by the config checker and the
+/// in-core ECH config fetcher, which validates what a DNS server returns
+/// before handing it to rustls.
+pub fn valid_ech_config_list_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() < 2 {
+        return false;
+    }
+    let total = u16::from_be_bytes([bytes[0], bytes[1]]) as usize;
+    if total != bytes.len() - 2 {
+        return false;
+    }
+    let mut rest = &bytes[2..];
+    if rest.is_empty() {
+        return false;
+    }
+    while !rest.is_empty() {
+        if rest.len() < 4 {
+            return false;
+        }
+        if u16::from_be_bytes([rest[0], rest[1]]) != 0xfe0d {
+            return false;
+        }
+        let contents_len = u16::from_be_bytes([rest[2], rest[3]]) as usize;
+        if rest.len() < 4 + contents_len {
+            return false;
+        }
+        rest = &rest[4 + contents_len..];
+    }
+    true
 }
 
 pub fn parse_xray_json(raw: &str) -> Result<ParsedConfig, ConfigParseError> {
@@ -1105,6 +1139,7 @@ impl Parser<'_> {
             Some("socks") => OutboundProtocol::Socks,
             Some("http") => OutboundProtocol::Http,
             Some("masque") => OutboundProtocol::Masque,
+            Some("autoselect") => OutboundProtocol::Autoselect,
             Some(protocol) => {
                 self.error(
                     protocol_path,
@@ -1158,6 +1193,9 @@ impl Parser<'_> {
             }
             OutboundProtocol::Masque => {
                 OutboundSettings::Masque(self.parse_masque_settings(outbound, index)?)
+            }
+            OutboundProtocol::Autoselect => {
+                OutboundSettings::Autoselect(self.parse_autoselect_settings(outbound, index)?)
             }
         };
         let target_strategy = self.domain_strategy_at(
@@ -1270,7 +1308,9 @@ impl Parser<'_> {
             | OutboundSettings::Socks(_)
             | OutboundSettings::Http(_)
             // MASQUE requires TLS.
-            | OutboundSettings::Masque(_) => false,
+            | OutboundSettings::Masque(_)
+            // Autoselect dials no server itself; its members carry their own checks.
+            | OutboundSettings::Autoselect(_) => false,
         };
         if rejects_plaintext_server {
             self.error(
@@ -1502,6 +1542,161 @@ impl Parser<'_> {
         }
     }
 
+    /// Settings of the `autoselect` outbound (DMcore). Mirrors the Go fork's
+    /// `infra/conf/autoselect.go`: durations are Xray duration strings, a zero
+    /// value means "use the built-in default", and at least one of `outbounds`
+    /// / `selector` is required.
+    fn parse_autoselect_settings(
+        &mut self,
+        outbound: &Value,
+        index: usize,
+    ) -> Option<AutoselectOutboundSettings> {
+        let settings_path = format!("$.outbounds[{index}].settings");
+        let settings = match outbound.get("settings") {
+            None | Some(Value::Null) => {
+                self.error(
+                    settings_path,
+                    "autoselect: no member outbounds (set outbounds or selector)",
+                );
+                return None;
+            }
+            Some(Value::Object(_)) => outbound.get("settings").unwrap(),
+            Some(_) => {
+                self.error(settings_path, "autoselect settings must be an object");
+                return None;
+            }
+        };
+        self.reject_unknown_fields(settings, &settings_path, &surface::AUTOSELECT_SETTINGS);
+
+        let outbounds =
+            self.string_array_at(settings, "outbounds", format!("{settings_path}.outbounds"))?;
+        let selector =
+            self.string_array_at(settings, "selector", format!("{settings_path}.selector"))?;
+        if outbounds.is_empty() && selector.is_empty() {
+            self.error(
+                format!("{settings_path}.outbounds"),
+                "autoselect: no member outbounds (set outbounds or selector)",
+            );
+            return None;
+        }
+        // Go's Build rejects a switchRatio outside [0, 1); zero means default.
+        let switch_ratio_permille = match settings.get("switchRatio") {
+            None | Some(Value::Null) => 0,
+            Some(Value::Number(value)) => match value.as_f64() {
+                Some(ratio) if (0.0..1.0).contains(&ratio) => (ratio * 1000.0).round() as u32,
+                _ => {
+                    self.error(
+                        format!("{settings_path}.switchRatio"),
+                        "autoselect switchRatio must be in [0, 1)",
+                    );
+                    return None;
+                }
+            },
+            Some(_) => {
+                self.error(
+                    format!("{settings_path}.switchRatio"),
+                    "autoselect switchRatio must be a number",
+                );
+                return None;
+            }
+        };
+        Some(AutoselectOutboundSettings {
+            outbounds,
+            selector,
+            probe_url: self
+                .optional_string_at(settings, "probeURL", format!("{settings_path}.probeURL"))
+                .unwrap_or_default()
+                .to_owned(),
+            fallback_probe_url: self
+                .optional_string_at(
+                    settings,
+                    "fallbackProbeURL",
+                    format!("{settings_path}.fallbackProbeURL"),
+                )
+                .unwrap_or_default()
+                .to_owned(),
+            probe_timeout: self.duration_at(
+                settings,
+                "probeTimeout",
+                format!("{settings_path}.probeTimeout"),
+            )?,
+            active_interval: self.duration_at(
+                settings,
+                "activeInterval",
+                format!("{settings_path}.activeInterval"),
+            )?,
+            standby_interval: self.duration_at(
+                settings,
+                "standbyInterval",
+                format!("{settings_path}.standbyInterval"),
+            )?,
+            standby_count: self
+                .optional_i32_at(
+                    settings,
+                    "standbyCount",
+                    format!("{settings_path}.standbyCount"),
+                )
+                .unwrap_or_default(),
+            sweep_interval: self.duration_at(
+                settings,
+                "sweepInterval",
+                format!("{settings_path}.sweepInterval"),
+            )?,
+            idle_after: self.duration_at(
+                settings,
+                "idleAfter",
+                format!("{settings_path}.idleAfter"),
+            )?,
+            switch_ratio_permille,
+            switch_min_gain: self.duration_at(
+                settings,
+                "switchMinGain",
+                format!("{settings_path}.switchMinGain"),
+            )?,
+            min_dwell: self.duration_at(
+                settings,
+                "minDwell",
+                format!("{settings_path}.minDwell"),
+            )?,
+            retry: self.optional_bool_at(settings, "retry", format!("{settings_path}.retry")),
+            max_attempts: self
+                .optional_i32_at(
+                    settings,
+                    "maxAttempts",
+                    format!("{settings_path}.maxAttempts"),
+                )
+                .unwrap_or_default(),
+            max_replay_bytes: self
+                .optional_i32_at(
+                    settings,
+                    "maxReplayBytes",
+                    format!("{settings_path}.maxReplayBytes"),
+                )
+                .unwrap_or_default(),
+            attempt_budget: self.duration_at(
+                settings,
+                "attemptBudget",
+                format!("{settings_path}.attemptBudget"),
+            )?,
+            initial: self
+                .optional_string_at(settings, "initial", format!("{settings_path}.initial"))
+                .unwrap_or_default()
+                .to_owned(),
+            interrupt_stalled: self.optional_bool_at(
+                settings,
+                "interruptStalled",
+                format!("{settings_path}.interruptStalled"),
+            ),
+            concurrency: self
+                .optional_i32_at(
+                    settings,
+                    "concurrency",
+                    format!("{settings_path}.concurrency"),
+                )
+                .unwrap_or_default(),
+        })
+    }
+
     /// Freedom's `redirect`, read as Xray-core v26.10.31 reads it: Go's
     /// `net.SplitHostPort`, a decimal port that fits `uint32` and then 16
     /// bits, and `net.ParseAddress` for the host.
@@ -1683,6 +1878,58 @@ impl Parser<'_> {
             Some(Value::Bool(value)) => Some(*value),
             Some(_) => {
                 self.error(path, format!("field `{key}` must be a boolean"));
+                None
+            }
+        }
+    }
+
+    fn string_array_at(&mut self, value: &Value, key: &str, path: String) -> Option<Vec<String>> {
+        match value.get(key) {
+            None | Some(Value::Null) => Some(Vec::new()),
+            Some(Value::Array(items)) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    match item {
+                        Value::String(item) => out.push(item.clone()),
+                        _ => {
+                            self.error(path, format!("field `{key}` must be an array of strings"));
+                            return None;
+                        }
+                    }
+                }
+                Some(out)
+            }
+            Some(_) => {
+                self.error(path, format!("field `{key}` must be an array of strings"));
+                None
+            }
+        }
+    }
+
+    fn duration_at(
+        &mut self,
+        value: &Value,
+        key: &str,
+        path: String,
+    ) -> Option<std::time::Duration> {
+        match value.get(key) {
+            None | Some(Value::Null) => Some(std::time::Duration::ZERO),
+            Some(Value::String(raw)) if raw.is_empty() => Some(std::time::Duration::ZERO),
+            Some(Value::String(raw)) => match parse_xray_duration(raw) {
+                Some(duration) => Some(duration),
+                None => {
+                    self.error(
+                        path,
+                        format!("field `{key}` must be a valid Xray duration string"),
+                    );
+                    None
+                }
+            },
+            Some(_) => {
+                self.error(
+                    path,
+                    format!("field `{key}` must be a duration string or null"),
+                );
                 None
             }
         }

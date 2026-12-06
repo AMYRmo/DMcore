@@ -143,6 +143,7 @@ fn compile_vless_tcp_outbound_one_shot(config: &CoreConfig) -> Result<VlessTcpOu
         | TcpOutbound::Hysteria(_)
         | TcpOutbound::Wireguard(_)
         | TcpOutbound::Masque(_)
+        | TcpOutbound::Autoselect(_)
         | TcpOutbound::Chained { .. } => Err(CoreError::NoSupportedOutbound),
     }
 }
@@ -868,6 +869,7 @@ fn runtime_tun_config_with_tls_vision_vless_domain_server(
             verify_peer_cert_by_name: Vec::new(),
             alpn: Vec::new(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
         }),
         TargetAddr::Domain(domain.to_owned()),
         port,
@@ -1239,6 +1241,7 @@ fn runtime_config_with_tls_vless_domain_server(
                 verify_peer_cert_by_name: Vec::new(),
                 alpn: Vec::new(),
                 ech_config_list: None,
+                ech_dialer_proxy: None,
             }),
             TargetAddr::Domain(domain.to_owned()),
             port,
@@ -1830,6 +1833,7 @@ fn selects_tls_vless_outbound_without_fingerprint() {
             verify_peer_cert_by_name: Vec::new(),
             alpn: Vec::new(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
         }),
         TargetAddr::Ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))),
         443,
@@ -1855,6 +1859,7 @@ fn selects_tls_explicit_server_name_over_domain_outbound() {
             verify_peer_cert_by_name: Vec::new(),
             alpn: Vec::new(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
         }),
         TargetAddr::Domain("vless.test".to_owned()),
         443,
@@ -1879,6 +1884,7 @@ fn selects_tls_server_name_from_domain_outbound_when_missing() {
             verify_peer_cert_by_name: Vec::new(),
             alpn: Vec::new(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
         }),
         TargetAddr::Domain("vless.test".to_owned()),
         443,
@@ -1903,6 +1909,7 @@ fn empty_tls_server_name_falls_back_to_domain_outbound() {
             verify_peer_cert_by_name: Vec::new(),
             alpn: Vec::new(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
         }),
         TargetAddr::Domain("vless.test".to_owned()),
         443,
@@ -1927,6 +1934,7 @@ fn missing_tls_server_name_falls_back_to_ip_outbound() {
             verify_peer_cert_by_name: Vec::new(),
             alpn: Vec::new(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
         }),
         TargetAddr::Ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))),
         443,
@@ -1986,6 +1994,7 @@ fn selects_tls_vision_outbound_for_protected_stream_boundary() {
             verify_peer_cert_by_name: Vec::new(),
             alpn: Vec::new(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
         }),
         TargetAddr::Ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))),
         443,

@@ -25,6 +25,7 @@ pub fn tls_settings() -> TlsClientConfig {
         verify_peer_cert_by_name: vec![],
         alpn: vec![],
         ech_config_list: None,
+        ech_dialer_proxy: None,
         fingerprint: None,
     }
 }

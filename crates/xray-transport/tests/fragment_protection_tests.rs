@@ -93,6 +93,7 @@ async fn protect_rejection_sends_no_tcp_tls_or_reality_bytes() {
             verify_peer_cert_by_name: vec![],
             alpn: vec![],
             ech_config_list: None,
+            ech_dialer_proxy: None,
             fingerprint: None,
         }),
         ConnectorConfig::Reality(RealityClientConfig {

@@ -3007,6 +3007,7 @@ async fn open_tcp_bridge_stream(
             | TcpOutbound::Vless(_)
             | TcpOutbound::Hysteria(_)
             | TcpOutbound::Wireguard(_)
+            | TcpOutbound::Autoselect(_)
                 if upstream
                     .socket_addr()
                     .is_some_and(socket_addr_has_nonzero_scope) =>
@@ -3025,6 +3026,7 @@ async fn open_tcp_bridge_stream(
             | TcpOutbound::Vless(_)
             | TcpOutbound::Hysteria(_)
             | TcpOutbound::Wireguard(_)
+            | TcpOutbound::Autoselect(_)
             | TcpOutbound::Masque(_) => {}
             TcpOutbound::Chained { .. } => {
                 if matches!(
@@ -3057,7 +3059,9 @@ async fn open_tcp_bridge_stream(
         | TcpOutbound::Shadowsocks2022(_)
         | TcpOutbound::Vless(_)
         | TcpOutbound::Hysteria(_)
-        // MASQUE resolves destinations through its tunnel.
+        // MASQUE resolves destinations through its tunnel, and a group
+        // resolves them through its selected member's tunnel.
+        | TcpOutbound::Autoselect(_)
         | TcpOutbound::Masque(_) => context.bootstrap_dns_resolver(),
         TcpOutbound::Wireguard(_) => context.dns_resolver.as_ref(),
         TcpOutbound::Chained { .. } => unreachable!("primary outbound is never a chain wrapper"),
@@ -3553,6 +3557,11 @@ async fn bridge_tcp_flow_inner(
             }
             TcpOutbound::Vless(outbound) => {
                 effective_policy_for_level(&context.config, Some(outbound.user().level)).handshake
+            }
+            // A group has no level of its own; the default handshake bounds
+            // the open.
+            TcpOutbound::Autoselect(_) => {
+                effective_policy_for_level(&context.config, Some(0)).handshake
             }
             TcpOutbound::Chained { .. } => {
                 unreachable!("primary outbound is never a chain wrapper")

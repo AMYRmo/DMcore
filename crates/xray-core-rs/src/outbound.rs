@@ -27,6 +27,7 @@ pub use wireguard::WireguardOutbound;
 pub(crate) mod masque;
 pub use masque::MasqueOutbound;
 mod address_port;
+pub(crate) mod autoselect;
 mod carrier;
 pub(crate) mod datagram;
 mod domain_strategy;
@@ -411,6 +412,9 @@ pub enum TcpOutbound {
     Hysteria(HysteriaOutbound),
     Wireguard(WireguardOutbound),
     Masque(MasqueOutbound),
+    /// DMcore: the autoselect group. Dials through the member its shared
+    /// state currently selects, failing over along the plan.
+    Autoselect(Arc<autoselect::AutoselectTcpDialer>),
     Chained {
         outbound: Box<TcpOutbound>,
         proxy: Box<TcpOutbound>,
@@ -434,6 +438,9 @@ pub enum UdpOutbound {
     Hysteria(HysteriaOutbound),
     Wireguard(WireguardOutbound),
     Masque(MasqueOutbound),
+    /// DMcore: the autoselect group, UDP half. Shares its state with the TCP
+    /// half; the dial handles differ per network.
+    Autoselect(Arc<autoselect::AutoselectUdpDialer>),
 }
 
 impl UdpOutbound {
@@ -609,6 +616,7 @@ impl DnsOutbound {
                     verify_peer_cert_by_name: verify_peer_cert_by_name.clone(),
                     alpn: alpn.clone(),
                     ech_config_list: None,
+                    ech_dialer_proxy: None,
                     fingerprint: fingerprint.clone(),
                 }))
             }
@@ -1265,7 +1273,8 @@ impl TcpOutbound {
             | Self::Shadowsocks2022(_)
             | Self::Hysteria(_)
             | Self::Wireguard(_)
-            | Self::Masque(_) => None,
+            | Self::Masque(_)
+            | Self::Autoselect(_) => None,
             Self::Chained { .. } => unreachable!("primary outbound is never a chain wrapper"),
         }
     }
@@ -1331,6 +1340,12 @@ impl ResolvedTcpConnector for OutboundProxyTcpConnector {
             TcpOutbound::Hysteria(_) => Err(TransportError::ChainedOutbound(
                 "Hysteria chaining is unsupported".into(),
             )),
+            // A group never carries proxy_settings (rejected at compile), so
+            // it is never the inner hop of a chain; if one ever arrives here
+            // it is unsupported, like the other tunnel protocols.
+            TcpOutbound::Autoselect(_) => Err(TransportError::ChainedOutbound(
+                "autoselect chaining is unsupported".into(),
+            )),
             TcpOutbound::Trojan(outbound) => outbound
                 .open_resolved(
                     original_target,
@@ -1393,7 +1408,7 @@ impl ResolvedTcpConnector for OutboundProxyTcpConnector {
     }
 }
 
-fn prepare_outbound_proxy_dialer<'a>(
+pub(crate) fn prepare_outbound_proxy_dialer<'a>(
     proxy: &'a TcpOutbound,
     dns_resolver: &'a dyn DnsResolver,
     transport_dialer: &'a TransportDialer,
@@ -1459,6 +1474,11 @@ fn prepare_outbound_proxy_dialer<'a>(
             TcpOutbound::Hysteria(_) => {
                 return Err(CoreError::UnsupportedOutboundProxyNetwork("Hysteria"))
             }
+            // A group selects a member per connection; it cannot be the
+            // pre-built dialer of a chain.
+            TcpOutbound::Autoselect(_) => {
+                return Err(CoreError::UnsupportedOutboundProxyNetwork("autoselect"));
+            }
             // Ports are filled in per connection, from the next hop's server
             // unless the redirect names one.
             TcpOutbound::Freedom(freedom) => match freedom.redirect_address() {
@@ -1497,6 +1517,7 @@ fn proxy_chain_requires_local_resolution(proxy: &TcpOutbound) -> bool {
         | TcpOutbound::Shadowsocks2022(_)
         | TcpOutbound::Hysteria(_)
         | TcpOutbound::Wireguard(_)
+        | TcpOutbound::Autoselect(_)
         | TcpOutbound::Masque(_) => false,
         TcpOutbound::Freedom(freedom) => match proxy {
             TcpOutbound::Chained { proxy, .. } => proxy_chain_requires_local_resolution(proxy),
@@ -1621,6 +1642,7 @@ pub enum OutboundNodeKind {
     Loopback,
     Socks,
     Http,
+    Autoselect,
     Selector,
 }
 
@@ -1838,6 +1860,7 @@ impl OutboundGraph {
                     OutboundSettings::Loopback(_) => OutboundNodeKind::Loopback,
                     OutboundSettings::Socks(_) => OutboundNodeKind::Socks,
                     OutboundSettings::Http(_) => OutboundNodeKind::Http,
+                    OutboundSettings::Autoselect(_) => OutboundNodeKind::Autoselect,
                 },
             })
             .collect::<Vec<_>>();
@@ -2743,6 +2766,9 @@ pub struct OutboundFactory {
     selection: Arc<OutboundSelectionOverlay>,
     sessions_closed: std::sync::atomic::AtomicBool,
     parallel_vmess_relays: Arc<tokio::sync::Semaphore>,
+    /// One shared brain per autoselect group node, created on first use and
+    /// shared by its TCP half, its UDP half, the monitor and the FFI.
+    autoselect_states: Mutex<HashMap<OutboundNodeId, Arc<autoselect::AutoselectGroup>>>,
 }
 
 const PARALLEL_VMESS_CONNECTIONS: usize = 2;
@@ -2770,6 +2796,7 @@ impl OutboundFactory {
             parallel_vmess_relays: Arc::new(tokio::sync::Semaphore::new(
                 PARALLEL_VMESS_CONNECTIONS,
             )),
+            autoselect_states: Mutex::new(HashMap::new()),
         }
     }
 
@@ -4029,6 +4056,83 @@ impl OutboundFactory {
             .count() as u64
     }
 
+    /// Returns the shared brain of the autoselect group at `node`, creating
+    /// Returns the shared brain of the autoselect group at `node`, creating
+    /// it on first use from the node's config. Member tags resolve against
+    /// the graph in config order, then selector prefixes (sorted, like a
+    /// balancer's selectors). A group with no resolvable member, a member
+    /// that is itself a group, or a self-reference is refused: the core must
+    /// not start with a group that can never dial.
+    fn autoselect_state(
+        &self,
+        node: OutboundNodeId,
+    ) -> Result<Arc<autoselect::AutoselectGroup>, CachedOutboundError> {
+        if let Some(state) = self.autoselect_states.lock().unwrap().get(&node) {
+            return Ok(Arc::clone(state));
+        }
+        let outbound = self
+            .graph
+            .configured_outbound(node)
+            .ok_or(CachedOutboundError::NoSupportedOutbound)?;
+        let OutboundSettings::Autoselect(settings) = &outbound.settings else {
+            return Err(CachedOutboundError::NoSupportedOutbound);
+        };
+        let group_tag = outbound.tag.clone().unwrap_or_default();
+        let cfg = autoselect::AutoselectSettings::from_config(settings);
+        let mut tags: Vec<String> = Vec::new();
+        let push = |tag: &str, tags: &mut Vec<String>| {
+            if tag.is_empty() || tag == group_tag || tags.iter().any(|t| t == tag) {
+                return;
+            }
+            tags.push(tag.to_owned());
+        };
+        for tag in &cfg.outbounds {
+            push(tag, &mut tags);
+        }
+        if !cfg.selector.is_empty() {
+            let mut matched: Vec<String> = self
+                .graph
+                .first_tag_node
+                .keys()
+                .filter(|tag| {
+                    cfg.selector
+                        .iter()
+                        .any(|selector| tag.starts_with(selector.as_str()))
+                })
+                .cloned()
+                .collect();
+            matched.sort();
+            for tag in matched {
+                push(&tag, &mut tags);
+            }
+        }
+        let mut resolved: Vec<String> = Vec::with_capacity(tags.len());
+        for tag in tags {
+            let Some(member_node) = self.graph.node_for_tag(&tag) else {
+                continue;
+            };
+            if member_node == node {
+                return Err(CachedOutboundError::NoSupportedOutbound);
+            }
+            let is_group = self
+                .graph
+                .node(member_node)
+                .is_some_and(|n| n.kind() == OutboundNodeKind::Autoselect);
+            if is_group {
+                return Err(CachedOutboundError::NoSupportedOutbound);
+            }
+            resolved.push(tag);
+        }
+        if resolved.is_empty() {
+            return Err(CachedOutboundError::NoSupportedOutbound);
+        }
+        let state = autoselect::AutoselectGroup::new(group_tag, cfg, resolved);
+        let mut states = self.autoselect_states.lock().unwrap();
+        Ok(Arc::clone(
+            states.entry(node).or_insert_with(|| Arc::clone(&state)),
+        ))
+    }
+
     fn compile_tcp_outbound(
         &self,
         node: OutboundNodeId,
@@ -4094,6 +4198,31 @@ impl OutboundFactory {
             OutboundSettings::Vless(_) => self
                 .cached_vless_outbound(node)
                 .map(|outbound| TcpOutbound::Vless(Box::new(outbound))),
+            OutboundSettings::Autoselect(_) => {
+                // A group dials through its members, never through a proxy
+                // of its own: the members carry their own chains.
+                if outbound.proxy_settings.is_some() {
+                    return Err(CachedOutboundError::UnsupportedOutboundProxyNetwork(
+                        "autoselect",
+                    ));
+                }
+                let state = self.autoselect_state(node)?;
+                let members = state
+                    .member_tags()
+                    .into_iter()
+                    .map(|tag| {
+                        let member_node = self
+                            .graph
+                            .node_for_tag(&tag)
+                            .ok_or(CoreError::NoSupportedOutbound)?;
+                        self.cached_tcp_outbound(member_node)
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(CachedOutboundError::from_core_error)?;
+                Ok(TcpOutbound::Autoselect(Arc::new(
+                    autoselect::AutoselectTcpDialer { state, members },
+                )))
+            }
         }?;
 
         match self.graph.proxy_target(node) {
@@ -4188,6 +4317,24 @@ impl OutboundFactory {
                 self.cached_vless_outbound(node)
                     .map(|outbound| UdpOutbound::Vless(Box::new(outbound)))
             }
+            OutboundSettings::Autoselect(_) => {
+                let state = self.autoselect_state(node)?;
+                let members = state
+                    .member_tags()
+                    .into_iter()
+                    .map(|tag| {
+                        let member_node = self
+                            .graph
+                            .node_for_tag(&tag)
+                            .ok_or(CoreError::NoSupportedOutbound)?;
+                        self.cached_udp_outbound(member_node)
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(CachedOutboundError::from_core_error)?;
+                Ok(UdpOutbound::Autoselect(Arc::new(
+                    autoselect::AutoselectUdpDialer { state, members },
+                )))
+            }
         }
     }
 
@@ -4224,6 +4371,8 @@ impl OutboundFactory {
             }
             OutboundSettings::Blackhole(_) => Err(CachedOutboundError::BlackholeOutbound),
             OutboundSettings::Loopback(_) => Err(CachedOutboundError::LoopbackOutbound),
+            // A group is not a DNS carrier.
+            OutboundSettings::Autoselect(_) => Err(CachedOutboundError::NoSupportedOutbound),
             OutboundSettings::Freedom(_)
             | OutboundSettings::Vless(_)
             | OutboundSettings::Hysteria(_)
@@ -4293,6 +4442,9 @@ fn build_tcp_outbound(outbound: &OutboundConfig) -> Result<TcpOutbound, CoreErro
         }
         OutboundSettings::Vless(_) => build_vless_tcp_outbound(outbound)
             .map(|outbound| TcpOutbound::Vless(Box::new(outbound))),
+        // The free builder has no graph to resolve members against; the
+        // factory's `compile_tcp_outbound` builds autoselect groups.
+        OutboundSettings::Autoselect(_) => Err(CoreError::NoSupportedOutbound),
     }
 }
 
@@ -4330,6 +4482,8 @@ fn build_udp_outbound(outbound: &OutboundConfig) -> Result<UdpOutbound, CoreErro
             build_vless_tcp_outbound(outbound)
                 .map(|outbound| UdpOutbound::Vless(Box::new(outbound)))
         }
+        // As above: the free builder has no graph; the factory builds groups.
+        OutboundSettings::Autoselect(_) => Err(CoreError::NoSupportedOutbound),
     }
 }
 
@@ -4428,6 +4582,7 @@ fn dns_tcp_connector(stream: &StreamSettings) -> Result<DnsTcpConnector, CoreErr
                     verify_peer_cert_by_name: tls.verify_peer_cert_by_name.clone(),
                     alpn: tls.alpn.clone(),
                     ech_config_list: tls.ech_config_list.clone(),
+                    ech_dialer_proxy: None,
                     fingerprint: tls.fingerprint.clone(),
                 }),
             )),
@@ -4598,6 +4753,17 @@ pub(crate) async fn open_tcp_stream_with_resolvers_and_dialer(
     transport_dialer: &TransportDialer,
     source: Option<&InboundSource>,
 ) -> Result<BoxedTransportStream, CoreError> {
+    if let TcpOutbound::Autoselect(dialer) = outbound {
+        return Box::pin(open_autoselect_tcp_stream(
+            dialer,
+            target,
+            destination_resolver,
+            bootstrap_resolver,
+            transport_dialer,
+            source,
+        ))
+        .await;
+    }
     if let TcpOutbound::Chained { outbound, proxy } = outbound {
         let proxy_dialer = prepare_outbound_proxy_dialer(
             proxy,
@@ -4741,6 +4907,58 @@ async fn open_freedom_tcp_stream(
         .await?)
 }
 
+/// Opens a TCP stream through an autoselect group: tries the plan in order,
+/// feeding each dial's outcome back into the selection, until one connects.
+/// `source` names the client for members that name it (freedom PROXY
+/// protocol / HTTP headers); `None` when the caller has none to name.
+async fn open_autoselect_tcp_stream(
+    dialer: &autoselect::AutoselectTcpDialer,
+    target: &Target,
+    destination_resolver: &dyn DnsResolver,
+    bootstrap_resolver: &dyn DnsResolver,
+    transport_dialer: &TransportDialer,
+    source: Option<&InboundSource>,
+) -> Result<BoxedTransportStream, CoreError> {
+    dialer.state.note_traffic();
+    let plan = dialer.state.plan();
+    if plan.is_empty() {
+        return Err(CoreError::NoSupportedOutbound);
+    }
+    let mut last_err: Option<CoreError> = None;
+    for index in plan {
+        let Some(member) = dialer.member_tcp(index) else {
+            continue;
+        };
+        match Box::pin(open_tcp_stream_with_resolvers_and_dialer(
+            member,
+            target,
+            destination_resolver,
+            bootstrap_resolver,
+            transport_dialer,
+            source,
+        ))
+        .await
+        {
+            Ok(stream) => {
+                dialer
+                    .state
+                    .record_outcome(index, autoselect::Outcome::Success, None);
+                return Ok(stream);
+            }
+            Err(err) => {
+                let message = err.to_string();
+                dialer.state.record_outcome(
+                    index,
+                    autoselect::Outcome::DialFailure,
+                    Some(&message),
+                );
+                last_err = Some(err);
+            }
+        }
+    }
+    Err(last_err.unwrap_or(CoreError::NoSupportedOutbound))
+}
+
 async fn open_plain_tcp_stream_with_resolvers_and_dialer(
     outbound: &TcpOutbound,
     target: &Target,
@@ -4750,6 +4968,19 @@ async fn open_plain_tcp_stream_with_resolvers_and_dialer(
     requires_local_resolution: bool,
 ) -> Result<BoxedTransportStream, CoreError> {
     match outbound {
+        TcpOutbound::Autoselect(dialer) => {
+            // Reached only when a caller opens the plain stream directly
+            // (the public wrapper intercepts groups first, with the source).
+            open_autoselect_tcp_stream(
+                dialer,
+                target,
+                destination_resolver,
+                bootstrap_resolver,
+                transport_dialer,
+                None,
+            )
+            .await
+        }
         TcpOutbound::Trojan(outbound) => {
             if requires_local_resolution {
                 Box::pin(outbound.open(target, bootstrap_resolver, transport_dialer)).await
@@ -5859,6 +6090,7 @@ mod tests {
                     verify_peer_cert_by_name: vec!["resolver-cert.example".to_owned()],
                     alpn: Vec::new(),
                     ech_config_list: None,
+                    ech_dialer_proxy: None,
                 }),
                 quic_params: None,
                 tcp_fragment: None,
@@ -5893,6 +6125,7 @@ mod tests {
                 verify_peer_cert_by_name: vec!["resolver-cert.example".to_owned()],
                 alpn: Vec::new(),
                 ech_config_list: None,
+                ech_dialer_proxy: None,
                 fingerprint: None,
             })
         );
@@ -5912,6 +6145,7 @@ mod tests {
                         verify_peer_cert_by_name: vec!["dynamic-cert.example".to_owned()],
                         alpn: Vec::new(),
                         ech_config_list: None,
+                        ech_dialer_proxy: None,
                     }),
                     quic_params: None,
                     tcp_fragment: None,
@@ -5941,6 +6175,7 @@ mod tests {
                     verify_peer_cert_by_name: vec!["dynamic-cert.example".to_owned()],
                     alpn: Vec::new(),
                     ech_config_list: None,
+                    ech_dialer_proxy: None,
                     fingerprint: None,
                 })
             );
@@ -5960,6 +6195,7 @@ mod tests {
                 verify_peer_cert_by_name: vec!["cert.example".to_owned()],
                 alpn: vec!["http/1.1".to_owned()],
                 ech_config_list: None,
+                ech_dialer_proxy: None,
             }),
             quic_params: None,
             tcp_fragment: None,
@@ -6004,6 +6240,7 @@ mod tests {
                     verify_peer_cert_by_name: vec!["cert.example".to_owned()],
                     alpn: vec!["h2".to_owned()],
                     ech_config_list: None,
+                    ech_dialer_proxy: None,
                 }),
                 quic_params: None,
                 tcp_fragment: None,
@@ -6034,6 +6271,7 @@ mod tests {
                 verify_peer_cert_by_name: vec!["cert.example".to_owned()],
                 alpn: vec!["h2".to_owned()],
                 ech_config_list: None,
+                ech_dialer_proxy: None,
                 fingerprint: Some("firefox".to_owned()),
             })
         );
@@ -6066,6 +6304,7 @@ mod tests {
                 allow_insecure: false,
                 alpn: vec!["h2".to_owned()],
                 ech_config_list: None,
+                ech_dialer_proxy: None,
             });
 
             let built = build_vless_tcp_outbound(&outbound).expect("build pinned VLESS TLS");
@@ -6078,6 +6317,7 @@ mod tests {
                     verify_peer_cert_by_name: vec!["cert.example".to_owned()],
                     alpn: vec!["h2".to_owned()],
                     ech_config_list: None,
+                    ech_dialer_proxy: None,
                     fingerprint: Some("unsafe".to_owned()),
                 })
             );
@@ -6285,6 +6525,7 @@ mod tests {
                     verify_peer_cert_by_name: Vec::new(),
                     alpn: Vec::new(),
                     ech_config_list: None,
+                    ech_dialer_proxy: None,
                 }),
                 quic_params: None,
                 tcp_fragment: None,
@@ -8792,6 +9033,7 @@ mod tests {
             verify_peer_cert_by_name: Vec::new(),
             alpn: alpn.iter().map(|protocol| (*protocol).to_owned()).collect(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
         })
     }
 
@@ -9429,6 +9671,7 @@ mod tests {
                     verify_peer_cert_by_name: Vec::new(),
                     alpn: Vec::new(),
                     ech_config_list: None,
+                    ech_dialer_proxy: None,
                 }),
                 (None, true) => StreamSecurity::Reality(reality_settings()),
                 (None, false) => StreamSecurity::None,
@@ -9477,6 +9720,7 @@ mod tests {
                 verify_peer_cert_by_name: Vec::new(),
                 alpn: Vec::new(),
                 ech_config_list: None,
+                ech_dialer_proxy: None,
             }),
             TargetAddr::Domain("dest.example.com".to_owned()),
         );
@@ -9658,6 +9902,7 @@ mod tests {
                     verify_peer_cert_by_name: Vec::new(),
                     alpn: Vec::new(),
                     ech_config_list: None,
+                    ech_dialer_proxy: None,
                 }),
                 TargetAddr::Domain("dest.example.com".to_owned()),
                 "streamSettings.tlsSettings.serverName",
@@ -9672,6 +9917,7 @@ mod tests {
                     verify_peer_cert_by_name: Vec::new(),
                     alpn: Vec::new(),
                     ech_config_list: None,
+                    ech_dialer_proxy: None,
                 }),
                 TargetAddr::Domain("例え.jp".to_owned()),
                 "settings.vnext[0].address",
@@ -9778,6 +10024,7 @@ mod tests {
                         verify_peer_cert_by_name: Vec::new(),
                         alpn: Vec::new(),
                         ech_config_list: None,
+                        ech_dialer_proxy: None,
                     }),
                     TargetAddr::Domain("dest.example.com".to_owned()),
                 ),
@@ -10808,6 +11055,7 @@ mod tests {
                 verify_peer_cert_by_name: Vec::new(),
                 alpn: Vec::new(),
                 ech_config_list: None,
+                ech_dialer_proxy: None,
                 fingerprint: Some("chrome".to_owned()),
             }),
             &TransportLayer::WebSocket(WebSocketConfig {
@@ -10923,6 +11171,7 @@ mod tests {
                 verify_peer_cert_by_name: Vec::new(),
                 alpn: Vec::new(),
                 ech_config_list: None,
+                ech_dialer_proxy: None,
                 fingerprint: Some("chrome".to_owned()),
             }),
             &TransportLayer::Raw,

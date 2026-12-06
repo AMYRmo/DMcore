@@ -97,6 +97,7 @@ async fn dial(fingerprint: &str, alpn: &[String], addr: SocketAddr) {
         verify_peer_cert_by_name: Vec::new(),
         alpn: alpn.to_vec(),
         ech_config_list: None,
+        ech_dialer_proxy: None,
         fingerprint: Some(fingerprint.to_owned()),
     };
     // The handshake cannot finish against a server that stops after the
@@ -370,6 +371,7 @@ async fn shaped_handshakes_complete_through_openssl_hello_retry_requests() {
                 verify_peer_cert_by_name: Vec::new(),
                 alpn: Vec::new(),
                 ech_config_list: None,
+                ech_dialer_proxy: None,
                 fingerprint: Some(fingerprint.to_owned()),
             };
             let outcome = tokio::time::timeout(

@@ -125,12 +125,13 @@ FORBIDDEN_RETIRED_VALUE_DIGESTS = frozenset(
 # commit SHA without withdrawing anything that is already public, so the
 # history scan grandfathers them by identity rather than by date. Any other
 # commit carrying a retired value — including a new one — still fails.
-GRANDFATHERED_RETIRED_VALUE_COMMITS = frozenset(
-    {
-        "2d8d92e141acc4d65638df6cb41ff1ca0200b10c",
-        "755a3a40e6f1abb58a768a80b5babea62d14f00f",
-    }
-)
+# The upstream history was imported squashed into AMYRmo/DMcore, so the two
+# upstream commits below no longer exist in this repository and no commit in
+# this repository's history carries a retired value (verified 2026-12-05 by
+# running commits_carrying_retired_values() over the full fetched history:
+# empty). The allowlist is therefore empty; re-derive it if history ever
+# gains a commit that carries a retired value.
+GRANDFATHERED_RETIRED_VALUE_COMMITS = frozenset()
 RETIRED_VALUE_CANDIDATE_PATTERN = re.compile(
     r"(?<![A-Za-z0-9._:-])[A-Za-z0-9][A-Za-z0-9._:-]{5,127}"
 )

@@ -150,7 +150,7 @@ fn bridge_profile_encrypted(
 /// the bridge's `encryption`.
 fn vless_encryption_pair() -> (String, String) {
     use base64::Engine as _;
-    let secret = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let secret = x25519_dalek::StaticSecret::from(rand::random::<[u8; 32]>());
     let public = x25519_dalek::PublicKey::from(&secret);
     let encode = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
     (

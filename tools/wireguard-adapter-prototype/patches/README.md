@@ -77,3 +77,12 @@ queue can require outgoing TCP ACKs through the same peer. Release the peer and
 device locks after authentication/allowed-IP validation, before awaiting delivery.
 Packet and queue budgets are unchanged. The regression test saturates the bounded
 receive path and verifies that reverse traffic still arrives without draining it.
+
+## x25519-dalek 3 patch
+
+Apply [gotatun-x25519-dalek-3.patch](gotatun-x25519-dalek-3.patch) last. It
+moves the workspace `x25519-dalek` dependency from 2.0.1 to 3 (curve25519-dalek
+5.1.0, fixing RUSTSEC-2026-0620) and replaces the `rand_core::OsRng`
+ephemeral-key source with `getrandom::SysRng` behind `UnwrapErr`, since
+rand_core 0.10 no longer ships an `OsRng`. The Noise handshake and
+cryptographic algorithms are unchanged.

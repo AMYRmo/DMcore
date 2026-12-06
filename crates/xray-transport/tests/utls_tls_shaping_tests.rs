@@ -94,6 +94,7 @@ mod utls_tls_shaping_tests {
             verify_peer_cert_by_name: Vec::new(),
             alpn: alpn.iter().map(|value| (*value).to_owned()).collect(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
             fingerprint: Some(fingerprint.to_owned()),
         }
     }
@@ -548,6 +549,7 @@ mod utls_tls_shaping_tests {
             verify_peer_cert_by_name: Vec::new(),
             alpn: Vec::new(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
             fingerprint: Some("unsafe".to_owned()),
         })
         .expect("unshaped ClientHello must be produced");
@@ -575,6 +577,7 @@ mod utls_tls_shaping_tests {
                 verify_peer_cert_by_name: Vec::new(),
                 alpn: vec!["h2".to_owned(), "http/1.1".to_owned()],
                 ech_config_list: None,
+                ech_dialer_proxy: None,
                 fingerprint: fingerprint.clone(),
             })
             .expect("unshaped ClientHello must be produced");
@@ -602,6 +605,7 @@ mod utls_tls_shaping_tests {
                 verify_peer_cert_by_name: Vec::new(),
                 alpn: Vec::new(),
                 ech_config_list: None,
+                ech_dialer_proxy: None,
                 fingerprint: fingerprint.clone(),
             })
             .expect("unshaped ClientHello must be produced");
@@ -1308,6 +1312,7 @@ mod utls_tls_shaping_tests {
                     verify_peer_cert_by_name: Vec::new(),
                     alpn: alpn.iter().map(|value| (*value).to_owned()).collect(),
                     ech_config_list: None,
+                    ech_dialer_proxy: None,
                     fingerprint: Some(fingerprint.to_owned()),
                 })
                 .unwrap_or_else(|error| {
@@ -1413,6 +1418,7 @@ mod utls_tls_shaping_tests {
             verify_peer_cert_by_name: Vec::new(),
             alpn: Vec::new(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
             fingerprint: Some("chrome".to_owned()),
         };
 
@@ -1781,6 +1787,7 @@ mod utls_tls_shaping_tests {
             verify_peer_cert_by_name: Vec::new(),
             alpn: Vec::new(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
             fingerprint: Some(fingerprint.to_owned()),
         };
 

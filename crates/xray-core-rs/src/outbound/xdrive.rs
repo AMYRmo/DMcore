@@ -108,6 +108,7 @@ pub(super) fn http_config(
                 verify_peer_cert_by_name: tls.verify_peer_cert_by_name.clone(),
                 alpn: tls.alpn.clone(),
                 ech_config_list: tls.ech_config_list.clone(),
+                ech_dialer_proxy: None,
                 fingerprint: tls.fingerprint.clone(),
             }
         }
@@ -119,6 +120,7 @@ pub(super) fn http_config(
             verify_peer_cert_by_name: Vec::new(),
             alpn: Vec::new(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
             // `tls.GetFingerprint("")`: Chrome.
             fingerprint: Some("chrome".to_owned()),
         },
@@ -304,6 +306,7 @@ mod tests {
             allow_insecure: false,
             alpn: vec!["h2".to_owned()],
             ech_config_list: None,
+            ech_dialer_proxy: None,
         });
         let shaped = http_config(&template, &stream(&template, tls)).unwrap();
         assert!(shaped.h3.is_none());
@@ -327,6 +330,7 @@ mod tests {
                 allow_insecure: false,
                 alpn: alpn.iter().map(|p| (*p).to_owned()).collect(),
                 ech_config_list: None,
+                ech_dialer_proxy: None,
             })
         };
         let h3 = http_config(&template, &stream(&template, tls(&["h3"]))).unwrap();

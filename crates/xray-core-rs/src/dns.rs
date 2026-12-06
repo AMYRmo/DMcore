@@ -476,6 +476,7 @@ impl RoutedDnsQueryTransport {
             | TcpOutbound::Vless(_)
             | TcpOutbound::Hysteria(_)
             | TcpOutbound::Wireguard(_)
+            | TcpOutbound::Autoselect(_)
             | TcpOutbound::Masque(_)) => {
                 if server_socket_has_nonzero_scope(server) {
                     return Err(io::Error::new(
@@ -533,6 +534,7 @@ pub(crate) fn dns_tls_client_config(server: &NameServer) -> TlsClientConfig {
         verify_peer_cert_by_name: Vec::new(),
         alpn: Vec::new(),
         ech_config_list: None,
+        ech_dialer_proxy: None,
         fingerprint: None,
     }
 }
@@ -2465,6 +2467,7 @@ mod tests {
                     verify_peer_cert_by_name: Vec::new(),
                     alpn: Vec::new(),
                     ech_config_list: None,
+                    ech_dialer_proxy: None,
                 }),
                 quic_params: None,
                 tcp_fragment: None,
@@ -2535,6 +2538,7 @@ mod tests {
                     verify_peer_cert_by_name: Vec::new(),
                     alpn: Vec::new(),
                     ech_config_list: None,
+                    ech_dialer_proxy: None,
                 }),
                 quic_params: None,
                 tcp_fragment: None,
@@ -2656,6 +2660,7 @@ mod tests {
                     verify_peer_cert_by_name: Vec::new(),
                     alpn: Vec::new(),
                     ech_config_list: None,
+                    ech_dialer_proxy: None,
                 }),
                 quic_params: None,
                 tcp_fragment: None,
@@ -2735,6 +2740,7 @@ mod tests {
                     verify_peer_cert_by_name: Vec::new(),
                     alpn: Vec::new(),
                     ech_config_list: None,
+                    ech_dialer_proxy: None,
                 }),
                 quic_params: None,
                 tcp_fragment: None,

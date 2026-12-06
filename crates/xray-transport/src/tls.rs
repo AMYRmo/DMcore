@@ -315,6 +315,10 @@ impl TlsConnector {
                     alpn,
                     fingerprint,
                     ech_config_list,
+                    // The dialer proxy only selects which outbound fetches
+                    // the ECH list; it does not change the rustls config,
+                    // so the cache key ignores it.
+                    ech_dialer_proxy: _,
                 } = config;
                 let key = ClientConfigKey {
                     allow_insecure: *allow_insecure,
@@ -1008,14 +1012,13 @@ fn build_client_config(
                 profile,
                 &mut client_config.cert_decompressors,
             );
-            client_config.client_hello_customizer = Some(Arc::new(
-                crate::utls_tls::UtlsClientHelloCustomizer::new(
+            client_config.client_hello_customizer =
+                Some(Arc::new(crate::utls_tls::UtlsClientHelloCustomizer::new(
                     profile,
                     &config.alpn,
                     alpn_policy,
                     ech.is_some(),
-                ),
-            ));
+                )));
             client_config
         }
         None => {
@@ -1380,6 +1383,7 @@ mod http3_tests {
             verify_peer_cert_by_name: Vec::new(),
             alpn: alpn.iter().map(|value| (*value).to_owned()).collect(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
             fingerprint: fingerprint.map(str::to_owned),
         }
     }
@@ -1533,12 +1537,15 @@ mod http3_tests {
             verify_peer_cert_by_name: Vec::new(),
             alpn: Vec::new(),
             ech_config_list: Some(list.to_owned()),
+            ech_dialer_proxy: None,
             fingerprint: Some(fingerprint.to_owned()),
         }
     }
 
     fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-        haystack.windows(needle.len()).any(|window| window == needle)
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
     }
 
     #[test]
@@ -1589,8 +1596,8 @@ mod http3_tests {
 
     #[test]
     fn ech_rejects_tls12_fingerprint() {
-        let error = plain_tls_client_hello_bytes(&ech_config("android", CLOUDFLARE_ECH))
-            .unwrap_err();
+        let error =
+            plain_tls_client_hello_bytes(&ech_config("android", CLOUDFLARE_ECH)).unwrap_err();
         assert!(
             error.to_string().contains("TLS 1.3"),
             "unexpected error: {error}"

@@ -5820,6 +5820,106 @@
       "set": {
         "/outbounds/0/mux/enabled": false
       }
+    },
+    {
+      "name": "autoselect",
+      "config": {
+        "inbounds": [
+          {
+            "listen": "127.0.0.1",
+            "port": 1080,
+            "protocol": "socks",
+            "settings": {
+              "auth": "noauth",
+              "udp": true
+            },
+            "tag": "socks-in"
+          }
+        ],
+        "outbounds": [
+          {
+            "tag": "proxy@0",
+            "protocol": "vless",
+            "settings": {
+              "vnext": [
+                {
+                  "address": "127.0.0.1",
+                  "port": 8443,
+                  "users": [
+                    {
+                      "id": "11111111-2222-3333-4444-555555555555",
+                      "encryption": "none",
+                      "flow": "xtls-rprx-vision"
+                    }
+                  ]
+                }
+              ]
+            },
+            "streamSettings": {
+              "network": "tcp",
+              "security": "reality",
+              "realitySettings": {
+                "show": false,
+                "fingerprint": "chrome",
+                "serverName": "example.com",
+                "publicKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "shortId": "01"
+              }
+            }
+          },
+          {
+            "tag": "proxy@1",
+            "protocol": "trojan",
+            "settings": {
+              "servers": [
+                {
+                  "address": "127.0.0.1",
+                  "port": 8443,
+                  "password": "secret"
+                }
+              ]
+            },
+            "streamSettings": {
+              "network": "tcp",
+              "security": "tls",
+              "tlsSettings": {
+                "serverName": "example.com",
+                "allowInsecure": false
+              }
+            }
+          },
+          {
+            "tag": "proxy",
+            "protocol": "autoselect",
+            "settings": {
+              "outbounds": [
+                "proxy@0",
+                "proxy@1"
+              ],
+              "probeURL": "https://www.gstatic.com/generate_204",
+              "probeTimeout": "5s",
+              "activeInterval": "30s",
+              "switchRatio": 0.3
+            }
+          }
+        ],
+        "routing": {
+          "rules": [
+            {
+              "type": "field",
+              "network": [
+                "tcp",
+                "udp"
+              ],
+              "outboundTag": "proxy"
+            }
+          ]
+        }
+      },
+      "accepted": true,
+      "objects": {
+        "AUTOSELECT_SETTINGS": "/outbounds/2/settings"
+      }
     }
   ]
 }

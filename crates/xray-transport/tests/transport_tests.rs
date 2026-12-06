@@ -329,6 +329,7 @@ mod transport_tests {
             verify_peer_cert_by_name: Vec::new(),
             alpn: Vec::new(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
             fingerprint: None,
         }
     }
@@ -517,6 +518,7 @@ mod transport_tests {
             verify_peer_cert_by_name: Vec::new(),
             alpn: Vec::new(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
             fingerprint: None,
         };
 
@@ -552,6 +554,7 @@ mod transport_tests {
             verify_peer_cert_by_name: Vec::new(),
             alpn: Vec::new(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
             fingerprint: None,
         };
 
@@ -579,6 +582,7 @@ mod transport_tests {
             verify_peer_cert_by_name: Vec::new(),
             alpn: Vec::new(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
             fingerprint: None,
         };
 
@@ -609,6 +613,7 @@ mod transport_tests {
             verify_peer_cert_by_name: Vec::new(),
             alpn: Vec::new(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
             fingerprint: None,
         };
 
@@ -633,6 +638,7 @@ mod transport_tests {
             verify_peer_cert_by_name: Vec::new(),
             alpn: Vec::new(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
             fingerprint: None,
         };
 
@@ -659,6 +665,7 @@ mod transport_tests {
             verify_peer_cert_by_name: Vec::new(),
             alpn: Vec::new(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
             fingerprint: None,
         });
 
@@ -778,6 +785,7 @@ mod transport_tests {
             verify_peer_cert_by_name: Vec::new(),
             alpn: Vec::new(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
             fingerprint: None,
         });
         let race_config = happy_eyeballs_config(Duration::from_secs(60));
@@ -828,6 +836,7 @@ mod transport_tests {
             verify_peer_cert_by_name: Vec::new(),
             alpn: Vec::new(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
             fingerprint: None,
         };
         let race_config = happy_eyeballs_config(Duration::from_secs(60));
@@ -856,6 +865,7 @@ mod transport_tests {
             verify_peer_cert_by_name: Vec::new(),
             alpn: Vec::new(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
             fingerprint: None,
         };
         let scoped = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 9, 17, 42));
@@ -1050,6 +1060,7 @@ mod transport_tests {
             verify_peer_cert_by_name: Vec::new(),
             alpn: Vec::new(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
             fingerprint: None,
         }));
         let target = Target::new(
@@ -1135,6 +1146,7 @@ mod transport_tests {
             verify_peer_cert_by_name: Vec::new(),
             alpn: Vec::new(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
             fingerprint: Some("chrome".to_owned()),
         };
         let firefox = TlsClientConfig {
@@ -1175,6 +1187,7 @@ mod transport_tests {
             verify_peer_cert_by_name: Vec::new(),
             alpn: Vec::new(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
             fingerprint: Some("chrome".to_owned()),
         };
 
@@ -1203,11 +1216,13 @@ mod transport_tests {
             verify_peer_cert_by_name: Vec::new(),
             alpn: vec!["h2".to_owned()],
             ech_config_list: None,
+            ech_dialer_proxy: None,
             fingerprint: Some("unsafe".to_owned()),
         };
         let http11 = TlsClientConfig {
             alpn: vec!["http/1.1".to_owned()],
             ech_config_list: None,
+            ech_dialer_proxy: None,
             ..h2.clone()
         };
 
@@ -1245,6 +1260,7 @@ mod transport_tests {
             verify_peer_cert_by_name: Vec::new(),
             alpn: Vec::new(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
             fingerprint: Some("chrome".to_owned()),
         };
         let insecure = TlsClientConfig {
@@ -1327,6 +1343,7 @@ mod transport_tests {
             verify_peer_cert_by_name: Vec::new(),
             alpn: Vec::new(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
             fingerprint: Some("chrome".to_owned()),
         };
         let unknown = TlsClientConfig {
@@ -1357,6 +1374,7 @@ mod transport_tests {
                 verify_peer_cert_by_name: Vec::new(),
                 alpn: Vec::new(),
                 ech_config_list: None,
+                ech_dialer_proxy: None,
                 fingerprint: Some("nosuchbrowser".to_owned()),
             })
             .expect_err("an unknown fingerprint must fail");
@@ -1378,6 +1396,7 @@ mod transport_tests {
             verify_peer_cert_by_name: Vec::new(),
             alpn: Vec::new(),
             ech_config_list: None,
+            ech_dialer_proxy: None,
             fingerprint: None,
         })
     }
