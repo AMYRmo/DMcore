@@ -70,8 +70,8 @@ env \
   --nocapture \
   --test-threads=1
 
-cargo build --locked --release -p xray-cli --bin xray-rust
-xray_rust_binary="${CARGO_TARGET_DIR:-target}/release/xray-rust"
+cargo build --locked --release -p xray-cli --bin dmcore
+xray_rust_binary="${CARGO_TARGET_DIR:-target}/release/dmcore"
 
 # The process-level harness runs the same bounded UDP workload through the
 # Rust core and the exact Xray-core binary. Together these cover VLESS UDP and

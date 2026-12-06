@@ -196,7 +196,7 @@ case "${1:-}" in
     ;;
   build)
     assert_args "scheduled xray-rust build" \
-      build --locked --release -p xray-cli --bin xray-rust
+      build --locked --release -p xray-cli --bin dmcore
     case "$FAKE_EXPECTED_CARGO_TARGET_MODE" in
       unset)
         [[ -z "${CARGO_TARGET_DIR+x}" ]] || \
@@ -281,7 +281,7 @@ PATH="$FAKE_BIN:$PATH" \
   FAKE_GO_LOG="$FAKE_GO_LOG" \
   FAKE_CORE_PATH_LOG="$FAKE_CORE_PATH_LOG" \
   FAKE_INVOCATION_LOG="$TEST_ROOT/invocations.log" \
-  FAKE_EXPECTED_XRAY_RUST_BIN="$FAKE_TARGET/release/xray-rust" \
+  FAKE_EXPECTED_XRAY_RUST_BIN="$FAKE_TARGET/release/dmcore" \
   FAKE_EXPECTED_CARGO_TARGET_MODE='set' \
   FAKE_EXPECTED_CARGO_TARGET_VALUE="$FAKE_TARGET" \
   FAKE_EXPECTED_CORE="$FAKE_CORE" \
@@ -298,7 +298,7 @@ PATH="$FAKE_BIN:$PATH" \
 
 scheduled_xray_core_binary="$(<"$FAKE_CORE_PATH_LOG")"
 scheduled_tmp="$(dirname "$scheduled_xray_core_binary")"
-scheduled_xray_rust_binary="$FAKE_TARGET/release/xray-rust"
+scheduled_xray_rust_binary="$FAKE_TARGET/release/dmcore"
 
 assert_line_count() {
   local expected_count="$1"
@@ -327,7 +327,7 @@ assert_prefix_count() {
 assert_line_count 1 \
   "test|command=test --locked -p xray-core-rs --test local_xray_interop_tests -- --ignored --skip vless_encryption:: --skip xhttp_download:: --skip rust_socks_client_reaches_target_through_remote_xhttp_profile --nocapture --test-threads=1|fingerprints=$BROAD_FINGERPRINTS|burst_fingerprints=hellofirefox_148|burst_flows=32|xhttp_cases=all|goflags=unset|goexperiment=unset|core_expected_revision=unset|goenv=off|gowork=off|gotoolchain=local|cgo=0"
 assert_line_count 1 \
-  'build|command=build --locked --release -p xray-cli --bin xray-rust'
+  'build|command=build --locked --release -p xray-cli --bin dmcore'
 
 for engine in xray-rust xray-core; do
   assert_line_count 1 \
@@ -382,13 +382,13 @@ run_target_dir_case() {
     unset)
       target_env=(-u CARGO_TARGET_DIR)
       expected_target_mode='unset'
-      expected_xray_rust_binary="$case_workspace/target/release/xray-rust"
+      expected_xray_rust_binary="$case_workspace/target/release/dmcore"
       ;;
     relative)
       expected_target_value='relative-cargo-target'
       expected_target_mode='set'
       target_env=("CARGO_TARGET_DIR=$expected_target_value")
-      expected_xray_rust_binary="$case_workspace/$expected_target_value/release/xray-rust"
+      expected_xray_rust_binary="$case_workspace/$expected_target_value/release/dmcore"
       ;;
     *)
       echo "unexpected target test mode: $target_mode" >&2
