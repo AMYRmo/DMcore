@@ -19,6 +19,13 @@
 //!   is parsed and stored but the cut is not performed): the Rust core has
 //!   no per-connection last-activity in its snapshots, so a stalled flow
 //!   waits for its own timeout. Same limitation the app-side port had.
+//! - A recovery never overrides a pin (1.0.25): a member that comes back
+//!   used to drag the selection away from the pinned one, so the speed-drop
+//!   pin and the core fought each other every probe round.
+//! - Failover switches are capped at one per FAILOVER_DWELL (1.0.25): the
+//!   failover arm had no dwell at all, so while an operator resets the
+//!   probes the core flipped members on every probe result and the tunnel
+//!   never settled.
 //! - `connections` in the status is 0: the group does not track live flows
 //!   yet (the app-side port did not either).
 //! - Members are resolved once, at core creation, from the config. The Go
@@ -49,6 +56,13 @@ pub const DEFAULT_IDLE_AFTER: Duration = Duration::from_secs(180);
 pub const DEFAULT_SWITCH_RATIO_PERMILLE: u32 = 300;
 pub const DEFAULT_SWITCH_MIN_GAIN: Duration = Duration::from_millis(60);
 pub const DEFAULT_MIN_DWELL: Duration = Duration::from_secs(60);
+/// Failover switches are capped at one per FAILOVER_DWELL (1.0.25): without
+/// it the core flips members on every probe result while an operator resets
+/// the probes, so the tunnel never settles on one member. The dial plan
+/// still retries the alternatives on every connection, so traffic keeps
+/// flowing through the fallbacks meanwhile. Startup grace is exempt —
+/// finding the first working member must stay fast.
+pub const FAILOVER_DWELL: Duration = Duration::from_secs(10);
 pub const DEFAULT_MAX_ATTEMPTS: i32 = 3;
 pub const DEFAULT_MAX_REPLAY_BYTES: i32 = 64 * 1024;
 pub const DEFAULT_CONCURRENCY: i32 = 8;
@@ -832,17 +846,23 @@ impl GroupInner {
             Some(cur) => {
                 let cur_state = self.members[cur].state;
                 if cur_state == MemberState::Dead || cur_state == MemberState::Suspect {
-                    if let Some(b) = best {
-                        if b != cur {
-                            self.set_selected_locked(b, REASON_FAILOVER, now, cfg);
-                        }
-                    } else if cur_state == MemberState::Dead {
-                        // Nothing measured alive: move to a member not known
-                        // dead, if there is one. When every member is dead
-                        // the selection stays put rather than rotating.
-                        if let Some(alt) = self.first_usable_locked(Some(cur)) {
-                            if self.members[alt].state != MemberState::Dead {
-                                self.set_selected_locked(alt, REASON_FAILOVER, now, cfg);
+                    // 1.0.25 (failover storm): see FAILOVER_DWELL.
+                    let dwell_ok = self.in_grace_locked(now)
+                        || now.duration_since(self.last_switch) >= FAILOVER_DWELL;
+                    if dwell_ok {
+                        if let Some(b) = best {
+                            if b != cur {
+                                self.set_selected_locked(b, REASON_FAILOVER, now, cfg);
+                            }
+                        } else if cur_state == MemberState::Dead {
+                            // Nothing measured alive: move to a member not
+                            // known dead, if there is one. When every member
+                            // is dead the selection stays put rather than
+                            // rotating.
+                            if let Some(alt) = self.first_usable_locked(Some(cur)) {
+                                if self.members[alt].state != MemberState::Dead {
+                                    self.set_selected_locked(alt, REASON_FAILOVER, now, cfg);
+                                }
                             }
                         }
                     }
@@ -1116,8 +1136,12 @@ impl GroupInner {
                     }
                     (was_down, was_not_alive)
                 };
+                // 1.0.25: a pin is a promise — a recovering member must not
+                // drag the selection away from the pinned one (the
+                // pin/recovered fight in the 1.0.23 on-device log).
                 if was_not_alive
                     && was_down
+                    && self.pinned.is_empty()
                     && self
                         .selected
                         .is_some_and(|s| self.members[s].state == MemberState::Dead)
@@ -1189,7 +1213,9 @@ impl GroupInner {
                 m.last_error.clear();
                 let was_down = m.state == MemberState::Dead;
                 m.state = MemberState::Alive;
+                // 1.0.25: a pin is a promise — see record_outcome_locked.
                 if was_down
+                    && self.pinned.is_empty()
                     && self
                         .selected
                         .is_some_and(|s| self.members[s].state == MemberState::Dead)
@@ -1400,6 +1426,24 @@ mod tests {
         assert!(g.pin(""));
         let status: serde_json::Value = serde_json::from_str(&g.status_json()).unwrap();
         assert!(status.get("pinned").is_none());
+    }
+
+    #[test]
+    fn pin_survives_member_recovery() {
+        // 1.0.25: a recovering member used to drag the selection away from
+        // the pinned one (the pin/recovered fight in the 1.0.23 on-device
+        // log). Pin proxy@1, kill it, then revive proxy@0: the selection
+        // must stay on proxy@1.
+        let g = group(&["proxy@0", "proxy@1"]);
+        assert_eq!(g.select(), Some(0));
+        g.record_probe(0, Err("dial failed".to_owned()));
+        // proxy@0 died, so the core failed over to the only usable member.
+        assert_eq!(g.selected_tag().as_deref(), Some("proxy@1"));
+        assert!(g.pin("proxy@1"));
+        g.record_probe(1, Err("dial failed".to_owned()));
+        assert_eq!(g.selected_tag().as_deref(), Some("proxy@1"));
+        g.record_probe(0, Ok(Duration::from_millis(120)));
+        assert_eq!(g.selected_tag().as_deref(), Some("proxy@1"));
     }
 
     #[test]
