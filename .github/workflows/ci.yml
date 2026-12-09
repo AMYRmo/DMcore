@@ -870,6 +870,16 @@ jobs:
       - name: Build and verify Android AAR
         run: bash scripts/build-android-adapter.sh
 
+      - name: Upload Android AAR
+        # 1.0.25: the app cuts its AAR releases (dmcore-v0.10.1-dmcore.N)
+        # from the CI-built AAR, so keep it as a run artifact.
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dmcore-mobile-aar
+          path: platform/android/xraymobile/build/outputs/aar/xraymobile-debug.aar
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Test Android adapter
         env:
           GRADLE_USER_HOME: ${{ github.workspace }}/target/mobile/android-gradle-home
