@@ -78,7 +78,3 @@ cargo test -p xray-core-rs
 ## مشارکت
 
 فیکس و فیچر با تست می‌آید (`crates/xray-core-rs/src/outbound/autoselect.rs` تست‌های خودش را دارد). هر push و pull request، CI کامل — Rust، Go-oracle، اندروید و supply-chain — را می‌چرخاند. ریلیز AAR از روی `main` ساخته می‌شود.
-
-## لایسنس و منبع
-
-MPL-2.0 — [LICENSE](LICENSE). این ریپو فورک [aimalygin/xray-rust](https://github.com/aimalygin/xray-rust) است؛ تغییرهای مخصوص دماوند (مثل Auto و FAILOVER_DWELL) در مستندات هر ماژول با برچسب نسخه ثبت می‌شوند.
