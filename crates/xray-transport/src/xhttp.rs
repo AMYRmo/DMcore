@@ -1113,6 +1113,19 @@ pub struct XhttpTransport {
 impl XhttpTransport {
     /// Connect an H1/H2 XHTTP session. `dialer` opens fresh carriers
     /// (already past TLS/REALITY); `tls` selects the request scheme.
+    /// The session id for a fresh logical stream: `StreamOne` carries
+    /// none; any other mode draws one, or takes `forced` when a split
+    /// download must share its upload leg's id.
+    fn fresh_session_id(config: &XhttpConfig, forced: Option<&str>) -> Option<String> {
+        match config.mode {
+            XhttpMode::StreamOne => None,
+            _ => Some(match forced {
+                Some(id) => id.to_owned(),
+                None => generate_session_id(&config.session_id, &mut OsRng),
+            }),
+        }
+    }
+
     pub async fn connect(
         config: XhttpConfig,
         host: String,
@@ -1120,15 +1133,33 @@ impl XhttpTransport {
         tls: bool,
         dialer: Arc<dyn XhttpCarrierDialer>,
     ) -> Result<Self, TransportError> {
-        let session_id = match config.mode {
-            XhttpMode::StreamOne => None,
-            _ => Some(generate_session_id(&config.session_id, &mut OsRng)),
-        };
+        let session_id = Self::fresh_session_id(&config, None);
         match version {
             XhttpHttpVersion::H1 => Self::connect_h1(config, host, dialer, session_id).await,
             XhttpHttpVersion::H2 => Self::connect_h2(config, host, tls, dialer, session_id).await,
             XhttpHttpVersion::H3 => Err(TransportError::Xhttp(
                 "HTTP/3 needs an established QUIC connection; use connect_h3".to_owned(),
+            )),
+        }
+    }
+
+    /// [`connect`] with a caller-chosen session id, so an XHTTP split
+    /// download shares its upload leg's id and the server pairs the legs.
+    pub async fn connect_with_session_id(
+        config: XhttpConfig,
+        host: String,
+        version: XhttpHttpVersion,
+        tls: bool,
+        dialer: Arc<dyn XhttpCarrierDialer>,
+        session_id: &str,
+    ) -> Result<Self, TransportError> {
+        let session_id = Self::fresh_session_id(&config, Some(session_id));
+        match version {
+            XhttpHttpVersion::H1 => Self::connect_h1(config, host, dialer, session_id).await,
+            XhttpHttpVersion::H2 => Self::connect_h2(config, host, tls, dialer, session_id).await,
+            XhttpHttpVersion::H3 => Err(TransportError::Xhttp(
+                "HTTP/3 needs an established QUIC connection; use connect_h3_with_session_id"
+                    .to_owned(),
             )),
         }
     }
@@ -1331,10 +1362,27 @@ impl XhttpTransport {
         host: String,
         quinn_conn: quinn::Connection,
     ) -> Result<Self, TransportError> {
-        let session_id = match config.mode {
-            XhttpMode::StreamOne => None,
-            _ => Some(generate_session_id(&config.session_id, &mut OsRng)),
-        };
+        let session_id = Self::fresh_session_id(&config, None);
+        Self::connect_h3_with_session(config, host, quinn_conn, session_id).await
+    }
+
+    /// [`connect_h3`] with a caller-chosen session id, for split downloads.
+    pub async fn connect_h3_with_session_id(
+        config: XhttpConfig,
+        host: String,
+        quinn_conn: quinn::Connection,
+        session_id: &str,
+    ) -> Result<Self, TransportError> {
+        let session_id = Self::fresh_session_id(&config, Some(session_id));
+        Self::connect_h3_with_session(config, host, quinn_conn, session_id).await
+    }
+
+    async fn connect_h3_with_session(
+        config: XhttpConfig,
+        host: String,
+        quinn_conn: quinn::Connection,
+        session_id: Option<String>,
+    ) -> Result<Self, TransportError> {
         let h3_conn = h3_quinn::Connection::new(quinn_conn);
         let (mut driver, mut send_request) = h3::client::builder()
             .build(h3_conn)
