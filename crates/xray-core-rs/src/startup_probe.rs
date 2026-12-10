@@ -181,21 +181,52 @@ pub fn parse_probe_url(url: &str) -> Result<ParsedProbeUrl, CoreError> {
     if authority.is_empty() {
         return Err(CoreError::InvalidProbeUrl(url.to_owned()));
     }
-    let (host, port) = match authority.rfind(':') {
-        Some(index) if !authority[index + 1..].contains(']') => {
-            let host = &authority[..index];
-            let port: u16 = authority[index + 1..]
+    // Bracketed IPv6 literals first (audit-1029 m35): `https://[::1]/`
+    // must not be split at the colons inside the brackets, and the
+    // brackets must not survive into the host (they would be used as a
+    // DNS name). `[::1]:443` still takes the explicit port.
+    let default_port = if tls { 443 } else { 80 };
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some(end) = bracketed.find(']') else {
+            return Err(CoreError::InvalidProbeUrl(url.to_owned()));
+        };
+        let host = &bracketed[..end];
+        let rest = &bracketed[end + 1..];
+        if rest.is_empty() {
+            (host.to_owned(), default_port)
+        } else if let Some(port_str) = rest.strip_prefix(':') {
+            let port: u16 = port_str
                 .parse()
                 .map_err(|_| CoreError::InvalidProbeUrl(url.to_owned()))?;
             (host.to_owned(), port)
+        } else {
+            return Err(CoreError::InvalidProbeUrl(url.to_owned()));
         }
-        _ => (authority.to_owned(), if tls { 443 } else { 80 }),
+    } else {
+        match authority.rfind(':') {
+            Some(index) if !authority[index + 1..].contains(']') => {
+                let host = &authority[..index];
+                let port: u16 = authority[index + 1..]
+                    .parse()
+                    .map_err(|_| CoreError::InvalidProbeUrl(url.to_owned()))?;
+                (host.to_owned(), port)
+            }
+            _ => (authority.to_owned(), default_port),
+        }
     };
     if host.is_empty() {
         return Err(CoreError::InvalidProbeUrl(url.to_owned()));
     }
-    let default_port = if tls { 443 } else { 80 };
-    let host_header = if port == default_port {
+    // The Host header of an IPv6 literal keeps its brackets (RFC 2732);
+    // a bare `::1` is not a valid Host header.
+    let host_header = if host.contains(':') {
+        let bracketed = format!("[{host}]");
+        if port == default_port {
+            bracketed
+        } else {
+            format!("{bracketed}:{port}")
+        }
+    } else if port == default_port {
         host.clone()
     } else {
         format!("{host}:{port}")
@@ -359,11 +390,13 @@ impl ProbeRunner {
         }
         let parsed = parse_probe_url(&options.url)
             .map_err(|_| OutboundProbeError::UnsupportedUrl(options.url.clone()))?;
-        let target = Target::new(
-            TargetAddr::Domain(parsed.host.clone()),
-            parsed.port,
-            Network::Tcp,
-        );
+        // An IP literal (e.g. `[::1]` from `parse_probe_url`) is dialled
+        // as an IP, not resolved as a DNS name (audit-1029 m35).
+        let target_addr = match parsed.host.parse::<std::net::IpAddr>() {
+            Ok(ip) => TargetAddr::Ip(ip),
+            Err(_) => TargetAddr::Domain(parsed.host.clone()),
+        };
+        let target = Target::new(target_addr, parsed.port, Network::Tcp);
         let tcp = match &options.outbound_tag {
             Some(tag) => router
                 .factory()
@@ -380,8 +413,17 @@ impl ProbeRunner {
         if self.cancelled() {
             return Err(OutboundProbeError::Cancelled);
         }
+        // One deadline covers dial + exchange (audit-1029 m34): the
+        // probe used to wrap each half in the full timeout, so a 5 s
+        // probe could run for 10 s.
         let timeout_duration = options.timeout.min(MAX_OUTBOUND_PROBE_TIMEOUT);
-        let stream = match timeout(timeout_duration, tcp.dial_tcp(router, &target)).await {
+        let deadline = Instant::now() + timeout_duration;
+        let stream = match timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            tcp.dial_tcp(router, &target),
+        )
+        .await
+        {
             Ok(Ok(stream)) => stream,
             Ok(Err(err)) => return Err(OutboundProbeError::Core(err)),
             Err(_) => {
@@ -391,12 +433,16 @@ impl ProbeRunner {
         if self.inflight_cancelled() {
             return Err(OutboundProbeError::CancelledInFlight);
         }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(OutboundProbeError::Timeout(options.url.clone()));
+        }
         // The probe exchange itself is also bounded by the timeout, and
         // aborts early when the in-flight cancellation fires.
         let probe = run_probe_over_stream(
             stream,
             &parsed,
-            timeout_duration,
+            remaining,
             ProbeStatusPolicy::Success,
         );
         let mut cancel_rx = self.cancel_inflight.subscribe();
@@ -438,5 +484,50 @@ impl fmt::Display for ParsedProbeUrl {
             self.host_header,
             self.path
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_url_ipv6_literal_without_port() {
+        // Audit-1029 m35: `https://[::1]/` used to keep the brackets
+        // and dial the literal string "[::1]" as a DNS name.
+        let parsed = parse_probe_url("https://[::1]/").unwrap();
+        assert!(parsed.tls);
+        assert_eq!(parsed.host, "::1");
+        assert_eq!(parsed.port, 443);
+        assert_eq!(parsed.host_header, "[::1]");
+        assert_eq!(parsed.path, "/");
+    }
+
+    #[test]
+    fn probe_url_ipv6_literal_with_port_and_path() {
+        let parsed = parse_probe_url("https://[2001:db8::1]:8443/generate_204").unwrap();
+        assert_eq!(parsed.host, "2001:db8::1");
+        assert_eq!(parsed.port, 8443);
+        assert_eq!(parsed.host_header, "[2001:db8::1]:8443");
+        assert_eq!(parsed.path, "/generate_204");
+    }
+
+    #[test]
+    fn probe_url_ipv4_and_domain_unchanged() {
+        let parsed = parse_probe_url("https://127.0.0.1:8080/x").unwrap();
+        assert_eq!(parsed.host, "127.0.0.1");
+        assert_eq!(parsed.port, 8080);
+        assert_eq!(parsed.host_header, "127.0.0.1:8080");
+        let parsed = parse_probe_url("http://example.com/").unwrap();
+        assert!(!parsed.tls);
+        assert_eq!(parsed.host, "example.com");
+        assert_eq!(parsed.port, 80);
+        assert_eq!(parsed.host_header, "example.com");
+    }
+
+    #[test]
+    fn probe_url_unclosed_bracket_is_rejected() {
+        assert!(parse_probe_url("https://[::1/").is_err());
+        assert!(parse_probe_url("https://[::1]junk/").is_err());
     }
 }
