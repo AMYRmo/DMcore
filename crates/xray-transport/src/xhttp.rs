@@ -1603,8 +1603,13 @@ impl AsyncRead for XhttpTransport {
         match &mut self.session {
             XhttpSession::H1Stream { conn, body } => {
                 let mut chunk = [0u8; 8192];
-                let mut read = Box::pin(conn.read_body(body, &mut chunk));
-                match read.as_mut().poll(cx) {
+                // Poll in its own scope and drop before copying out of
+                // `chunk`: the future borrows `chunk` mutably.
+                let read = {
+                    let mut read = Box::pin(conn.read_body(body, &mut chunk));
+                    read.as_mut().poll(cx)
+                };
+                match read {
                     Poll::Ready(Ok(0)) => Poll::Ready(Ok(())),
                     Poll::Ready(Ok(n)) => {
                         output.put_slice(&chunk[..n]);
@@ -1620,8 +1625,13 @@ impl AsyncRead for XhttpTransport {
                 ..
             } => {
                 let mut chunk = [0u8; 8192];
-                let mut read = Box::pin(downlink.read_body(down_body, &mut chunk));
-                match read.as_mut().poll(cx) {
+                // Poll in its own scope and drop before copying out of
+                // `chunk`: the future borrows `chunk` mutably.
+                let read = {
+                    let mut read = Box::pin(downlink.read_body(down_body, &mut chunk));
+                    read.as_mut().poll(cx)
+                };
+                match read {
                     Poll::Ready(Ok(0)) => Poll::Ready(Ok(())),
                     Poll::Ready(Ok(n)) => {
                         output.put_slice(&chunk[..n]);
@@ -1694,6 +1704,9 @@ impl AsyncWrite for XhttpTransport {
                 }
             }
         }
+        // Read the mode before borrowing the session: the arms below
+        // hold `&mut self.session` while branching on the mode.
+        let mode = self.config.mode;
         match &mut self.session {
             XhttpSession::H1Stream { conn, .. } => {
                 // Chunked upload: one chunk per write.
@@ -1747,7 +1760,7 @@ impl AsyncWrite for XhttpTransport {
                 }
             }
             XhttpSession::H2 { uplink, .. } => {
-                if self.config.mode == XhttpMode::StreamUp {
+                if mode == XhttpMode::StreamUp {
                     let Some(stream) = uplink.as_mut() else {
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::BrokenPipe,
@@ -1803,7 +1816,7 @@ impl AsyncWrite for XhttpTransport {
             XhttpSession::H3 {
                 uplink, duplex, ..
             } => {
-                if self.config.mode == XhttpMode::StreamOne {
+                if mode == XhttpMode::StreamOne {
                     let Some(stream) = duplex.as_mut() else {
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::BrokenPipe,
@@ -1819,7 +1832,7 @@ impl AsyncWrite for XhttpTransport {
                         }
                         Poll::Pending => Poll::Pending,
                     }
-                } else if self.config.mode == XhttpMode::StreamUp {
+                } else if mode == XhttpMode::StreamUp {
                     let Some(stream) = uplink.as_mut() else {
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::BrokenPipe,
