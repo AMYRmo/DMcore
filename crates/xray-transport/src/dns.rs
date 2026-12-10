@@ -946,10 +946,23 @@ pub trait DnsQueryTransport: Send + Sync {
     ) -> io::Result<Vec<u8>>;
 }
 
+/// One live DNS-over-QUIC session, cached per server so consecutive
+/// queries reuse the connection instead of paying a fresh QUIC + TLS
+/// handshake for every lookup. The endpoint is held alongside the
+/// connection: dropping it would close the socket under the session.
+struct DoqConnection {
+    endpoint: quinn::Endpoint,
+    connection: quinn::Connection,
+}
+
 struct DirectDnsQueryTransport {
     bootstrap_resolver: Arc<dyn DnsResolver>,
     socket_protector: Option<Arc<dyn SocketProtector>>,
     tls_connector: Result<Arc<TlsConnector>, String>,
+    /// Live DoQ sessions, keyed by the `Debug` of the `NameServer`.
+    /// `NameServer` has no `Hash`, and the key is only ever compared
+    /// for equality, so the debug rendering is enough.
+    doq_connections: Mutex<HashMap<String, Arc<DoqConnection>>>,
 }
 
 impl DirectDnsQueryTransport {
@@ -963,7 +976,40 @@ impl DirectDnsQueryTransport {
             tls_connector: TlsConnector::system()
                 .map(Arc::new)
                 .map_err(|error| error.to_string()),
+            doq_connections: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Returns the cached DoQ session for this server, if any.
+    fn cached_doq_connection(&self, key: &str) -> Option<Arc<DoqConnection>> {
+        self.doq_connections
+            .lock()
+            .ok()
+            .and_then(|cached| cached.get(key).cloned())
+    }
+
+    /// Stores a fresh DoQ session, replacing any dead one.
+    fn store_doq_connection(&self, key: String, session: Arc<DoqConnection>) {
+        if let Ok(mut cached) = self.doq_connections.lock() {
+            cached.insert(key, session);
+        }
+    }
+
+    /// Drops the cached session, but only if it is still the one stored:
+    /// a concurrent query may already have replaced it with a fresh dial.
+    /// Closes the endpoint so its socket is released promptly.
+    fn evict_doq_connection(&self, key: &str, stale: &Arc<DoqConnection>) {
+        if let Ok(mut cached) = self.doq_connections.lock() {
+            if cached
+                .get(key)
+                .is_some_and(|current| Arc::ptr_eq(current, stale))
+            {
+                cached.remove(key);
+            }
+        }
+        let code = quinn::VarInt::from_u32(0);
+        stale.connection.close(code, b"DNS-over-QUIC session failed");
+        stale.endpoint.close(code, b"DNS-over-QUIC session failed");
     }
 
     async fn server_addrs(&self, server: &NameServer) -> io::Result<Vec<SocketAddr>> {
@@ -1052,33 +1098,55 @@ impl DnsQueryTransport for DirectDnsQueryTransport {
                 let connector = self.tls_connector.as_deref().map_err(|message| {
                     io::Error::other(format!("DNS TLS connector unavailable: {message}"))
                 })?;
-                exchange_dns_quic_candidates(
+                // One QUIC session per server, reused across queries:
+                // a fresh handshake per lookup cost a full round trip
+                // plus TLS for every single DNS question.
+                let key = format!("{server:?}");
+                if let Some(cached) = self.cached_doq_connection(&key) {
+                    match exchange_dns_quic_stream(&cached.connection, query).await {
+                        Ok(response) => return Ok(response),
+                        Err(_) => self.evict_doq_connection(&key, &cached),
+                    }
+                }
+                let (endpoint, connection) = dial_dns_quic(
                     server,
                     &server_addrs,
-                    query,
                     self.socket_protector.clone(),
                     connector,
                 )
-                .await
+                .await?;
+                let session = Arc::new(DoqConnection {
+                    endpoint,
+                    connection,
+                });
+                let result = exchange_dns_quic_stream(&session.connection, query).await;
+                match result {
+                    Ok(response) => {
+                        self.store_doq_connection(key, session);
+                        Ok(response)
+                    }
+                    Err(error) => {
+                        let code = quinn::VarInt::from_u32(0);
+                        session.connection.close(code, b"DNS-over-QUIC exchange failed");
+                        session.endpoint.close(code, b"DNS-over-QUIC exchange failed");
+                        Err(error)
+                    }
+                }
             }
         }
     }
 }
 
-/// Exchanges one DNS message over the first usable protected QUIC candidate.
-pub async fn exchange_dns_quic_candidates(
+/// Dials one DNS-over-QUIC session to the first usable candidate and
+/// returns it still open: the caller owns the handshake and, for the
+/// cached path, the session's lifetime. A failed dial leaves no socket
+/// behind; the caller closes the endpoint when it is done with it.
+async fn dial_dns_quic(
     server: &NameServer,
     server_addrs: &[SocketAddr],
-    query: &[u8],
     socket_protector: Option<Arc<dyn SocketProtector>>,
     tls_connector: &TlsConnector,
-) -> io::Result<Vec<u8>> {
-    if query.is_empty() || query.len() > usize::from(u16::MAX) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "DNS-over-QUIC query size is invalid",
-        ));
-    }
+) -> io::Result<(quinn::Endpoint, quinn::Connection)> {
     let tls = dns_tls_client_config(server);
     let tls_config = tls_connector
         .quic_client_config_for(&tls, b"doq")
@@ -1095,14 +1163,54 @@ pub async fn exchange_dns_quic_candidates(
             realm: None,
             network_changes: None,
         };
-        let (endpoint, connection, _, _) =
-            match crate::quic_carrier::connect_quic_transport(config, b"doq").await {
-                Ok(connected) => connected,
-                Err(error) => {
-                    last_error = Some(io::Error::other(error));
-                    continue;
-                }
-            };
+        match crate::quic_carrier::connect_quic_transport(config, b"doq").await {
+            Ok((endpoint, connection, _, _)) => return Ok((endpoint, connection)),
+            Err(error) => last_error = Some(io::Error::other(error)),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "DNS-over-QUIC server has no usable address",
+        )
+    }))
+}
+
+/// Exchanges one DNS message over the first usable protected QUIC candidate.
+///
+/// This is the one-shot form: the session is closed once the exchange
+/// completes. `DirectDnsQueryTransport` keeps a cached session instead;
+/// this free function stays for callers (and tests) that want exactly
+/// one exchange without retaining state.
+pub async fn exchange_dns_quic_candidates(
+    server: &NameServer,
+    server_addrs: &[SocketAddr],
+    query: &[u8],
+    socket_protector: Option<Arc<dyn SocketProtector>>,
+    tls_connector: &TlsConnector,
+) -> io::Result<Vec<u8>> {
+    if query.is_empty() || query.len() > usize::from(u16::MAX) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "DNS-over-QUIC query size is invalid",
+        ));
+    }
+    let mut last_error = None;
+    for remote_addr in server_addrs.iter().copied() {
+        let (endpoint, connection) = match dial_dns_quic(
+            server,
+            std::slice::from_ref(&remote_addr),
+            socket_protector.clone(),
+            tls_connector,
+        )
+        .await
+        {
+            Ok(connected) => connected,
+            Err(error) => {
+                last_error = Some(error);
+                continue;
+            }
+        };
         let result = exchange_dns_quic_stream(&connection, query).await;
         let code = quinn::VarInt::from_u32(0);
         connection.close(code, b"DNS-over-QUIC exchange complete");
@@ -2660,6 +2768,7 @@ fn dns_tls_client_config(server: &NameServer) -> TlsClientConfig {
         ech_config_list: None,
         ech_dialer_proxy: None,
         fingerprint: None,
+        enable_session_resumption: None,
     }
 }
 
