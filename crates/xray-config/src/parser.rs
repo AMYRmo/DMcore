@@ -1915,13 +1915,14 @@ impl Parser<'_> {
             .optional_string_at(&user, "id", format!("{user_path}.id"))
             .unwrap_or("");
         let id = crate::xray_uuid::parse(id_text).unwrap_or_else(uuid::Uuid::nil);
-        if id.is_nil() && !id_text.is_empty() {
+        if id.is_nil() {
             self.error(format!("{user_path}.id"), "vless user id is not a valid UUID");
             return None;
         }
-        let encryption = parse_vless_encryption(
+        let encryption = self.parse_vless_encryption(
             self.optional_string_at(&user, "encryption", format!("{user_path}.encryption")),
-        );
+            format!("{user_path}.encryption"),
+        )?;
         let flow = self
             .optional_string_at(&user, "flow", format!("{user_path}.flow"))
             .filter(|flow| !flow.is_empty())
@@ -2890,11 +2891,29 @@ fn parse_http_account(settings: &Value) -> Option<xray_proxy::outbound::HttpAcco
 }
 
 /// Parses a VLESS `encryption` value: `none`, or the mlkem768x25519plus
-/// scheme `mlkem768:<base64url-seed>`.
-fn parse_vless_encryption(value: Option<&str>) -> crate::VlessEncryption {
+/// scheme `mlkem768x25519plus.<mode>.<rtt>[.<padding>...].<key>...`
+/// (see `xray_vless_encryption::Encryption::from_str`).
+/// An unparseable non-`"none"` value records an error diagnostic and
+/// returns `None`, so the config is rejected instead of silently
+/// downgrading to plaintext `none`. The rejected value is never echoed
+/// into the diagnostic: it may carry key material.
+fn parse_vless_encryption(
+    &mut self,
+    value: Option<&str>,
+    path: String,
+) -> Option<crate::VlessEncryption> {
     match value {
-        None | Some("") | Some("none") => crate::VlessEncryption::default(),
-        Some(text) => text.parse().unwrap_or_default(),
+        None | Some("") | Some("none") => Some(crate::VlessEncryption::default()),
+        Some(text) => match text.parse::<crate::VlessEncryption>() {
+            Ok(encryption) => Some(encryption),
+            Err(_) => {
+                self.error(
+                    path,
+                    "unsupported vless encryption (expected `none` or `mlkem768x25519plus.<mode>.<rtt>...`)",
+                );
+                None
+            }
+        },
     }
 }
 
@@ -3241,13 +3260,8 @@ impl Parser<'_> {
         let ech_dialer_proxy = self
             .optional_string_at(&tls, "echSockopt", format!("{tls_path}.echSockopt"))
             .map(str::to_owned);
-        if self
-            .optional_bool_at(&tls, "enableSessionResumption", format!("{tls_path}.enableSessionResumption"))
-            .is_some()
-        {
-            // Read and ignored: session resumption is transport behaviour,
-            // not a model field.
-        }
+        let enable_session_resumption = self
+            .optional_bool_at(&tls, "enableSessionResumption", format!("{tls_path}.enableSessionResumption"));
         Some(TlsSettings {
             server_name,
             fingerprint,
@@ -3257,6 +3271,7 @@ impl Parser<'_> {
             alpn,
             ech_config_list,
             ech_dialer_proxy,
+            enable_session_resumption,
         })
     }
 
@@ -3315,11 +3330,29 @@ impl Parser<'_> {
             .optional_string_at(&reality, "fingerprint", format!("{reality_path}.fingerprint"))
             .unwrap_or("")
             .to_owned();
-        if !fingerprint.is_empty() && !is_reality_fingerprint_accepted(&fingerprint) {
-            self.warning(
-                format!("{reality_path}.fingerprint"),
-                format!("REALITY fingerprint `{fingerprint}` is refused by v26.10.21 servers"),
-            );
+        if !fingerprint.is_empty() {
+            if !xray_utls::is_reality_fingerprint_supported(&fingerprint) {
+                // Unknown to uTLS, or a TLS-1.2-era profile with no
+                // X25519 key share: the transport rejects it at dial
+                // time (`validate_reality_fingerprint`), so the config
+                // is rejected here instead of failing at first dial.
+                // Fingerprints that are REALITY-capable but refused by
+                // v26.10.21 servers still work against older servers,
+                // so those stay a warning below.
+                self.error(
+                    format!("{reality_path}.fingerprint"),
+                    format!(
+                        "REALITY fingerprint `{fingerprint}` cannot be used for REALITY (unknown name, or no X25519 key share)"
+                    ),
+                );
+                return None;
+            }
+            if !xray_utls::is_reality_fingerprint_hybrid(&fingerprint) {
+                self.warning(
+                    format!("{reality_path}.fingerprint"),
+                    format!("REALITY fingerprint `{fingerprint}` is refused by v26.10.21 servers; it only works against older servers"),
+                );
+            }
         }
         let public_key_text = self
             .optional_string_at(&reality, "publicKey", format!("{reality_path}.publicKey"))
@@ -6699,15 +6732,6 @@ fn parse_address_port_strategy(value: Option<&str>) -> AddressPortStrategy {
         Some("txtPortAndAddress") => AddressPortStrategy::TxtPortAndAddress,
         Some(_) => AddressPortStrategy::None,
     }
-}
-
-/// REALITY fingerprints the v26.10.21 servers accept. Anything else is a
-/// warning, not an error: older servers still accept it.
-fn is_reality_fingerprint_accepted(fingerprint: &str) -> bool {
-    matches!(
-        fingerprint,
-        "chrome" | "firefox" | "safari" | "ios" | "android" | "edge" | "360" | "qq" | "random" | "randomized"
-    )
 }
 
 fn parse_pinned_certs(
