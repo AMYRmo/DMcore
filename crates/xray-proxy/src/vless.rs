@@ -1472,6 +1472,21 @@ pub struct VlessOutbound {
     level: u32,
 }
 
+impl std::fmt::Debug for VlessOutbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The user id is a credential: never print it.
+        f.debug_struct("VlessOutbound")
+            .field("tag", &self.tag)
+            .field("server", &self.server)
+            .field("port", &self.port)
+            .field("flow", &self.flow)
+            .field("vision_seed", &self.vision_seed)
+            .field("pre_connections", &self.pre_connections)
+            .field("level", &self.level)
+            .finish_non_exhaustive()
+    }
+}
+
 impl VlessOutbound {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
