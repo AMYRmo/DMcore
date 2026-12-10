@@ -58,7 +58,6 @@ use xray_proxy::{
     CarrierSecurity, Outbound, OutboundError,
 };
 use xray_proxy::vless::VisionStreamIo;
-use xray_proxy::vless::VisionStreamIo;
 use xray_routing::{Network, Target, TargetAddr};
 use xray_transport::{
     hysteria::{
@@ -108,14 +107,6 @@ fn tag_of(config: &OutboundConfig, index: usize) -> String {
 pub struct OutboundNodeId {
     graph_identity: u64,
     index: usize,
-}
-
-impl OutboundNodeId {
-    /// The leaf/selector index, for health recording. The field stays
-    /// private; other modules in the crate read it through here.
-    pub(crate) fn index(&self) -> usize {
-        self.index
-    }
 }
 
 impl OutboundNodeId {
@@ -410,7 +401,6 @@ impl OutboundGraph {
                 .selectors
                 .iter()
                 .flat_map(|prefix| leaf_nodes_matching_prefix(&nodes[..leaf_count], prefix))
-                .flatten()
                 .collect();
             selector_groups.push(OutboundSelectorGroup {
                 node: id,
@@ -1551,7 +1541,13 @@ impl TcpOutbound {
             .unwrap_or_else(|poison| poison.into_inner())
             .clone();
         if let Some(dialer) = autoselect_dialer {
-            return open_autoselect_tcp_stream(&router.handle(), &dialer, target).await;
+            // The router handle is bound to an owned local first, and
+            // the dial goes through the type-erased entry point (see
+            // `dial_autoselect_tcp_stream_boxed`): the direct call
+            // re-enters the concrete future type and the compiler
+            // cannot prove it `Send`.
+            let router = router.handle();
+            return dial_autoselect_tcp_stream_boxed(&router, &dialer, target).await;
         }
         match self.inner.protocol {
             OutboundProtocol::Blackhole => Err(CoreError::BlackholeOutbound),
@@ -1763,6 +1759,24 @@ impl xray_transport::TransportStream for TransportStreamBox {
     ) -> std::task::Poll<std::io::Result<usize>> {
         std::pin::Pin::new(&mut self.0).poll_write_direct(cx, input)
     }
+}
+
+/// Type-erased entry into the autoselect TCP dial path.
+///
+/// The dial cycle `open_autoselect_tcp_stream` ->
+/// `dial_autoselect_member` -> `TcpOutbound::dial_tcp` ->
+/// `dial_tcp_depth` -> `open_autoselect_tcp_stream` (a member can
+/// itself be an autoselect group) makes the concrete future type
+/// re-enter itself, so the compiler cannot prove it `Send` (round
+/// 12). Routing that one edge through this `dyn Future + Send`
+/// boundary breaks the cycle at the type level; the member dial
+/// itself is unchanged, including nested autoselect members.
+fn dial_autoselect_tcp_stream_boxed<'a>(
+    router: &'a Arc<OutboundRouter>,
+    dialer: &'a AutoselectTcpDialer,
+    target: &'a Target,
+) -> Pin<Box<dyn Future<Output = Result<BoxedStream, CoreError>> + Send + 'a>> {
+    Box::pin(open_autoselect_tcp_stream(router, dialer, target))
 }
 
 // ---------------------------------------------------------------------------
@@ -2166,6 +2180,21 @@ impl AutoselectRelay {
     }
 }
 
+/// Type-erased entry into the UDP session path, for the autoselect
+/// branch of [`UdpOutbound::open_udp_session`]. Calling that method
+/// directly from itself makes the async future contain itself
+/// (E0733, infinitely sized) and re-enters the same `Send` cycle as
+/// the TCP dial path (round 12). Routing the recursion through this
+/// `dyn Future + Send` boundary fixes both; the member dial itself
+/// is unchanged, including nested autoselect members.
+fn open_udp_session_boxed<'a>(
+    member: &'a UdpOutbound,
+    router: &'a OutboundRouter,
+    target: &'a Target,
+) -> Pin<Box<dyn Future<Output = Result<Box<dyn UdpSession>, CoreError>> + Send + 'a>> {
+    Box::pin(member.open_udp_session(router, target))
+}
+
 // ---------------------------------------------------------------------------
 // UdpOutbound
 // ---------------------------------------------------------------------------
@@ -2226,7 +2255,7 @@ impl UdpOutbound {
             let Some(member) = dialer.member_udp(index) else {
                 return Err(CoreError::NoSupportedOutbound);
             };
-            return match member.open_udp_session(router, target).await {
+            return match open_udp_session_boxed(member, router, target).await {
                 Ok(session) => {
                     group.record_outcome(index, Outcome::Success, None);
                     Ok(session)
