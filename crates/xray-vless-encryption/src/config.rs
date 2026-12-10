@@ -165,3 +165,56 @@ fn validate_key(encoded: &str) -> Result<Zeroizing<Vec<u8>>, ConfigError> {
     }
     Ok(public_key)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+
+    fn config_string(mode: &str) -> String {
+        let key = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from([0x23; 32]));
+        format!(
+            "mlkem768x25519plus.{mode}.1rtt.{}",
+            URL_SAFE_NO_PAD.encode(key.as_bytes())
+        )
+    }
+
+    #[test]
+    fn config_is_bounded_strict_and_redacted() {
+        assert!("none".parse::<Encryption>().unwrap().is_none());
+        assert!("".parse::<Encryption>().is_err());
+        assert!("mlkem768x25519plus.native.1rtt"
+            .parse::<Encryption>()
+            .is_err());
+        for mode in ["native", "xorpub", "random"] {
+            let text = config_string(mode);
+            let config: Encryption = text.parse().unwrap();
+            let key = text.rsplit('.').next().unwrap();
+            assert!(!format!("{config:?}").contains(key));
+            for accepted in [
+                text.replace("1rtt", "0rtt"),
+                format!("{text}.{key}"),
+                text.replace(".1rtt.", ".1rtt.100-35-35."),
+                text.replace(".1rtt.", ".0rtt.100-35-64.100-0-1.50-128-512."),
+            ] {
+                let accepted: Encryption = accepted.parse().unwrap();
+                assert!(!format!("{accepted:?}").contains(key));
+            }
+            for rejected in [
+                format!("{text}="),
+                text.replace(mode, "bad-mode"),
+                text.replace(key, &URL_SAFE_NO_PAD.encode([0; 32])),
+                text.replace(key, &"A".repeat(2000)),
+                format!("{text}.{key}.{key}.{key}.{key}.{key}.{key}.{key}.{key}"),
+                text.replace(".1rtt.", ".1rtt.99-35-35."),
+                text.replace(".1rtt.", ".1rtt.100-34-35."),
+                text.replace(".1rtt.", ".1rtt.101-35-35."),
+                text.replace(".1rtt.", ".1rtt.100-35-35.100-0-1001."),
+                text.replace(".1rtt.", ".1rtt.100-35-65554."),
+            ] {
+                let error = rejected.parse::<Encryption>().unwrap_err();
+                assert!(!format!("{error:?} {error}").contains(key));
+            }
+        }
+    }
+}
