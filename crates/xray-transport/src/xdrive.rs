@@ -5570,7 +5570,6 @@ impl Storage for S3Storage {
 
 // ---- The google-drive service ------------------------------------
 
-use base64::Engine as _;
 
 
 pub(crate) const DRIVE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
@@ -6493,7 +6492,6 @@ impl DriveStorage {
 
 // ---- The template service ----------------------------------------
 
-use base64::Engine as _;
 
 
 /// Xray-core's `flatSeparator`.
