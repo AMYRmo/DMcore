@@ -28,7 +28,7 @@ use xray_proxy::inbound::{
 use crate::connection::ConnectionRegistry;
 use crate::outbound::OutboundRouter;
 use crate::policy::PolicyStore;
-use crate::sniffing::{classify_first_payload, should_override, SniffedDestination};
+use crate::sniffing::{classify_first_payload, should_override, sniff_stream, SniffedDestination};
 use crate::udp_ingress::UdpRelayTable;
 use crate::{CoreError, SessionInfo};
 
@@ -195,8 +195,42 @@ async fn serve_socks_connect(
     // for a domain, and a sniffed domain that the config wants to
     // override with re-routes the flow — only before any byte has been
     // relayed, which is exactly this point (nothing relayed yet).
-    let _ = sniffing;
-    let result = relay_streams(&mut stream, &mut outbound).await;
+    // Audit-1029 C5: the old code discarded the config here (`let _ =
+    // sniffing;`), so a sniffed domain never re-routed anything. Now
+    // the first bytes are sniffed and, when they name a different
+    // domain the config wants to override with, the flow is re-dialled
+    // to that domain; the peeked bytes are replayed verbatim onto
+    // whichever outbound wins. A failed re-dial falls back to the
+    // original outbound instead of dropping the flow.
+    let mut peeked: Vec<u8> = Vec::new();
+    if let Some(cfg) = sniffing.as_ref().filter(|cfg| cfg.enabled) {
+        let (bytes, destination) = sniff_stream(&mut stream, cfg).await;
+        peeked = bytes;
+        if should_override(cfg, &destination) {
+            if let Some(domain) = destination.domain() {
+                if !cfg.domains_excluded.matches(domain) {
+                    let same = matches!(&target.addr, xray_routing::TargetAddr::Domain(d) if d.as_str() == domain);
+                    if !same {
+                        let mut sniffed_session = session.clone();
+                        sniffed_session.sniffed_domain = Some(domain.to_owned());
+                        let sniffed_target = xray_routing::Target::new(
+                            xray_routing::TargetAddr::Domain(domain.to_owned()),
+                            target.port,
+                            xray_routing::Network::Tcp,
+                        );
+                        if let Ok((redialled, redialled_tag)) =
+                            router.dial_tcp_for_session(&sniffed_session, &sniffed_target).await
+                        {
+                            drop(outbound);
+                            outbound = redialled;
+                            let _ = redialled_tag;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let result = relay_streams_with_prefix(&mut stream, &mut outbound, &peeked).await;
     registry.finish(connection_id);
     result.map_err(CoreError::Io)?;
     Ok(())
@@ -319,6 +353,23 @@ pub async fn serve_socks_listener(
             }
         }
     }
+}
+
+/// Like [`relay_streams`], but writes `prefix` to `b` (the outbound)
+/// first: the bytes sniffing already consumed from `a` (audit-1029 C5).
+pub async fn relay_streams_with_prefix<S1, S2>(
+    a: &mut S1,
+    b: &mut S2,
+    prefix: &[u8],
+) -> std::io::Result<()>
+where
+    S1: AsyncReadExt + AsyncWriteExt + Unpin,
+    S2: AsyncReadExt + AsyncWriteExt + Unpin,
+{
+    if !prefix.is_empty() {
+        b.write_all(prefix).await?;
+    }
+    relay_streams(a, b).await
 }
 
 /// Relays two streams in both directions until either side closes or
