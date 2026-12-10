@@ -104,10 +104,10 @@ impl TunDriver {
         let endpoint = Arc::new(TunEndpoint::new_with_queue_depths(
             xray_tun::TunConfig {
                 mtu: options.mtu.get(),
-                queue_depth: queue.inbound_depth,
+                queue_depth: queue.inbound_queue_depth,
             },
-            queue.inbound_depth,
-            queue.outbound_depth,
+            queue.inbound_queue_depth,
+            queue.outbound_queue_depth,
         ));
         let mut stack_config = TunStackConfig::default();
         stack_config.mtu = options.mtu;
@@ -450,7 +450,9 @@ async fn serve_tun_udp_packet(
     if udp_session.send_to(&target, &job.payload).await.is_err() {
         return;
     }
-    let Ok((payload, _)) = tokio::time::timeout(
+    // `timeout` yields `Result<Result<_, io::Error>, Elapsed>`: unwrap
+    // the timeout first, then the session result.
+    let Ok(result) = tokio::time::timeout(
         Duration::from_secs(10),
         udp_session.recv_from(),
     )
@@ -458,7 +460,7 @@ async fn serve_tun_udp_packet(
     else {
         return;
     };
-    let Ok((payload, _)) = payload else {
+    let Ok((payload, _)) = result else {
         return;
     };
     // The reply swaps source/destination: it comes from the target back
