@@ -193,6 +193,14 @@ pub struct TlsClientConfig {
     /// ECH GREASE decoy extension some profiles carry is part of the
     /// fingerprint shape itself and is unaffected.
     pub ech_config_list: Option<String>,
+    /// `tlsSettings.enableSessionResumption`. `None` (unset) keeps the
+    /// historical behaviour: resumed on the unshaped path, never on a
+    /// fingerprinted (shaped) one. `Some(false)` disables resumption on
+    /// the unshaped path too. `Some(true)` is honoured on the unshaped
+    /// path and ignored on the shaped path — a resumed ClientHello
+    /// would carry `pre_shared_key` outside the fingerprint's shape —
+    /// so a fingerprinted member never resumes, whatever this says.
+    pub enable_session_resumption: Option<bool>,
     /// `tlsSettings.echSockopt.dialerProxy`: the tag of the outbound the
     /// ECH config fetch is sent through when `ech_config_list` is a DNS
     /// URL. `None` means the fetch goes direct. It never reaches rustls:
