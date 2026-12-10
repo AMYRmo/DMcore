@@ -4502,10 +4502,14 @@ impl Parser<'_> {
         is_quic: bool,
     ) -> bool {
         let udp_path = format!("{finalmask_path}.udp");
-        let kind_of = |mask: &Value| {
+        // Owned result: `go_lowercase` borrows its input, and a borrowed
+        // `Cow` return would tie the closure's output lifetime to a
+        // parameter the compiler cannot name. The kind is only compared,
+        // never stored, so owning it costs nothing here.
+        let kind_of = |mask: &Value| -> Option<String> {
             mask.get("type")
                 .and_then(Value::as_str)
-                .map(crate::go_lowercase)
+                .map(|name| crate::go_lowercase(name).into_owned())
         };
         let position = |name: &str| {
             masks
@@ -4526,7 +4530,7 @@ impl Parser<'_> {
         }
         // First pass: the list's shape — unknown or repeated kinds fail
         // here, filters are validated here.
-        let mut seen: Vec<&str> = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
         for (index, mask) in masks.iter().enumerate() {
             let mask_path = format!("{udp_path}[{index}]");
             let Some(mask) = mask.as_object() else {
@@ -4535,7 +4539,10 @@ impl Parser<'_> {
             };
             let mask = Value::Object(mask.clone());
             self.reject_unknown_fields(&mask, &mask_path, &surface::FINALMASK_ENTRY);
-            match kind_of(&mask).as_deref() {
+            // Bind the owned kind first: matching on the temporary's
+            // `as_deref()` would drop it while `seen` still borrows it.
+            let kind = kind_of(&mask);
+            match kind.as_deref() {
                 Some("filter") => {
                     self.validate_filter_mask(
                         mask.get("settings").unwrap_or(&Value::Null),
@@ -4552,13 +4559,13 @@ impl Parser<'_> {
                     | "realm"
                     | "xicmp"),
                 ) => {
-                    if seen.contains(&kind) {
+                    if seen.iter().any(|seen_kind| seen_kind.as_str() == kind) {
                         self.error(
                             &mask_path,
                             "only one udphop, one noise, one Salamander, one header-custom, one sudoku, one xdns, one realm and one xicmp UDP mask are supported",
                         );
                     } else {
-                        seen.push(kind);
+                        seen.push(kind.to_owned());
                     }
                 }
                 Some("mkcp-legacy") if network == StreamNetwork::Kcp => {}
@@ -4874,7 +4881,7 @@ impl Parser<'_> {
         }
         self.reject_unknown_fields(settings, settings_path, &surface::HEADER_CUSTOM_TCP);
         let mut valid = true;
-        let mut sequences = |parser: &mut Self, key: &str| {
+        let sequences = |parser: &mut Self, key: &str| {
             let key_path = format!("{settings_path}.{key}");
             match settings.get(key) {
                 None | Some(Value::Null) => Some(Vec::new()),
