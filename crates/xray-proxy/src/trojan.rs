@@ -22,7 +22,7 @@ use std::{
 
 use sha2::{Digest, Sha224};
 use thiserror::Error;
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use xray_routing::{Network, Target, TargetAddr};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -82,7 +82,7 @@ impl TrojanAuth {
 
     /// The token bytes (56 lowercase hex ASCII). Treat as a credential.
     pub fn as_bytes(&self) -> &[u8] {
-        &self.0
+        &self.0[..]
     }
 }
 
