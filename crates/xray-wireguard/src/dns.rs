@@ -494,16 +494,16 @@ fn parse_response(
         }
         match (rtype, qtype) {
             (1, 1) if rdlen == 4 => {
-                addresses.push(IpAddr::V4(Ipv4Addr::from(
-                    packet[rdata..rdata + 4].try_into().map_err(|_| DnsError::Malformed)?,
-                )));
+                let octets: [u8; 4] = packet[rdata..rdata + 4]
+                    .try_into()
+                    .map_err(|_| DnsError::Malformed)?;
+                addresses.push(IpAddr::V4(Ipv4Addr::from(octets)));
             }
             (28, 28) if rdlen == 16 => {
-                addresses.push(IpAddr::V6(Ipv6Addr::from(
-                    packet[rdata..rdata + 16]
-                        .try_into()
-                        .map_err(|_| DnsError::Malformed)?,
-                )));
+                let octets: [u8; 16] = packet[rdata..rdata + 16]
+                    .try_into()
+                    .map_err(|_| DnsError::Malformed)?;
+                addresses.push(IpAddr::V6(Ipv6Addr::from(octets)));
             }
             _ => {}
         }
