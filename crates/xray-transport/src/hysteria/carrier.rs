@@ -27,7 +27,7 @@ use super::{
 };
 use crate::{
     header_custom::{quic::HeaderCustomState, udp::UdpHeader, HeaderCustomUdpConfig},
-    stream::H3UdpHopConfig,
+    quic::H3UdpHopConfig,
     udp_noise::UdpNoiseState,
 };
 
