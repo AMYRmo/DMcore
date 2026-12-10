@@ -124,12 +124,24 @@ export_android_toolchain_env() {
   export CC_i686_linux_android="$CARGO_TARGET_I686_LINUX_ANDROID_LINKER"
   export CC_x86_64_linux_android="$CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER"
 
+  # BoringSSL (boring-sys, pulled in by quiche) is C++: its CMake build
+  # derives the C++ compiler from the `cc` crate, which honours
+  # CXX_<target> and otherwise falls back to host `c++` -- producing a
+  # host-arch libcrypto.a that the aarch64 link then rejects. The C
+  # compiler above was already covered (CC_<target>); the C++ compiler
+  # was not. (aarch64 run 48625009328, round 15.)
+  export CXX_aarch64_linux_android="$bin_dir/aarch64-linux-android${ANDROID_API_LEVEL}-clang++"
+  export CXX_armv7_linux_androideabi="$bin_dir/armv7a-linux-androideabi${ANDROID_API_LEVEL}-clang++"
+  export CXX_i686_linux_android="$bin_dir/i686-linux-android${ANDROID_API_LEVEL}-clang++"
+  export CXX_x86_64_linux_android="$bin_dir/x86_64-linux-android${ANDROID_API_LEVEL}-clang++"
+
   export AR_aarch64_linux_android="$llvm_ar"
   export AR_armv7_linux_androideabi="$llvm_ar"
   export AR_i686_linux_android="$llvm_ar"
   export AR_x86_64_linux_android="$llvm_ar"
 
   export ANDROID_LLVM_READELF="$bin_dir/llvm-readelf"
+  export ANDROID_LLVM_AR="$llvm_ar"
 
   local page_size_flags
   page_size_flags="-C link-arg=-Wl,-z,max-page-size=$ANDROID_PAGE_SIZE -C link-arg=-Wl,-z,common-page-size=$ANDROID_PAGE_SIZE"
@@ -163,6 +175,17 @@ require_android_linkers() {
       exit 1
     fi
   done
+  local cxx
+  for cxx in \
+    "$CXX_aarch64_linux_android" \
+    "$CXX_armv7_linux_androideabi" \
+    "$CXX_i686_linux_android" \
+    "$CXX_x86_64_linux_android"; do
+    if [[ ! -x "$cxx" ]]; then
+      echo "missing Android C++ compiler: $cxx" >&2
+      exit 1
+    fi
+  done
   if [[ ! -x "$ANDROID_LLVM_READELF" ]]; then
     echo "missing Android ELF inspector: $ANDROID_LLVM_READELF" >&2
     exit 1
@@ -177,6 +200,56 @@ build_target() {
     --package xray-ffi \
     --target "$target" \
     $(cargo_profile_args)
+}
+
+target_machine() {
+  case "$1" in
+    aarch64-linux-android) echo "AArch64" ;;
+    armv7-linux-androideabi) echo "ARM" ;;
+    i686-linux-android) echo "Intel 80386" ;;
+    x86_64-linux-android) echo "Advanced Micro Devices X86-64" ;;
+    *) echo "" ;;
+  esac
+}
+
+# Fail fast if boring-sys built BoringSSL for the wrong architecture
+# (e.g. with the host C++ compiler): the stale link error at libquiche.so
+# only says the objects are "incompatible with aarch64linux", while this
+# names the arch actually found. Never fails the build on missing tooling
+# or a missing libcrypto.a -- only on a positively identified wrong arch.
+verify_boringssl_arch() {
+  local target="$1"
+  local expected_machine="$2"
+  local libcrypto
+  libcrypto="$(ls -d "$CARGO_TARGET_DIR/$target/$(profile_dir)/build"/boring-sys-*/out/build/lib/libcrypto.a 2>/dev/null | head -n 1 || true)"
+  if [[ -z "$libcrypto" || ! -f "$libcrypto" ]]; then
+    echo "warning: libcrypto.a not found for $target, skipping BoringSSL arch check" >&2
+    return 0
+  fi
+  local tmp_dir member machine
+  tmp_dir="$(mktemp -d)"
+  member="$("$ANDROID_LLVM_AR" t "$libcrypto" 2>/dev/null | head -n 1 || true)"
+  if [[ -z "$member" ]]; then
+    echo "warning: could not list $libcrypto, skipping BoringSSL arch check" >&2
+    rm -rf "$tmp_dir"
+    return 0
+  fi
+  if ! (cd "$tmp_dir" && "$ANDROID_LLVM_AR" x "$libcrypto" "$member" 2>/dev/null); then
+    echo "warning: could not extract $member from $libcrypto, skipping BoringSSL arch check" >&2
+    rm -rf "$tmp_dir"
+    return 0
+  fi
+  machine="$("$ANDROID_LLVM_READELF" -h "$tmp_dir/$member" 2>/dev/null | awk -F: '/Machine:/ {print $2}' | xargs || true)"
+  rm -rf "$tmp_dir"
+  if [[ -z "$machine" ]]; then
+    echo "warning: could not read arch of $member, skipping BoringSSL arch check" >&2
+    return 0
+  fi
+  if [[ "$machine" != *"$expected_machine"* ]]; then
+    echo "BoringSSL libcrypto.a for $target has wrong-arch objects (Machine: $machine, expected $expected_machine): $libcrypto" >&2
+    return 1
+  fi
+  echo "BoringSSL libcrypto.a for $target is $machine (expected $expected_machine)"
 }
 
 copy_target_lib() {
@@ -243,6 +316,7 @@ main() {
   for entry in "${TARGETS[@]}"; do
     IFS=":" read -r target abi <<<"$entry"
     build_target "$target"
+    verify_boringssl_arch "$target" "$(target_machine "$target")"
     copy_target_lib "$target" "$abi"
     verify_elf_alignment "$OUT_DIR/jniLibs/$abi/$LIB_NAME"
   done
