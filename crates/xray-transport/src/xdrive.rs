@@ -3257,23 +3257,25 @@ pub(crate) fn canonical_header_key(name: &str) -> String {
         .collect()
 }
 
-/// Chrome's user agent, as the MASQUE presets spell it.
-const CHROME_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
-
 /// Chrome's `fetch` headers, as the old tree's masquerade applied them.
 /// Only when the request sets no user agent of its own: a request naming
-/// another browser or its own agent keeps its headers as they are.
+/// another browser or its own agent keeps its headers as they are. The
+/// browser version comes from the `masquerade` anchor, so it tracks the
+/// same Chrome the rest of the stack claims instead of freezing at
+/// write time.
 fn apply_masquerade(headers: &mut HeaderMap, _kind: &str) {
     if headers.get("User-Agent").is_some() {
         return;
     }
-    headers.set("User-Agent", CHROME_USER_AGENT);
+    let chrome = crate::masquerade::BrowserVersions::anchored().chrome;
+    let user_agent = crate::masquerade::anchored_chrome_user_agent();
+    let ch_ua = format!(
+        "\"Chromium\";v=\"{chrome}\", \"Google Chrome\";v=\"{chrome}\", \"Not-A.Brand\";v=\"99\""
+    );
+    headers.set("User-Agent", &user_agent);
     headers.set("Accept", "*/*");
     headers.set("Accept-Language", "en-US,en;q=0.9");
-    headers.set(
-        "Sec-Ch-Ua",
-        "\"Chromium\";v=\"141\", \"Google Chrome\";v=\"141\", \"Not-A.Brand\";v=\"99\"",
-    );
+    headers.set("Sec-Ch-Ua", &ch_ua);
     headers.set("Sec-Ch-Ua-Mobile", "?0");
     headers.set("Sec-Ch-Ua-Platform", "\"Windows\"");
     headers.set("Sec-Fetch-Site", "cross-site");
@@ -4284,7 +4286,7 @@ impl ServiceDialer {
         let quic_config = quic
             .to_quic_config(&material.server_name, b"h3")
             .map_err(transport_error)?;
-        let client_config = crate::quic::quinn_client_config(
+        let (client_config, switch) = crate::quic::quinn_client_config_switched(
             Arc::clone(&material.tls_config),
             &quic_config,
         )
@@ -4302,7 +4304,7 @@ impl ServiceDialer {
                     .map_err(net_error)?;
                 let socket = udp.into_std().map_err(net_error)?;
                 let mut endpoint = quinn::Endpoint::new(
-                    quinn::EndpointConfig::default(),
+                    crate::quic::endpoint_config_for(&quic_config),
                     None,
                     socket,
                     Arc::new(quinn::TokioRuntime),
@@ -4323,6 +4325,7 @@ impl ServiceDialer {
                         &material.server_name,
                         client_config.clone(),
                         material.socket_protector.as_deref(),
+                        &quic_config,
                     )
                     .await
                     {
@@ -4342,6 +4345,14 @@ impl ServiceDialer {
         let (_endpoint, connection) = tokio::time::timeout(STALL_TIMEOUT, dial)
             .await
             .map_err(|_| ServiceError::Stalled)??;
+        // The handshake is complete: install the congestion controller
+        // the flat config could not express up front (Brutal at its
+        // fixed rate, or Xray's BBR profile for `brutal`/profiled BBR),
+        // instead of silently running quinn BBR. No switch means the
+        // built-in controller already is the configured one.
+        if let (Some(switch), Some(installed)) = (&switch, quic.installed_controller(None)) {
+            switch.install(installed);
+        }
         H3Client::connect(connection).await
     }
 
