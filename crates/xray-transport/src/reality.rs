@@ -1,3 +1,42 @@
+//! REALITY: the protocol math and ClientHello preparation.
+//!
+//! REALITY (Xray-core) authenticates the client to the server inside an
+//! ordinary-looking TLS ClientHello, so a visitor that does not know the
+//! server's public key sees a normal website while the real client is
+//! recognised and proxied. The live handshake — shaping the hello with
+//! the fingerprint profile, sending it, reading the ServerHello and
+//! completing the TLS session — lives in `reality_rustls` /
+//! `reality_connector`; this module is the pure, testable core:
+//!
+//! 1. **Prepare** a shaped ClientHello whose session id is 32 zero bytes
+//!    and whose key share carries our fresh X25519 public key
+//!    ([`RealityPreparedClientHello`], produced by the rustls customizer
+//!    in `reality_rustls`).
+//! 2. **Seal** it: ECDH with the server's public key, HKDF-SHA256 with
+//!    `hello.Random[..20]` as salt and `REALITY` as info gives the auth
+//!    key ([`derive_reality_auth_key`]); the session id is AES-256-GCM
+//!    over the version/time/short-id prefix with the pre-seal hello as
+//!    associated data ([`build_reality_session_id`],
+//!    [`seal_reality_client_hello`]).
+//! 3. **Verify** the server's certificate binding: Xray-core recognises a
+//!    REALITY peer certificate when `HMAC-SHA512(auth_key,
+//!    ed25519_public_key)` equals the leaf signature bytes
+//!    ([`verify_reality_certificate_binding`],
+//!    [`verify_reality_certificate_der`]); an ML-DSA-65 extension, when
+//!    configured, is verified over the HMAC of both hellos.
+//!
+//! Profile rules (compat doc, "REALITY v26.10.21 profile requirements"):
+//! the v26.10.21 server requires an X25519MLKEM768 key share (group
+//! `0x11ec`, 1216 bytes) before any ordinary X25519 share, and treats any
+//! other ClientHello as an unauthenticated visitor. Chrome 131/133/155,
+//! Firefox 148 and Safari 26.3 meet this, including their `chrome` /
+//! `firefox` / `safari` / `_auto` aliases, plus the frozen
+//! `randomizednoalpn` and `hellorandomized` snapshots. Other profiles
+//! still parse and still dial — older servers accept them — but parsing
+//! warns at the `fingerprint` path. The thirteen TLS-1.2-era names with
+//! no X25519 key share at all remain a parse error
+//! ([`RealityError::RealityFingerprintNotRealityCapable`]).
+
 use std::fmt;
 
 use aes_gcm::{
@@ -27,12 +66,34 @@ const TLS_GROUP_X25519_MLKEM768: u16 = 0x11ec;
 const TLS_GROUP_X25519_MLKEM768_DRAFT: u16 = 0x6399;
 const TLS_GROUP_X25519_MLKEM768_KEY_EXCHANGE_LEN: usize = 1216;
 
+/// Inputs to the session-id seal: the sealed prefix is
+/// `version || 0 || unix_time_be || short_id`, padded to 16 bytes.
 pub struct RealitySessionIdInput {
     pub version: [u8; 3],
     pub unix_time: u32,
     pub short_id: Vec<u8>,
     pub shared_secret: [u8; 32],
     pub hello_random: [u8; 32],
+}
+
+impl fmt::Debug for RealitySessionIdInput {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RealitySessionIdInput")
+            .field("version", &self.version)
+            .field("unix_time", &self.unix_time)
+            .field("short_id", &"<redacted>")
+            .field("shared_secret", &"<redacted>")
+            .field("hello_random", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for RealitySessionIdInput {
+    fn drop(&mut self) {
+        self.short_id.zeroize();
+        self.shared_secret.zeroize();
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +120,9 @@ pub struct RealityClientHelloValidation {
     pub key_share: RealityClientHelloKeyShare,
 }
 
+/// A shaped ClientHello ready to be sealed: raw handshake bytes (no TLS
+/// record header), the random it carries, the offset of its 32-byte
+/// session id, and the X25519 private key behind its key share.
 pub struct RealityPreparedClientHello {
     pub fingerprint: String,
     pub raw_client_hello: Vec<u8>,
@@ -113,6 +177,8 @@ impl Drop for RealityHandshakeInput {
     }
 }
 
+/// The sealed handshake: the patched hello to send, the auth key and
+/// session id it proves, and the inputs, for the verifier.
 pub struct RealityPreparedHandshake {
     pub patched_client_hello: Vec<u8>,
     pub auth_key: [u8; 32],
@@ -189,26 +255,6 @@ pub enum RealityCertificateVerification {
     NotReality,
 }
 
-impl fmt::Debug for RealitySessionIdInput {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("RealitySessionIdInput")
-            .field("version", &self.version)
-            .field("unix_time", &self.unix_time)
-            .field("short_id", &"<redacted>")
-            .field("shared_secret", &"<redacted>")
-            .field("hello_random", &"<redacted>")
-            .finish()
-    }
-}
-
-impl Drop for RealitySessionIdInput {
-    fn drop(&mut self) {
-        self.short_id.zeroize();
-        self.shared_secret.zeroize();
-    }
-}
-
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum RealityError {
     #[error("reality short id cannot exceed 8 bytes")]
@@ -264,6 +310,10 @@ pub enum RealityError {
     RealCertificate,
 }
 
+/// Normalizes a `realitySettings.fingerprint` and rejects the names
+/// REALITY cannot use at all (unknown names, and the TLS-1.2-era names
+/// with no X25519 key share). A profile without the X25519MLKEM768 share
+/// passes: servers older than v26.10.21 accept it.
 pub fn validate_reality_fingerprint(fingerprint: &str) -> Result<&'static str, RealityError> {
     let Some(fingerprint) = xray_utls::normalize_utls_fingerprint(fingerprint) else {
         return Err(RealityError::UnsupportedRealityFingerprint(
@@ -280,12 +330,10 @@ pub fn validate_reality_fingerprint(fingerprint: &str) -> Result<&'static str, R
     Ok(fingerprint)
 }
 
-struct ParsedClientHello {
-    random: [u8; 32],
-    session_id_offset: usize,
-    key_share: Option<RealityClientHelloKeyShare>,
-}
+// --- ClientHello parsing -------------------------------------------------
 
+/// A cursor over raw ClientHello bytes that reports absolute offsets, so
+/// the session-id and key-share positions a seal needs are exact.
 struct ClientHelloCursor<'a> {
     raw: &'a [u8],
     offset: usize,
@@ -345,6 +393,12 @@ impl<'a> ClientHelloCursor<'a> {
         let bytes = self.take(3, reason)?;
         Ok(((bytes[0] as usize) << 16) | ((bytes[1] as usize) << 8) | bytes[2] as usize)
     }
+}
+
+struct ParsedClientHello {
+    random: [u8; 32],
+    session_id_offset: usize,
+    key_share: Option<RealityClientHelloKeyShare>,
 }
 
 impl ParsedClientHello {
@@ -476,6 +530,8 @@ fn parse_key_share_extension(
                     });
                 }
 
+                // The X25519 public key sits at the front of the draft
+                // share and at the tail of the final one.
                 let public_key_offset = if group == TLS_GROUP_X25519_MLKEM768_DRAFT {
                     key_exchange_offset
                 } else {
@@ -505,12 +561,14 @@ fn is_tls_grease_value(value: u16) -> bool {
     high == low && high & 0x0f == 0x0a
 }
 
+// --- Preparation ---------------------------------------------------------
+
 /// Validates uTLS `hello.Raw` ClientHello metadata for REALITY preparation.
 ///
 /// The input must be TLS handshake ClientHello bytes, not a TLS record. This
-/// boundary is intentionally separate from `prepare_reality_handshake` so the
-/// current synthetic preparation tests can remain narrow while the future live
-/// provider can validate real Chrome/uTLS output before sealing.
+/// boundary is intentionally separate from `prepare_reality_handshake` so
+/// synthetic preparation tests can remain narrow while the live provider
+/// validates real Chrome/uTLS output before sealing.
 pub fn validate_reality_client_hello_metadata(
     prepared: &RealityPreparedClientHello,
 ) -> Result<RealityClientHelloValidation, RealityError> {
@@ -559,7 +617,7 @@ pub fn derive_reality_auth_key(
     Ok(auth_key)
 }
 
-/// Prepares a REALITY ClientHello for the future live connector.
+/// Prepares a REALITY ClientHello for the live connector.
 ///
 /// This function does not perform network I/O. The caller supplies raw
 /// ClientHello metadata produced by a Chrome/uTLS-compatible provider.
