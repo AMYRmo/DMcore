@@ -8,7 +8,7 @@
 //! holds the rest:
 //!
 //! - the values quic-go's `populateConfig` pins along with it, which
-//!   [`crate::stream::H3QuicConfig`] applies when its `chrome_parrot` is set;
+//!   [`crate::quic::H3QuicConfig`] applies when its `chrome_parrot` is set;
 //! - [`ChromeQuicHello`], the TLS ClientHello: uTLS's Chrome QUIC spec
 //!   (`internal/handshake/chrome_client_hello.go`), not one of uTLS's TCP
 //!   presets, with its extensions in a new random order on every connection.
