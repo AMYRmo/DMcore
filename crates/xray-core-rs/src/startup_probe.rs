@@ -223,11 +223,21 @@ pub async fn run_probe_over_stream(
     );
     let started = Instant::now();
     let exchange = async {
-        stream.write_all(request.as_bytes()).await?;
-        stream.flush().await?;
+        stream.write_all(request.as_bytes()).await.map_err(|err| {
+            StartupProbeError::Io {
+                url: String::new(),
+                source: err,
+            }
+        })?;
+        stream.flush().await.map_err(|err| StartupProbeError::Io {
+            url: String::new(),
+            source: err,
+        })?;
         read_probe_response(&mut stream, policy).await
     };
-    match timeout(timeout, exchange).await {
+    // `timeout` is the parameter name here, so the function is named
+    // in full (E0618).
+    match tokio::time::timeout(timeout, exchange).await {
         Ok(Ok(())) => Ok(started.elapsed()),
         Ok(Err(err)) => Err(err),
         Err(_) => Err(StartupProbeError::Timeout {
