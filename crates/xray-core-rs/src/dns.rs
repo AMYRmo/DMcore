@@ -19,7 +19,7 @@ use xray_config::{DnsConfig, DnsHostTarget, DnsServerConfig, DomainHostIndex};
 use xray_routing::TargetAddr;
 use xray_transport::{
     CachingDnsResolver, ConfiguredDnsResolver, DnsLookup, DnsQueryStrategy, DnsResolver,
-    NameServer, SystemDnsResolver, TransportError,
+    NameServer, SocketProtector, SystemDnsResolver, TransportError,
 };
 
 /// The config and transport crates each define a `DnsQueryStrategy`
@@ -45,10 +45,26 @@ impl CoreDnsResolver {
     /// Builds the resolver from the config's `dns` section. With no
     /// `dns` section, the system resolver is used directly.
     pub fn from_config(dns: Option<&DnsConfig>) -> Self {
-        let system: Arc<dyn DnsResolver> = Arc::new(SystemDnsResolver);
+        Self::from_config_with(dns, Arc::new(SystemDnsResolver), None)
+    }
+
+    /// Builds the resolver from the config's `dns` section with an
+    /// explicit fallback resolver and an optional socket protector.
+    ///
+    /// `fallback` is what answers when the configured servers have
+    /// nothing (the platform resolver in System mode; a fail-closed
+    /// resolver in StaticOnly mode — the caller picks, explicitly).
+    /// `protector`, when present, is threaded into the configured
+    /// servers' direct query transport so destination DNS bypasses the
+    /// tunnel exactly like transport sockets do.
+    pub fn from_config_with(
+        dns: Option<&DnsConfig>,
+        fallback: Arc<dyn DnsResolver>,
+        protector: Option<Arc<dyn SocketProtector>>,
+    ) -> Self {
         let Some(dns) = dns else {
             return Self {
-                inner: Arc::new(CachingDnsResolver::new(system)),
+                inner: Arc::new(CachingDnsResolver::new(fallback)),
             };
         };
         let servers = dns
@@ -56,10 +72,13 @@ impl CoreDnsResolver {
             .iter()
             .filter_map(name_server_of)
             .collect::<Vec<_>>();
-        let configured = ConfiguredDnsResolver::new(dns.hosts.clone(), servers, Arc::clone(&system))
+        let mut configured = ConfiguredDnsResolver::new(dns.hosts.clone(), servers, fallback)
             .with_query_strategy(transport_query_strategy(dns.query_strategy))
             .with_name_server_fallback_policy(dns.disable_fallback, dns.disable_fallback_if_match)
             .with_parallel_query(dns.enable_parallel_query);
+        if let Some(protector) = protector {
+            configured = configured.with_socket_protector(protector);
+        }
         let configured = if dns.disable_cache {
             Arc::new(configured) as Arc<dyn DnsResolver>
         } else {
