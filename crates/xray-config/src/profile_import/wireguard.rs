@@ -150,12 +150,14 @@ pub(super) fn import(text: &str, dns: &[String]) -> Result<ImportedProfile, Impo
         &root.0,
     )
 }
+
 fn key_matches_peer(key: &str) -> bool {
     matches!(
         key,
         "publickey" | "presharedkey" | "allowedips" | "endpoint" | "persistentkeepalive"
     )
 }
+
 fn key<'a>(fields: &Fields<'a>, field: &str) -> Result<&'a str, ImportError> {
     let value = required(fields, field)?;
     // wg(8) files use padded standard base64; the core JSON additionally
@@ -171,20 +173,24 @@ fn key<'a>(fields: &Fields<'a>, field: &str) -> Result<&'a str, ImportError> {
     xray_proxy::wireguard::KeyMaterial::parse(value).map_err(|_| ImportError::Configuration)?;
     Ok(value)
 }
+
 fn optional<'a>(fields: &Fields<'a>, key: &str) -> Option<&'a str> {
     fields.get(key).and_then(|v| v.first().copied())
 }
+
 fn required<'a>(fields: &Fields<'a>, key: &str) -> Result<&'a str, ImportError> {
     optional(fields, key)
         .filter(|s| !s.is_empty())
         .ok_or(ImportError::Configuration)
 }
+
 fn number(value: &str) -> Result<u16, ImportError> {
     if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
         return Err(ImportError::Syntax);
     }
     value.parse().map_err(|_| ImportError::Configuration)
 }
+
 fn list(fields: &Fields<'_>, key: &str, max: usize) -> Result<Vec<String>, ImportError> {
     let mut output = Vec::new();
     for value in fields
