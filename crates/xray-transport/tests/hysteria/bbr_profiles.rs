@@ -10,7 +10,7 @@ use tokio::{
 };
 use xray_routing::{Network, Target, TargetAddr};
 use xray_transport::hysteria::HysteriaClient;
-use xray_transport::stream::{H3BbrProfile, H3Congestion};
+use xray_transport::{H3BbrProfile, H3Congestion};
 
 const PAYLOAD: usize = 2 * 1024 * 1024;
 
