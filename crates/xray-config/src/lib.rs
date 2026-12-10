@@ -1,4 +1,5 @@
 mod diagnostic;
+mod error;
 mod geodata;
 mod model;
 mod parser;
@@ -10,6 +11,8 @@ mod xray_uuid;
 pub use xray_vless_encryption::Encryption as VlessEncryption;
 
 pub use diagnostic::{Diagnostic, DiagnosticSeverity};
+pub use error::ConfigError;
+pub use geodata::{GeodataError, GeodataLoader, GEOSITE_DOMAIN_CAP_MESSAGE};
 pub use model::{
     compile_dns_domain_matchers, compile_domain_matchers, deciding_final_rule, go_lowercase,
     mux_tcp_concurrency, AddressFamilies, AddressPortRecords, AddressPortStrategy,
@@ -52,8 +55,8 @@ pub use model::{
 pub use model::{MasqueOutboundSettings, MasqueSettings, MasqueWarpSettings, MASQUE_DEFAULT_XMUX};
 pub use parser::{
     parse_xray_json, parse_xray_json_with_exclusive_geodata_dirs, parse_xray_json_with_geodata_dir,
-    parse_xray_json_with_geodata_dirs, valid_ech_config_list_bytes, ConfigParseError, ParsedConfig,
-    MAX_CONFIG_DOMAIN_MATCHERS,
+    parse_xray_json_with_geodata_dirs, valid_ech_config_list_bytes, ConfigParseError,
+    MatcherBudget, ParsedConfig, MAX_CONFIG_DOMAIN_MATCHERS,
 };
 
 pub fn version() -> &'static str {
