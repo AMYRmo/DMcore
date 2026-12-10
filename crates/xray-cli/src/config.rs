@@ -15,6 +15,21 @@ use xray_config::{
 
 use crate::{geodata_dirs_for_config, CliError};
 
+/// `check` validates with the linked parser, without starting the core.
+/// Use -config or --config; - reads UTF-8 JSON from stdin.
+/// Without --geodata-dir, lookup matches run: config directory, working directory,
+/// then executable directory. Repeated --geodata-dir values form an exclusive list.
+/// Exit status: 0 accepted (warnings allowed), 1 rejected, 2 usage or I/O failure.
+///
+/// Geodata note (the 1.0.2 lesson, kept deliberately): `check` validates
+/// geodata *codes* only — whether a referenced geosite/geoip entry exists.
+/// It does NOT validate the 200,000-domain-per-entry cap. That cap is
+/// enforced when the entry is actually loaded (`GeodataLoader::load_site`),
+/// so a config that passes `check` can still fail at core start if a
+/// referenced entry is oversized. Do not "fix" this by validating the cap
+/// here: the parser's `check_code` path is shared with filter-mask IP
+/// rules, and a cap check at validate time would reject configs the core
+/// would accept (entries the config never loads).
 const HELP: &str = "usage: dmcore config check -config <file|-> [--json] [--geodata-dir <dir>]...
        dmcore config contract
        dmcore config example <name>
