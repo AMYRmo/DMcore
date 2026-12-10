@@ -8250,7 +8250,7 @@ async fn doh_send_fixed(
         .initial_connection_window_size(16 * 1024 * 1024)
         .stream_window_update_threshold((4 * 1024 * 1024 / 16).max(4 * 1024))
         .initial_max_send_streams(100);
-    let (mut send_request, connection) = builder
+    let (send_request, connection) = builder
         .handshake::<_, Bytes>(stream)
         .await
         .map_err(io::Error::other)?;
