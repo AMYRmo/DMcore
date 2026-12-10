@@ -63,7 +63,9 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use bytes::Bytes;
+use futures_util::Future;
+
+use bytes::{Buf, Bytes};
 use http::{Request, Uri};
 use rand::{rngs::OsRng, Rng, RngCore};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -117,7 +119,7 @@ impl XhttpEndpoint {
 /// A range field: a JSON integer or Xray's string form such as
 /// `"100-1000"`. Null retains Go's zero-value semantics (handled by the
 /// config layer before it reaches here).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct XhttpRange {
     pub from: u32,
     pub to: u32,
@@ -1656,7 +1658,9 @@ impl AsyncRead for XhttpTransport {
                 let mut data = Box::pin(stream.recv_data());
                 match data.as_mut().poll(cx) {
                     Poll::Ready(Ok(Some(bytes))) => {
-                        output.put_slice(&bytes);
+                        // `recv_data` yields an opaque `impl Buf`, not
+                        // `Bytes`: `chunk()` is the byte slice it holds.
+                        output.put_slice(bytes.chunk());
                         Poll::Ready(Ok(()))
                     }
                     Poll::Ready(Ok(None)) => Poll::Ready(Ok(())),
@@ -1751,13 +1755,13 @@ impl AsyncWrite for XhttpTransport {
                         )));
                     };
                     let data = Bytes::copy_from_slice(input);
-                    let mut send = Box::pin(stream.send_data(data, false));
-                    match send.as_mut().poll(cx) {
-                        Poll::Ready(Ok(())) => Poll::Ready(Ok(input.len())),
-                        Poll::Ready(Err(error)) => {
+                    // `send_data` buffers synchronously in h2: there is no
+                    // future to drive, so the result is matched directly.
+                    match stream.send_data(data, false) {
+                        Ok(()) => Poll::Ready(Ok(input.len())),
+                        Err(error) => {
                             Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, error)))
                         }
-                        Poll::Pending => Poll::Pending,
                     }
                 } else {
                     // Packet-up: one POST per write; the response is
