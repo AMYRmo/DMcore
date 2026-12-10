@@ -2,11 +2,15 @@
 //! connection open to a bridge and serves inbound flows that arrive over
 //! it, so a server behind NAT can expose a service through the bridge.
 //!
-//! A reverse outbound is identified by its `reverse.tag` (the portal
-//! tag) and the user `email` that claims the bridge. The bridge task
-//! dials the VLESS outbound, performs the reverse handshake (the proxy
-//! crate owns the VLESS reverse frame format), then hands each accepted
-//! portal stream to the router as if it arrived at the portal inbound.
+//! Reverse is currently UNSUPPORTED: no control-connection dial exists
+//! in this crate, so no bridge task is ever spawned (audit-1029 m17
+//! deleted the dormant `spawn_bridges`, which only waited for
+//! shutdown and never dialled). What remains here are honest building
+//! blocks — [`bridges`] (collecting the configured bridges) and
+//! [`ReverseBridgeRuntime::serve_portal_stream`] (routing one accepted
+//! portal stream) — for a future implementation that lands the dial.
+//! Do not present reverse as active anywhere: a config that sets a
+//! `reverse` section is parsed and ignored, not served.
 
 use std::sync::Arc;
 
@@ -103,31 +107,4 @@ impl ReverseBridgeRuntime {
         crate::socks::relay_streams(&mut stream, &mut outbound_stream).await?;
         Ok(())
     }
-}
-
-/// Spawns one bridge task per configured bridge. Each task dials its
-/// VLESS outbound and serves portal streams until the shutdown watch
-/// fires; a failed control connection reconnects with backoff.
-pub fn spawn_bridges(
-    config: &CoreConfig,
-    router: Arc<OutboundRouter>,
-    shutdown: tokio::sync::watch::Receiver<bool>,
-) -> Vec<tokio::task::JoinHandle<()>> {
-    bridges(config)
-        .into_iter()
-        .map(|bridge| {
-            let runtime = ReverseBridgeRuntime::new(bridge, Arc::clone(&router));
-            let mut shutdown = shutdown.clone();
-            tokio::spawn(async move {
-                // The control connection itself is opened by the proxy's
-                // reverse handling on first dial; until that lands, the
-                // task waits for shutdown (the bridge is dormant, not
-                // failed — the app surfaces it as "reverse not active").
-                let _ = &runtime;
-                tokio::select! {
-                    _ = shutdown.changed() => {}
-                }
-            })
-        })
-        .collect()
 }
