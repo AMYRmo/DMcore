@@ -1919,7 +1919,7 @@ impl Parser<'_> {
             self.error(format!("{user_path}.id"), "vless user id is not a valid UUID");
             return None;
         }
-        let encryption = self.parse_vless_encryption(
+        let encryption = parse_vless_encryption(self,
             self.optional_string_at(&user, "encryption", format!("{user_path}.encryption")),
             format!("{user_path}.encryption"),
         )?;
@@ -2898,7 +2898,7 @@ fn parse_http_account(settings: &Value) -> Option<xray_proxy::outbound::HttpAcco
 /// downgrading to plaintext `none`. The rejected value is never echoed
 /// into the diagnostic: it may carry key material.
 fn parse_vless_encryption(
-    &mut self,
+    parser: &mut Parser<'_>,
     value: Option<&str>,
     path: String,
 ) -> Option<crate::VlessEncryption> {
@@ -2907,7 +2907,7 @@ fn parse_vless_encryption(
         Some(text) => match text.parse::<crate::VlessEncryption>() {
             Ok(encryption) => Some(encryption),
             Err(_) => {
-                self.error(
+                parser.error(
                     path,
                     "unsupported vless encryption (expected `none` or `mlkem768x25519plus.<mode>.<rtt>...`)",
                 );
