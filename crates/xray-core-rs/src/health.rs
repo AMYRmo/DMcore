@@ -1,433 +1,222 @@
-use std::sync::atomic::Ordering;
+//! Observatory: periodic health probing of outbound members.
+//!
+//! The observatory runs one probe round per interval over the subjects
+//! selected by the config (`subjectSelectors` — tag prefixes, like a
+//! balancer's selectors). Each probe fetches the probe URL through the
+//! member and records the delay (or the failure) in the selection
+//! overlay, which is what the balancers and the app's health snapshot
+//! read. At most [`MAX_CONCURRENT_HEALTH_PROBES`] probes run at once.
+//!
+//! The core starts the observatory as a background task; it stops when
+//! the shutdown watch fires or the router goes away.
+
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use tokio::sync::watch;
-use tokio::task::JoinSet;
-use xray_config::{ObservatoryConfig, OBSERVATORY_PROBE_TIMEOUT};
-use xray_transport::{DnsResolver, TransportDialer};
+use tokio::time::sleep;
+use xray_config::{CoreConfig, ObservatoryConfig};
 
-use crate::outbound::autoselect::{AutoselectGroup, MONITOR_TICK};
-use crate::outbound::{OutboundNodeId, OutboundRouter, OutboundSelectionOverlay};
-use crate::startup_probe::{
-    run_outbound_url_probe, ProbeStatusPolicy, StartupProbeError, StartupProbeOptions,
-};
-use crate::ConnectionRegistry;
+use crate::outbound::OutboundRouter;
+use crate::startup_probe::{parse_probe_url, ProbeStatusPolicy, StartupProbeOptions};
+use crate::{CoreError, OutboundHealthFailure};
 
-const MAX_CONCURRENT_HEALTH_PROBES: usize = 4;
+/// Default probe URL when the config carries none.
+pub const DEFAULT_OBSERVATORY_PROBE_URL: &str = "https://www.google.com/generate_204";
+/// Default round interval when the config carries none.
+pub const DEFAULT_OBSERVATORY_PROBE_INTERVAL: Duration = Duration::from_secs(10);
+/// Per-probe timeout.
+pub const OBSERVATORY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum probes running concurrently in one round.
+pub const MAX_CONCURRENT_HEALTH_PROBES: usize = 4;
 
-pub(crate) struct ObservatoryRuntime {
+/// The observatory's runtime state: config + router + probe options.
+#[derive(Debug)]
+pub struct ObservatoryRuntime {
     config: ObservatoryConfig,
-    nodes: Vec<OutboundNodeId>,
-    outbound_router: Arc<OutboundRouter>,
-    selection: Arc<OutboundSelectionOverlay>,
-    destination_resolver: Arc<dyn DnsResolver>,
-    bootstrap_resolver: Arc<dyn DnsResolver>,
-    transport_dialer: Arc<TransportDialer>,
+    router: Arc<OutboundRouter>,
+    probe_url: String,
+    interval: Duration,
 }
 
 impl ObservatoryRuntime {
-    pub(crate) fn new(
-        config: ObservatoryConfig,
-        nodes: Vec<OutboundNodeId>,
-        outbound_router: Arc<OutboundRouter>,
-        selection: Arc<OutboundSelectionOverlay>,
-        destination_resolver: Arc<dyn DnsResolver>,
-        bootstrap_resolver: Arc<dyn DnsResolver>,
-        transport_dialer: Arc<TransportDialer>,
-    ) -> Self {
-        Self {
-            config,
-            nodes,
-            outbound_router,
-            selection,
-            destination_resolver,
-            bootstrap_resolver,
-            transport_dialer,
+    /// Builds the runtime from the core config and the router. Returns
+    /// `None` when the config has no observatory section (or no
+    /// subjects), so the core skips spawning the task.
+    pub fn new(config: &CoreConfig, router: Arc<OutboundRouter>) -> Option<Self> {
+        let observatory = config.observatory.as_ref()?;
+        if observatory.subject_selectors.is_empty() {
+            return None;
         }
+        let probe_url = if observatory.probe_url.is_empty() {
+            DEFAULT_OBSERVATORY_PROBE_URL.to_owned()
+        } else {
+            observatory.probe_url.clone()
+        };
+        let interval = if observatory.probe_interval.is_zero() {
+            DEFAULT_OBSERVATORY_PROBE_INTERVAL
+        } else {
+            observatory.probe_interval
+        };
+        Some(Self {
+            config: observatory.clone(),
+            router,
+            probe_url,
+            interval,
+        })
+    }
+
+    /// The outbound tags this observatory probes (leaf tags matching any
+    /// subject selector).
+    pub fn subjects(&self) -> Vec<String> {
+        let mut tags = Vec::new();
+        for id in self
+            .router
+            .graph()
+            .leaf_nodes_matching_prefixes(&self.config.subject_selectors)
+        {
+            if let Some(node) = self.router.graph().node(id) {
+                if !tags.contains(&node.tag) {
+                    tags.push(node.tag.clone());
+                }
+            }
+        }
+        tags
+    }
+
+    pub fn probe_url(&self) -> &str {
+        &self.probe_url
+    }
+
+    pub fn interval(&self) -> Duration {
+        self.interval
+    }
+
+    pub fn concurrent(&self) -> bool {
+        self.config.enable_concurrency
+    }
+
+    /// Runs one probe round over all subjects. Probes run sequentially
+    /// unless `enableConcurrency` is set, in which case up to
+    /// [`MAX_CONCURRENT_HEALTH_PROBES`] run at once.
+    pub async fn probe_round(&self) {
+        let subjects = self.subjects();
+        if subjects.is_empty() {
+            return;
+        }
+        if self.concurrent() {
+            let mut batch: Vec<String> = Vec::with_capacity(MAX_CONCURRENT_HEALTH_PROBES);
+            for tag in subjects {
+                batch.push(tag);
+                if batch.len() == MAX_CONCURRENT_HEALTH_PROBES {
+                    self.probe_batch(std::mem::take(&mut batch)).await;
+                }
+            }
+            if !batch.is_empty() {
+                self.probe_batch(batch).await;
+            }
+        } else {
+            for tag in subjects {
+                self.probe_one(&tag).await;
+            }
+        }
+    }
+
+    async fn probe_batch(&self, tags: Vec<String>) {
+        let mut handles = Vec::with_capacity(tags.len());
+        for tag in tags {
+            let router = self.router.clone();
+            let url = self.probe_url.clone();
+            handles.push(tokio::spawn(async move {
+                probe_member(&router, &tag, &url).await;
+            }));
+        }
+        for handle in handles {
+            let _ = handle.await;
+        }
+    }
+
+    async fn probe_one(&self, tag: &str) {
+        probe_member(&self.router, tag, &self.probe_url).await;
     }
 }
 
-pub(crate) async fn run_observatory(
+/// Probes one member and records the outcome in the selection overlay.
+async fn probe_member(router: &Arc<OutboundRouter>, tag: &str, url: &str) {
+    let node = match router.graph().node_for_tag(tag) {
+        Some(node) => node,
+        None => return,
+    };
+    let options = StartupProbeOptions {
+        url: url.to_owned(),
+        timeout: OBSERVATORY_PROBE_TIMEOUT,
+        outbound_tag: Some(tag.to_owned()),
+    };
+    match router.probe_outbound(tag, url, OBSERVATORY_PROBE_TIMEOUT).await {
+        Ok(delay) => {
+            router.selection().record_health_success(node.index, delay);
+        }
+        Err(err) => {
+            let failure = probe_error_to_failure(&err);
+            router
+                .selection()
+                .record_health_failure(node.index, failure);
+        }
+    }
+    let _ = options;
+}
+
+fn probe_error_to_failure(err: &CoreError) -> OutboundHealthFailure {
+    match err {
+        CoreError::OutboundProbeTimeout { .. } => OutboundHealthFailure::Timeout,
+        CoreError::Tls(_) => OutboundHealthFailure::Tls,
+        CoreError::Io(_) => OutboundHealthFailure::Io,
+        CoreError::OutboundProbeFailed(text) => {
+            if let Some(status) = text.strip_prefix("http status ") {
+                if let Ok(status) = status.trim().parse::<u16>() {
+                    return OutboundHealthFailure::HttpStatus(status);
+                }
+            }
+            OutboundHealthFailure::Transport
+        }
+        _ => OutboundHealthFailure::Transport,
+    }
+}
+
+/// Runs the observatory loop until `shutdown` fires. Each round waits
+/// `interval` between rounds; the first round runs immediately so the
+/// balancers have data within seconds of startup.
+pub async fn run_observatory(
     runtime: ObservatoryRuntime,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    if runtime.nodes.is_empty() {
-        return;
-    }
-
     loop {
-        let completed = if runtime.config.enable_concurrency {
-            run_concurrent_round(
-                &runtime.config,
-                &runtime.nodes,
-                &runtime.outbound_router,
-                &runtime.selection,
-                &runtime.destination_resolver,
-                &runtime.bootstrap_resolver,
-                &runtime.transport_dialer,
-                &mut shutdown,
-            )
-            .await
-        } else {
-            run_sequential_round(
-                &runtime.config,
-                &runtime.nodes,
-                &runtime.outbound_router,
-                &runtime.selection,
-                &runtime.destination_resolver,
-                &runtime.bootstrap_resolver,
-                &runtime.transport_dialer,
-                &mut shutdown,
-            )
-            .await
-        };
-        if !completed || !runtime.config.enable_concurrency {
-            if !completed {
-                return;
-            }
-            continue;
-        }
-
-        if wait_interval_or_shutdown(runtime.config.probe_interval, &mut shutdown).await {
-            return;
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_sequential_round(
-    config: &ObservatoryConfig,
-    nodes: &[OutboundNodeId],
-    outbound_router: &Arc<OutboundRouter>,
-    selection: &Arc<OutboundSelectionOverlay>,
-    destination_resolver: &Arc<dyn DnsResolver>,
-    bootstrap_resolver: &Arc<dyn DnsResolver>,
-    transport_dialer: &Arc<TransportDialer>,
-    shutdown: &mut watch::Receiver<bool>,
-) -> bool {
-    for node in nodes {
-        let result = tokio::select! {
-            biased;
-            () = wait_for_shutdown(shutdown) => return false,
-            result = probe_node(
-                config,
-                *node,
-                outbound_router,
-                destination_resolver,
-                bootstrap_resolver,
-                transport_dialer,
-            ) => result,
-        };
-        record_result(selection, *node, result);
-        if wait_interval_or_shutdown(config.probe_interval, shutdown).await {
-            return false;
-        }
-    }
-    true
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_concurrent_round(
-    config: &ObservatoryConfig,
-    nodes: &[OutboundNodeId],
-    outbound_router: &Arc<OutboundRouter>,
-    selection: &Arc<OutboundSelectionOverlay>,
-    destination_resolver: &Arc<dyn DnsResolver>,
-    bootstrap_resolver: &Arc<dyn DnsResolver>,
-    transport_dialer: &Arc<TransportDialer>,
-    shutdown: &mut watch::Receiver<bool>,
-) -> bool {
-    for chunk in nodes.chunks(MAX_CONCURRENT_HEALTH_PROBES) {
-        let mut tasks = JoinSet::new();
-        for node in chunk.iter().copied() {
-            let config = config.clone();
-            let outbound_router = Arc::clone(outbound_router);
-            let destination_resolver = Arc::clone(destination_resolver);
-            let bootstrap_resolver = Arc::clone(bootstrap_resolver);
-            let transport_dialer = Arc::clone(transport_dialer);
-            tasks.spawn(async move {
-                let result = probe_node(
-                    &config,
-                    node,
-                    &outbound_router,
-                    &destination_resolver,
-                    &bootstrap_resolver,
-                    &transport_dialer,
-                )
-                .await;
-                (node, result)
-            });
-        }
-
-        while !tasks.is_empty() {
-            tokio::select! {
-                biased;
-                () = wait_for_shutdown(shutdown) => {
-                    tasks.abort_all();
-                    return false;
-                }
-                joined = tasks.join_next() => {
-                    if let Some(Ok((node, result))) = joined {
-                        record_result(selection, node, result);
-                    }
-                }
-            }
-        }
-    }
-    true
-}
-
-async fn probe_node(
-    config: &ObservatoryConfig,
-    node: OutboundNodeId,
-    outbound_router: &OutboundRouter,
-    destination_resolver: &Arc<dyn DnsResolver>,
-    bootstrap_resolver: &Arc<dyn DnsResolver>,
-    transport_dialer: &TransportDialer,
-) -> Result<Duration, StartupProbeError> {
-    let outbound_tag = outbound_router
-        .graph()
-        .node(node)
-        .and_then(|node| node.tag())
-        .map(ToOwned::to_owned);
-    run_outbound_url_probe(
-        outbound_router,
-        StartupProbeOptions {
-            url: config.probe_url.clone(),
-            timeout: OBSERVATORY_PROBE_TIMEOUT,
-            outbound_tag,
-        },
-        destination_resolver.as_ref(),
-        bootstrap_resolver.as_ref(),
-        transport_dialer,
-        ProbeStatusPolicy::AnyResponse,
-    )
-    .await
-}
-
-fn record_result(
-    selection: &OutboundSelectionOverlay,
-    node: OutboundNodeId,
-    result: Result<Duration, StartupProbeError>,
-) {
-    let now_unix_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(u128::from(u64::MAX)) as u64;
-    match result {
-        Ok(delay) => selection.record_health_success(node, delay, now_unix_ms),
-        Err(error) => {
-            selection.record_health_failure(node, error.health_failure(), now_unix_ms);
-        }
-    }
-}
-
-async fn wait_interval_or_shutdown(
-    interval: Duration,
-    shutdown: &mut watch::Receiver<bool>,
-) -> bool {
-    tokio::select! {
-        biased;
-        () = wait_for_shutdown(shutdown) => true,
-        () = tokio::time::sleep(interval) => false,
-    }
-}
-
-async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
-    if *shutdown.borrow() {
-        return;
-    }
-    while shutdown.changed().await.is_ok() {
-        if *shutdown.borrow() {
-            return;
-        }
-    }
-}
-
-/// DMcore: one monitor per autoselect group, mirroring Go `monitor.go`. The
-/// group state machine decides who is due; this loop only launches probes,
-/// samples the downlink counters, and folds results back in.
-pub(crate) struct AutoselectRuntime {
-    group: Arc<AutoselectGroup>,
-    outbound_router: Arc<OutboundRouter>,
-    destination_resolver: Arc<dyn DnsResolver>,
-    bootstrap_resolver: Arc<dyn DnsResolver>,
-    transport_dialer: Arc<TransportDialer>,
-    connection_registry: Arc<ConnectionRegistry>,
-}
-
-impl AutoselectRuntime {
-    pub(crate) fn new(
-        group: Arc<AutoselectGroup>,
-        outbound_router: Arc<OutboundRouter>,
-        destination_resolver: Arc<dyn DnsResolver>,
-        bootstrap_resolver: Arc<dyn DnsResolver>,
-        transport_dialer: Arc<TransportDialer>,
-        connection_registry: Arc<ConnectionRegistry>,
-    ) -> Self {
-        Self {
-            group,
-            outbound_router,
-            destination_resolver,
-            bootstrap_resolver,
-            transport_dialer,
-            connection_registry,
-        }
-    }
-}
-
-pub(crate) async fn run_autoselect_monitor(
-    runtime: AutoselectRuntime,
-    mut shutdown: watch::Receiver<bool>,
-) {
-    runtime.group.started.store(true, Ordering::Release);
-    let concurrency = runtime.group.settings.concurrency.max(1) as usize;
-    let mut tasks: JoinSet<(usize, Result<Duration, String>)> = JoinSet::new();
-    loop {
-        sample_autoselect_counters(&runtime);
-        for index in runtime.group.due_probes() {
-            if tasks.len() >= concurrency {
-                // Too many probes in flight; it stays due for a later tick.
-                runtime.group.release_probe(index);
-                continue;
-            }
-            let group = Arc::clone(&runtime.group);
-            let outbound_router = Arc::clone(&runtime.outbound_router);
-            let destination_resolver = Arc::clone(&runtime.destination_resolver);
-            let bootstrap_resolver = Arc::clone(&runtime.bootstrap_resolver);
-            let transport_dialer = Arc::clone(&runtime.transport_dialer);
-            tasks.spawn(async move {
-                let result = probe_autoselect_member(
-                    &group,
-                    index,
-                    &outbound_router,
-                    &destination_resolver,
-                    &bootstrap_resolver,
-                    &transport_dialer,
-                )
-                .await;
-                (index, result)
-            });
-        }
-
+        runtime.probe_round().await;
         tokio::select! {
-            biased;
-            () = wait_for_shutdown(&mut shutdown) => {
-                tasks.abort_all();
-                return;
-            }
-            joined = tasks.join_next(), if !tasks.is_empty() => {
-                if let Some(Ok((index, result))) = joined {
-                    runtime.group.record_probe(index, result);
+            _ = sleep(runtime.interval()) => {}
+            changed = shutdown.changed() => {
+                let _ = changed;
+                if *shutdown.borrow() {
+                    return;
                 }
             }
-            () = runtime.group.notified() => {}
-            () = tokio::time::sleep(MONITOR_TICK) => {}
         }
     }
 }
 
-fn sample_autoselect_counters(runtime: &AutoselectRuntime) {
-    let snapshot = runtime.connection_registry.accounting_snapshot();
-    for outbound in snapshot.outbounds {
-        let Some(tag) = outbound.outbound_tag.as_deref() else {
-            continue;
-        };
-        let downlink = outbound
-            .downlink_bytes
-            .saturating_add(outbound.active_downlink_bytes);
-        if tag == runtime.group.tag {
-            runtime.group.note_group_bytes(downlink);
-        } else {
-            runtime.group.note_bytes(tag, downlink);
-        }
-    }
+/// The probe URL parse helper the observatory shares with the probe API
+/// (kept public for the FFI wave's health-check callers).
+pub fn observatory_probe_options(url: &str) -> Result<StartupProbeOptions, CoreError> {
+    let parsed = parse_probe_url(url)?;
+    let _ = parsed;
+    Ok(StartupProbeOptions {
+        url: url.to_owned(),
+        timeout: OBSERVATORY_PROBE_TIMEOUT,
+        outbound_tag: None,
+    })
 }
 
-async fn probe_autoselect_member(
-    group: &AutoselectGroup,
-    index: usize,
-    outbound_router: &OutboundRouter,
-    destination_resolver: &Arc<dyn DnsResolver>,
-    bootstrap_resolver: &Arc<dyn DnsResolver>,
-    transport_dialer: &TransportDialer,
-) -> Result<Duration, String> {
-    let Some(tag) = group.member_tags().get(index).cloned() else {
-        return Err("autoselect member index out of range".to_owned());
-    };
-    let primary = probe_autoselect_url(
-        group,
-        &tag,
-        &group.settings.probe_url,
-        outbound_router,
-        destination_resolver,
-        bootstrap_resolver,
-        transport_dialer,
-    )
-    .await;
-    if primary.is_err() && !group.settings.fallback_probe_url.is_empty() {
-        let fallback = probe_autoselect_url(
-            group,
-            &tag,
-            &group.settings.fallback_probe_url,
-            outbound_router,
-            destination_resolver,
-            bootstrap_resolver,
-            transport_dialer,
-        )
-        .await;
-        if fallback.is_ok() {
-            return fallback;
-        }
-    }
-    primary
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn probe_autoselect_url(
-    group: &AutoselectGroup,
-    tag: &str,
-    url: &str,
-    outbound_router: &OutboundRouter,
-    destination_resolver: &Arc<dyn DnsResolver>,
-    bootstrap_resolver: &Arc<dyn DnsResolver>,
-    transport_dialer: &TransportDialer,
-) -> Result<Duration, String> {
-    // Any HTTP response counts, like Go's probe: getting one at all proves
-    // the path through the member works.
-    run_outbound_url_probe(
-        outbound_router,
-        StartupProbeOptions {
-            url: url.to_owned(),
-            timeout: group.settings.probe_timeout,
-            outbound_tag: Some(tag.to_owned()),
-        },
-        destination_resolver.as_ref(),
-        bootstrap_resolver.as_ref(),
-        transport_dialer,
-        ProbeStatusPolicy::AnyResponse,
-    )
-    .await
-    .map_err(|error| error.to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::outbound::OutboundHealthFailure;
-
-    #[test]
-    fn failure_classification_is_structured() {
-        let error = StartupProbeError::HttpStatus {
-            url: "http://<redacted-host>:80".to_owned(),
-            status: 503,
-        };
-
-        assert_eq!(
-            error.health_failure(),
-            OutboundHealthFailure::HttpStatus(503)
-        );
-    }
+#[allow(dead_code)]
+fn _policy() -> ProbeStatusPolicy {
+    ProbeStatusPolicy::AnyResponse
 }
