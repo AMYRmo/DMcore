@@ -25,22 +25,31 @@ use xray_config::{
 };
 use xray_proxy::BoxedStream;
 use xray_routing::{Target, TargetAddr};
+use xray_transport::grpc::GrpcTransport;
+use xray_transport::xhttp::{XhttpHttpVersion, XhttpTransport};
 use xray_transport::{
     connect_httpupgrade, connect_websocket, grpc, xhttp, BoxedTransportStream, ConnectorConfig,
-    DnsResolver, GrpcConfig, GrpcTransport, HappyEyeballsConfig, HttpUpgradeConfig,
-    RealityClientConfig, TlsClientConfig, TransportDialer, TransportError, WebSocketConfig,
-    XhttpConfig, XhttpConfigInput, XhttpHttpVersion, XhttpTransport,
+    DnsResolver, GrpcConfig, HappyEyeballsConfig, HttpUpgradeConfig, RealityClientConfig,
+    TlsClientConfig, TransportDialer, TransportError, WebSocketConfig, XhttpConfig,
+    XhttpConfigInput,
 };
 
 use crate::CoreError;
 
 /// What the dialer needs: the transport dialer (socket protection lives
 /// inside it) and the destination DNS resolver for server names.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DialEnv {
     pub dialer: Arc<TransportDialer>,
     pub resolver: Arc<dyn DnsResolver>,
     pub bootstrap_resolver: Arc<dyn DnsResolver>,
+}
+
+impl std::fmt::Debug for DialEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // `dyn DnsResolver` has no Debug impl; presence is all Debug shows.
+        f.debug_struct("DialEnv").finish_non_exhaustive()
+    }
 }
 
 impl DialEnv {
