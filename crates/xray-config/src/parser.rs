@@ -4598,9 +4598,7 @@ impl Parser<'_> {
                 continue;
             };
             let mask = Value::Object(mask.clone());
-            let kind = kind_of(&mask)
-                .map(|kind| kind.into_owned())
-                .unwrap_or_default();
+            let kind = kind_of(&mask).unwrap_or_default();
             // A repeated kind was already refused above; only the first
             // occurrence is read.
             if matches!(
