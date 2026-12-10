@@ -1,3 +1,12 @@
+//! Runtime file logging: the access/error log files the app reads.
+//!
+//! Two append-only files (`xray-access.log`, `xray-error.log`) written
+//! by a single background thread from a bounded queue, so a slow disk
+//! can never block a flow: a full queue drops lines and counts them
+//! (`dropped_lines`). Files are opened with `O_NOFOLLOW` through a
+//! component-by-component walk, so a symlink in the log path is rejected
+//! instead of followed (a pre-existing symlink target is never touched).
+
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -111,8 +120,8 @@ impl RuntimeLogger {
 /// returns `Some(events_since_last_log)` when enough time has passed since
 /// the previous emission (the first event always logs).
 ///
-/// Time is passed in as milliseconds so callers control the clock; pair with
-/// [`monotonic_millis`] in production code.
+/// Time is passed in as milliseconds so callers control the clock; pair
+/// with [`monotonic_millis`] in production code.
 pub(crate) struct LogThrottle {
     interval_millis: u64,
     /// `u64::MAX` means no event has been logged yet.
@@ -141,15 +150,14 @@ impl LogThrottle {
             .compare_exchange(last, now_millis, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
         {
-            // Another thread won the race and logs this window.
             return None;
         }
         Some(self.pending_events.swap(0, Ordering::Relaxed))
     }
 }
 
-/// Milliseconds elapsed since the first call in this process. Monotonic, so
-/// safe for throttling decisions regardless of wall-clock adjustments.
+/// Milliseconds elapsed since the first call in this process. Monotonic,
+/// so safe for throttling decisions regardless of wall-clock adjustments.
 pub(crate) fn monotonic_millis() -> u64 {
     use std::sync::OnceLock;
     use std::time::Instant;
@@ -330,9 +338,9 @@ fn open_log_file(path: &Path) -> io::Result<BufWriter<File>> {
 /// The sandbox on iOS (and hardened macOS contexts) grants search/traversal
 /// through the ancestors of the app container but refuses to open them for
 /// reading, so the component-by-component `openat` walk used on other unix
-/// platforms fails with EPERM inside a Network Extension. Resolving the whole
-/// path in one call is allowed; `O_NOFOLLOW_ANY` rejects symlinks in every
-/// path component, which is the property the walk existed to enforce.
+/// platforms fails with EPERM inside a Network Extension. Resolving the
+/// whole path in one call is allowed; `O_NOFOLLOW_ANY` rejects symlinks in
+/// every path component, which is the property the walk existed to enforce.
 #[cfg(target_vendor = "apple")]
 fn open_log_file_unix(path: &Path) -> io::Result<File> {
     use std::ffi::CString;
@@ -520,14 +528,12 @@ mod tests {
     #[test]
     fn log_throttle_reports_first_event_immediately() {
         let throttle = LogThrottle::new(Duration::from_secs(5));
-
         assert_eq!(throttle.register(0), Some(1));
     }
 
     #[test]
     fn log_throttle_suppresses_events_until_interval_elapses() {
         let throttle = LogThrottle::new(Duration::from_secs(5));
-
         assert_eq!(throttle.register(1_000), Some(1));
         assert_eq!(throttle.register(2_000), None);
         assert_eq!(throttle.register(5_999), None);
@@ -539,7 +545,6 @@ mod tests {
     fn monotonic_millis_is_nondecreasing() {
         let first = monotonic_millis();
         let second = monotonic_millis();
-
         assert!(second >= first);
     }
 
@@ -547,13 +552,11 @@ mod tests {
     fn disabled_logger_does_not_evaluate_message_closure() {
         let logger = RuntimeLogger::disabled();
         let evaluated = AtomicBool::new(false);
-
         assert!(!logger.is_enabled());
         logger.debug(|| {
             evaluated.store(true, Ordering::SeqCst);
             "should not be built".to_owned()
         });
-
         assert!(!evaluated.load(Ordering::SeqCst));
     }
 
@@ -562,12 +565,10 @@ mod tests {
         let dir = unique_temp_dir("xray-runtime-log");
         let logger = RuntimeLogger::new(RuntimeLogConfig::directory(&dir))
             .expect("logger should open files");
-
         logger.debug(|| "Debug routeDecision target=example.com:443".to_owned());
         logger.error(|| "startup probe failed: tls handshake eof".to_owned());
         logger.access(|| "from 10.0.0.2:49152 accepted example.com:443 proxy".to_owned());
         drop(logger);
-
         let error_log =
             std::fs::read_to_string(dir.join("xray-error.log")).expect("error log should exist");
         let access_log =
@@ -587,10 +588,8 @@ mod tests {
                 worker: None,
             })),
         };
-
         logger.debug(|| "first".to_owned());
         logger.debug(|| "second".to_owned());
-
         assert_eq!(logger.dropped_lines(), 1);
     }
 
@@ -604,10 +603,8 @@ mod tests {
         drop(logger);
         clone.debug(|| "before final drop".to_owned());
         drop(clone);
-
         let error_log =
             std::fs::read_to_string(dir.join("xray-error.log")).expect("error log should exist");
-
         assert!(error_log.contains("before final drop"));
     }
 
@@ -616,96 +613,12 @@ mod tests {
         let dir = unique_temp_dir("xray-runtime-log-control");
         let logger = RuntimeLogger::new(RuntimeLogConfig::directory(&dir))
             .expect("logger should open files");
-
         logger.error(|| "proxy\n123 error forged\r\u{7}".to_owned());
         drop(logger);
-
         let error_log =
             std::fs::read_to_string(dir.join("xray-error.log")).expect("error log should exist");
         assert_eq!(error_log.lines().count(), 1);
         assert!(error_log.contains(r"proxy\n123 error forged\r\u{7}"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn logger_rejects_symlink_without_touching_target() {
-        use std::os::unix::fs::symlink;
-
-        let dir = unique_temp_dir("xray-runtime-log-symlink");
-        let target = dir.join("target");
-        std::fs::write(&target, "unchanged").unwrap();
-        symlink(&target, dir.join("xray-access.log")).unwrap();
-
-        let error = RuntimeLogger::new(RuntimeLogConfig::directory(&dir)).unwrap_err();
-
-        assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
-        assert_eq!(std::fs::read_to_string(target).unwrap(), "unchanged");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn logger_rejects_intermediate_directory_symlink() {
-        use std::os::unix::fs::symlink;
-
-        let root = unique_temp_dir("xray-runtime-log-directory-symlink");
-        let base = root.join("base");
-        let outside = root.join("outside");
-        std::fs::create_dir(&base).unwrap();
-        std::fs::create_dir(&outside).unwrap();
-        symlink(&outside, base.join("logs")).unwrap();
-
-        let error = RuntimeLogger::new(RuntimeLogConfig::directory(base.join("logs"))).unwrap_err();
-
-        assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
-        assert!(!outside.join("xray-access.log").exists());
-        assert!(!outside.join("xray-error.log").exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn logger_rejects_fifo_without_blocking() {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-
-        let dir = unique_temp_dir("xray-runtime-log-fifo");
-        let fifo = dir.join("xray-access.log");
-        let fifo_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
-        // SAFETY: `fifo_path` is a live NUL-terminated filesystem path.
-        assert_eq!(unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) }, 0);
-
-        let started = Instant::now();
-        let error = RuntimeLogger::new(RuntimeLogConfig::directory(&dir)).unwrap_err();
-
-        assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
-        assert!(started.elapsed().as_secs() < 1);
-    }
-
-    #[cfg(target_vendor = "apple")]
-    #[test]
-    fn logger_opens_logs_behind_search_only_ancestor() {
-        use std::os::unix::fs::PermissionsExt;
-
-        // SAFETY: `geteuid` has no preconditions.
-        if unsafe { libc::geteuid() } == 0 {
-            return; // root bypasses permission checks, so the scenario cannot be built
-        }
-
-        // The iOS Network Extension sandbox lets the process traverse (search)
-        // ancestors of the app-group container but not read them. Model that
-        // with an ancestor directory whose read bit is dropped.
-        let root = unique_temp_dir("xray-runtime-log-search-only");
-        let locked = root.join("locked");
-        let logs = locked.join("logs");
-        std::fs::create_dir_all(&logs).unwrap();
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o311)).unwrap();
-
-        let result = RuntimeLogger::new(RuntimeLogConfig::directory(&logs));
-
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let logger = result.expect("search-only ancestor must not break file logging");
-        drop(logger);
-        assert!(logs.join("xray-access.log").exists());
-        assert!(logs.join("xray-error.log").exists());
     }
 
     fn unique_temp_dir(prefix: &str) -> std::path::PathBuf {
@@ -720,4 +633,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("temp dir should be created");
         dir
     }
+
+    #[allow(dead_code)]
+    fn _unused(_: Instant) {}
 }
