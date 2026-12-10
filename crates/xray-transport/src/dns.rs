@@ -1086,17 +1086,17 @@ pub async fn exchange_dns_quic_candidates(
     let server_name = tls.server_name;
     let mut last_error = None;
     for remote_addr in server_addrs.iter().copied() {
-        let config = crate::stream::H3ConnectConfig {
+        let config = crate::quic_carrier::H3ConnectConfig {
             remote_addr,
             server_name: server_name.clone(),
             tls_config: Arc::clone(&tls_config),
             socket_protector: socket_protector.clone(),
-            quic: crate::stream::H3QuicConfig::default(),
+            quic: crate::quic::H3QuicConfig::default(),
             realm: None,
             network_changes: None,
         };
         let (endpoint, connection, _, _) =
-            match crate::stream::connect_quic_transport(config, b"doq").await {
+            match crate::quic_carrier::connect_quic_transport(config, b"doq").await {
                 Ok(connected) => connected,
                 Err(error) => {
                     last_error = Some(io::Error::other(error));
@@ -1181,15 +1181,14 @@ pub async fn exchange_dns_https_h2(
                 "invalid DNS-over-HTTPS request",
             )
         })?;
-    let client = crate::stream::connect_h2(stream)
-        .await
-        .map_err(io::Error::other)?;
-    let body = client
-        .send_fixed(request, Bytes::copy_from_slice(query))
-        .await
-        .map_err(io::Error::other)?;
-    let content_type = body
-        .headers()
+    let (headers, response) = doh_send_fixed(
+        stream,
+        request,
+        Bytes::copy_from_slice(query),
+        MAX_DNS_HTTPS_RESPONSE_SIZE,
+    )
+    .await?;
+    let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok());
     if content_type != Some("application/dns-message") {
@@ -1198,10 +1197,6 @@ pub async fn exchange_dns_https_h2(
             "DNS-over-HTTPS response has an invalid content type",
         ));
     }
-    let mut response = Vec::new();
-    body.take((MAX_DNS_HTTPS_RESPONSE_SIZE + 1) as u64)
-        .read_to_end(&mut response)
-        .await?;
     if response.len() > MAX_DNS_HTTPS_RESPONSE_SIZE {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -8225,4 +8220,75 @@ mod tests {
         response.extend_from_slice(&query[12..]);
         response
     }
+}
+
+/// Sends one fixed DNS-over-HTTPS POST over an already authenticated
+/// HTTP/2 stream and returns its response headers and body.
+///
+/// Minimal replacement for the old `stream::connect_h2` + `H2Client::send_fixed`
+/// (the only caller of that API left): Go's client SETTINGS, one request,
+/// status must be 200, body collected up to `max_body + 1` bytes so the
+/// caller can tell an over-long response apart from a fitting one.
+async fn doh_send_fixed(
+    mut stream: BoxedTransportStream,
+    request: http::Request<()>,
+    body: Bytes,
+    max_body: usize,
+) -> io::Result<(http::HeaderMap, Vec<u8>)> {
+    // XHTTP cannot use Vision direct mode, so retaining TLS record boundaries
+    // after the stream has moved into h2 is pure overhead.
+    stream.release_record_alignment();
+    // The opening SETTINGS frame carries what x/net/http2's
+    // `Transport.newClientConn` writes: ENABLE_PUSH=0, INITIAL_WINDOW_SIZE,
+    // MAX_FRAME_SIZE, MAX_HEADER_LIST_SIZE.
+    let mut builder = h2::client::Builder::new();
+    builder
+        .enable_push(false)
+        .max_frame_size(1 << 20)
+        .max_header_list_size(10 << 20)
+        .initial_window_size(4 * 1024 * 1024)
+        .initial_connection_window_size(16 * 1024 * 1024)
+        .stream_window_update_threshold((4 * 1024 * 1024 / 16).max(4 * 1024))
+        .initial_max_send_streams(100);
+    let (mut send_request, connection) = builder
+        .handshake::<_, Bytes>(stream)
+        .await
+        .map_err(io::Error::other)?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let mut send_request = send_request.ready().await.map_err(io::Error::other)?;
+    let (response, mut send) = send_request
+        .send_request(request, body.is_empty())
+        .map_err(io::Error::other)?;
+    if !body.is_empty() {
+        send.send_data(body, true).map_err(io::Error::other)?;
+    }
+    let response = response.await.map_err(io::Error::other)?;
+    let (parts, mut recv) = response.into_parts();
+    if parts.status != http::StatusCode::OK {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("DNS-over-HTTPS server returned status {}", parts.status),
+        ));
+    }
+    let mut collected = Vec::new();
+    let limit = max_body.saturating_add(1);
+    while collected.len() < limit {
+        match recv.data().await {
+            Some(Ok(chunk)) => {
+                let take = (limit - collected.len()).min(chunk.len());
+                collected.extend_from_slice(&chunk[..take]);
+                // Flow-control credit goes back as the caller reads; release
+                // the rest of this chunk's capacity at once.
+                let _ = recv.flow_control().release_capacity(chunk.len() - take);
+                if take < chunk.len() {
+                    break;
+                }
+            }
+            Some(Err(error)) => return Err(io::Error::other(error)),
+            None => break,
+        }
+    }
+    Ok((parts.headers, collected))
 }
