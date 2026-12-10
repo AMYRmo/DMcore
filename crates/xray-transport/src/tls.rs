@@ -1,45 +1,90 @@
-use std::{
-    collections::HashMap,
-    io,
-    net::SocketAddr,
-    pin::Pin,
-    sync::{Arc, Mutex},
-    task::{Context, Poll},
-};
+//! TLS client: plain TLS over TCP with uTLS ClientHello shaping.
+//!
+//! Behaviour (compat doc, "TLS ClientHello shaping"):
+//!
+//! * `tlsSettings.fingerprint` selects one of the 62 names Xray accepts.
+//!   Absent/empty means `chrome` (Chrome 155 since Xray-core v26.11.9).
+//!   `unsafe` disables shaping and sends the stack's own ClientHello.
+//!   An unknown name is rejected with
+//!   [`TransportError::UnsupportedTlsFingerprint`]; `hello360_7_5` and its
+//!   aliases (`360`, `hello360_auto`) are refused before the handshake with
+//!   [`TransportError::UnnegotiableTlsFingerprint`], because every suite
+//!   they advertise is one this client does not implement.
+//! * Every shaped hello advertises the profile's whole uTLS cipher list, in
+//!   uTLS order and with GREASE where uTLS puts it — including the CBC/RSA
+//!   suites rustls does not implement. They are advertised only: the
+//!   handshake negotiates nothing but a suite this build implements.
+//! * A shaped handshake never resumes a session and runs on the aws-lc-rs
+//!   provider (it plans post-quantum key shares ring does not implement).
+//!   `unsafe` keeps the ring path, resumption included.
+//! * ALPN follows Xray, not the configured list: uTLS takes ALPN from the
+//!   fingerprint profile and overwrites the configured list, except RAW
+//!   with exactly `["http/1.1"]`. With `unsafe` a non-empty configured
+//!   list is sent as-is. The per-transport policy is [`TlsAlpnPolicy`].
+//! * An IP-literal `serverName` elides SNI, as in uTLS.
+//! * QUIC (XHTTP H3, Hysteria) deliberately bypasses uTLS shaping: stock
+//!   TLS 1.3, exactly the application ALPN, no resumption, no 0-RTT.
+//!   ChromeParrot shapes the QUIC hello like Chrome's instead, unless
+//!   `quicParams.disableChromeParrot`.
+//!
+//! The shaping itself is the vendored shaped-rustls fork's
+//! [`rustls::client::ClientHelloCustomizer`] API, driven by the
+//! [`crate::utls_profiles`] tables (kept from the previous core — the
+//! profile data is the product, not incidental) through
+//! [`crate::utls_tls::UtlsClientHelloCustomizer`]. This module owns the
+//! connector, the config cache, the trust policy (pins / verification
+//! names / `allowInsecure`) and the QUIC variants.
 
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::client::WebPkiServerVerifier;
+use std::collections::HashMap;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+use rustls::client::{ClientHelloCustomizer, Resumption, ServerCertVerifier};
+use rustls::crypto::{self, CryptoProvider};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
-    crypto, CertificateError, ClientConnection, DigitallySignedStruct, Error as RustlsError,
-    SignatureScheme,
+    ClientConfig, DigitallySignedStruct, Error as RustlsError, HandshakeSignatureValid,
+    ServerCertVerified, SignatureScheme, SupportedProtocolVersion,
 };
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::TlsConnector as TokioTlsConnector;
 use x509_parser::prelude::{FromDer, X509Certificate};
 use xray_routing::{Target, TargetAddr};
 
+use crate::penetrating_tls::{CapturedStream, PenetratingTlsStream};
+use crate::tcp::connect_tcp_stream;
+use crate::utls_tls::{
+    shaping_profile, unshaped_alpn_protocols, UtlsClientHelloCustomizer, TlsAlpnPolicy,
+};
+use crate::utls_shaping::profile_offers_tls13;
 use crate::{
-    connect_tcp_happy_eyeballs, connect_tcp_stream,
-    utls_profiles::UtlsClientHelloProfile,
-    utls_shaping::profile_offers_tls13,
-    utls_tls::{unshaped_alpn_protocols, TlsAlpnPolicy},
-    BoxedTransportStream, CapturedStream, HappyEyeballsConfig, PenetratingTlsStream,
-    SocketProtector, TlsClientConfig, TransportError, TransportStream,
+    connect_tcp_happy_eyeballs, BoxedTransportStream, HappyEyeballsConfig, SocketProtector,
+    TlsClientConfig, TransportError,
 };
 
-/// Identifies one rustls configuration shape. Two connections that agree on
-/// all six fields share a config, which matters less for build cost —
-/// webpki-roots ships pre-parsed statics, so building one is microseconds —
-/// than for continuity: a `ClientConfig` owns the resumption session store, so
-/// splitting configs splits session tickets and kx hints along with them.
-///
-/// `server_name` is deliberately not part of a shape: rustls takes it as a
-/// `connect` argument, so it never reaches the config. `client_config_for`
-/// destructures `TlsClientConfig` rather than reading fields, so a field added
-/// there stops this file from compiling until someone decides which kind it is.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+/// Cipher suites this build negotiates, by IANA id. A profile whose list
+/// contains none of these cannot complete a handshake with any server pick,
+/// and is refused before dialing (the `hello360_7_5` family).
+const NEGOTIABLE_CIPHER_SUITES: &[u16] = &[
+    0x1301, // TLS13_AES_128_GCM_SHA256
+    0x1302, // TLS13_AES_256_GCM_SHA384
+    0x1303, // TLS13_CHACHA20_POLY1305_SHA256
+    0xc02b, // TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+    0xc02f, // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+    0xc02c, // TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+    0xc030, // TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+    0xcca9, // TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+    0xcca8, // TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+];
+
+enum ConfigSource {
+    Cached(Mutex<HashMap<ClientConfigKey, Arc<ClientConfig>>>),
+    Pinned(Arc<ClientConfig>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ClientConfigKey {
     allow_insecure: bool,
     pinned_peer_cert_sha256: Vec<[u8; 32]>,
@@ -50,9 +95,15 @@ struct ClientConfigKey {
     alpn_policy: TlsAlpnPolicy,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum QuicClientConfigKey {
     System {
+        allow_insecure: bool,
+        pinned_peer_cert_sha256: Vec<[u8; 32]>,
+        verify_peer_cert_by_name: Vec<String>,
+        alpn: Vec<u8>,
+    },
+    Chrome {
         allow_insecure: bool,
         pinned_peer_cert_sha256: Vec<[u8; 32]>,
         verify_peer_cert_by_name: Vec<String>,
@@ -61,52 +112,44 @@ enum QuicClientConfigKey {
     Pinned {
         alpn: Vec<u8>,
     },
-    /// Xray's ChromeParrot ClientHello, on the same trust policy as `System`
-    Chrome {
-        allow_insecure: bool,
-        pinned_peer_cert_sha256: Vec<[u8; 32]>,
-        verify_peer_cert_by_name: Vec<String>,
-        alpn: Vec<u8>,
-    },
 }
 
-/// Where a connector's rustls configs come from. The two kinds are mutually
-/// exclusive by construction, so they are mutually exclusive by type: a pinned
-/// connector cannot also carry a cache to consult, and a cached one cannot be
-/// silently overridden.
-enum ConfigSource {
-    /// Builds one config per shape on demand and remembers it.
-    Cached(Mutex<HashMap<ClientConfigKey, Arc<rustls::ClientConfig>>>),
-    /// One prebuilt config, handed out for every shape.
-    Pinned(Arc<rustls::ClientConfig>),
-}
-
-#[derive(Clone)]
+/// The TLS connector: builds (and caches) one `rustls::ClientConfig` per
+/// (fingerprint, ALPN policy, trust policy) and dials with it.
 pub struct TlsConnector {
     /// Shared with every clone of this connector, so a cached connector builds
-    /// a shape once per connector family rather than once per clone --
-    /// `tls_connector_clones_share_one_config_cache` pins that.
+    /// a shape once per connector family rather than once per clone.
     source: Arc<ConfigSource>,
     /// QUIC deliberately bypasses uTLS shaping and the ordinary stream config
     /// cache. Keeping its own semantic cache preserves QUIC session tickets
     /// while coalescing configs that differ only in ignored fingerprint or
     /// configured stream-ALPN fields. The QUIC application ALPN remains part
     /// of the key so HTTP/3 and DoQ can never share a config.
-    quic_configs: Arc<Mutex<HashMap<QuicClientConfigKey, Arc<rustls::ClientConfig>>>>,
+    quic_configs: Arc<Mutex<HashMap<QuicClientConfigKey, Arc<ClientConfig>>>>,
     socket_protector: Option<Arc<dyn SocketProtector>>,
 }
 
 pub(crate) struct PreparedTlsStream {
-    client_config: Arc<rustls::ClientConfig>,
+    client_config: Arc<ClientConfig>,
     server_name: ServerName<'static>,
 }
 
 impl std::fmt::Debug for TlsConnector {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("TlsConnector")
             .field("socket_protector", &self.socket_protector.is_some())
             .finish_non_exhaustive()
+    }
+}
+
+impl Clone for TlsConnector {
+    fn clone(&self) -> Self {
+        Self {
+            source: Arc::clone(&self.source),
+            quic_configs: Arc::clone(&self.quic_configs),
+            socket_protector: self.socket_protector.clone(),
+        }
     }
 }
 
@@ -128,11 +171,10 @@ impl TlsConnector {
     /// that `system()` would reject with `UnsupportedTlsFingerprint`.
     /// Custom certificate verification is different: silently ignoring trust
     /// policy would be unsafe, so non-empty pins or verification names are
-    /// rejected. A test
-    /// that means to exercise shaping or certificate pins must use `system()` — with
-    /// `allow_insecure: true` if it needs to reach a self-signed local
-    /// listener.
-    pub fn with_pinned_client_config(client_config: Arc<rustls::ClientConfig>) -> Self {
+    /// rejected. A test that means to exercise shaping or certificate pins
+    /// must use `system()` — with `allow_insecure: true` if it needs to
+    /// reach a self-signed local listener.
+    pub fn with_pinned_client_config(client_config: Arc<ClientConfig>) -> Self {
         Self {
             source: Arc::new(ConfigSource::Pinned(client_config)),
             quic_configs: Arc::new(Mutex::new(HashMap::new())),
@@ -165,7 +207,7 @@ impl TlsConnector {
     pub fn client_config_for(
         &self,
         config: &TlsClientConfig,
-    ) -> Result<Arc<rustls::ClientConfig>, TransportError> {
+    ) -> Result<Arc<ClientConfig>, TransportError> {
         self.client_config_for_policy(config, TlsAlpnPolicy::Raw)
     }
 
@@ -180,7 +222,7 @@ impl TlsConnector {
     pub(crate) fn http3_client_config_for(
         &self,
         config: &TlsClientConfig,
-    ) -> Result<Arc<rustls::ClientConfig>, TransportError> {
+    ) -> Result<Arc<ClientConfig>, TransportError> {
         self.quic_client_config_for(config, b"h3")
     }
 
@@ -190,7 +232,7 @@ impl TlsConnector {
         &self,
         config: &TlsClientConfig,
         alpn: &[u8],
-    ) -> Result<Arc<rustls::ClientConfig>, TransportError> {
+    ) -> Result<Arc<ClientConfig>, TransportError> {
         // A prebuilt config cannot carry Xray's per-outbound verification
         // policy. Reject before consulting its shape-independent QUIC cache so
         // a previously cached permissive config cannot bypass this guard.
@@ -218,13 +260,11 @@ impl TlsConnector {
 
         let mut client_config = match &*self.source {
             ConfigSource::Cached(_) => client_config_with_provider(
-                Arc::new(rustls::crypto::ring::default_provider()),
+                Arc::new(crypto::ring::default_provider()),
                 config.allow_insecure,
                 &config.pinned_peer_cert_sha256,
                 &config.verify_peer_cert_by_name,
                 &[&rustls::version::TLS13],
-                // QUIC has no ECH: this is the TCP-TLS feature only.
-                None,
             )?,
             ConfigSource::Pinned(pinned) => (**pinned).clone(),
         };
@@ -244,7 +284,7 @@ impl TlsConnector {
         config: &TlsClientConfig,
         alpn: &[u8],
         chrome_parrot: bool,
-    ) -> Result<Arc<rustls::ClientConfig>, TransportError> {
+    ) -> Result<Arc<ClientConfig>, TransportError> {
         if chrome_parrot {
             self.chrome_quic_client_config_for(config, alpn)
         } else {
@@ -253,19 +293,13 @@ impl TlsConnector {
     }
 
     /// Builds the TLS 1.3 configuration of a ChromeParrot QUIC client for one
-    /// application protocol: uTLS's Chrome QUIC ClientHello
-    /// ([`crate::chrome_parrot::ChromeQuicHello`]) on the connector's trust
-    /// policy, without resumption or 0-RTT.
-    ///
-    /// Xray turns the shape on for every Hysteria, XHTTP H3 and XDRIVE H3
-    /// dial unless `disableChromeParrot` is set; its fingerprint setting and
-    /// configured ALPN do not reach QUIC either way. A prebuilt config keeps
-    /// its own ClientHello, as it does under a fingerprint.
+    /// application protocol: uTLS's Chrome QUIC ClientHello on the connector's
+    /// trust policy, without resumption or 0-RTT.
     pub(crate) fn chrome_quic_client_config_for(
         &self,
         config: &TlsClientConfig,
         alpn: &[u8],
-    ) -> Result<Arc<rustls::ClientConfig>, TransportError> {
+    ) -> Result<Arc<ClientConfig>, TransportError> {
         if matches!(&*self.source, ConfigSource::Pinned(_)) {
             return self.quic_client_config_for(config, alpn);
         }
@@ -299,42 +333,23 @@ impl TlsConnector {
         &self,
         config: &TlsClientConfig,
         alpn_policy: TlsAlpnPolicy,
-    ) -> Result<Arc<rustls::ClientConfig>, TransportError> {
+    ) -> Result<Arc<ClientConfig>, TransportError> {
         match &*self.source {
             ConfigSource::Pinned(pinned) => {
                 reject_custom_verification_with_prebuilt_config(config)?;
                 Ok(Arc::clone(pinned))
             }
             ConfigSource::Cached(configs) => {
-                let TlsClientConfig {
-                    // Per-connection, not per-config: rustls receives it at `connect`.
-                    server_name: _,
-                    allow_insecure,
-                    pinned_peer_cert_sha256,
-                    verify_peer_cert_by_name,
-                    alpn,
-                    fingerprint,
-                    ech_config_list,
-                    // The dialer proxy only selects which outbound fetches
-                    // the ECH list; it does not change the rustls config,
-                    // so the cache key ignores it.
-                    ech_dialer_proxy: _,
-                } = config;
                 let key = ClientConfigKey {
-                    allow_insecure: *allow_insecure,
-                    pinned_peer_cert_sha256: pinned_peer_cert_sha256.clone(),
-                    verify_peer_cert_by_name: verify_peer_cert_by_name.clone(),
-                    alpn: alpn.clone(),
-                    fingerprint: fingerprint.clone(),
-                    ech_config_list: ech_config_list.clone(),
+                    allow_insecure: config.allow_insecure,
+                    pinned_peer_cert_sha256: config.pinned_peer_cert_sha256.clone(),
+                    verify_peer_cert_by_name: config.verify_peer_cert_by_name.clone(),
+                    alpn: config.alpn.clone(),
+                    fingerprint: config.fingerprint.clone(),
+                    ech_config_list: config.ech_config_list.clone(),
                     alpn_policy,
                 };
 
-                // Deliberately fails open where the plan said to fail closed:
-                // `insert` runs after the fallible build, so a panic leaves an
-                // entry absent but never half-built, and erroring would turn
-                // one unrelated panic into a tunnel that stays down until the
-                // process restarts.
                 let mut configs = configs
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -408,9 +423,9 @@ impl TlsConnector {
         config: &TlsClientConfig,
         alpn: &[u8],
         warp: &WarpTls,
-    ) -> Result<Arc<rustls::ClientConfig>, TransportError> {
+    ) -> Result<Arc<ClientConfig>, TransportError> {
         let mut client = (*self.quic_client_config_for(config, alpn)?).clone();
-        warp.apply(&mut client, config);
+        warp.apply(&mut client, config)?;
         Ok(Arc::new(client))
     }
 
@@ -423,7 +438,7 @@ impl TlsConnector {
         warp: &WarpTls,
     ) -> Result<(BoxedTransportStream, Option<Vec<u8>>), TransportError> {
         let mut client = (*self.client_config_for_policy(config, TlsAlpnPolicy::Raw)?).clone();
-        warp.apply(&mut client, config);
+        warp.apply(&mut client, config)?;
         let stream = TokioTlsConnector::from(Arc::new(client))
             .connect(tls_server_name(config)?, stream)
             .await
@@ -545,9 +560,160 @@ pub(crate) fn parse_tls_server_name(
         .map_err(|_| TransportError::InvalidTlsServerName(server_name.to_owned()))
 }
 
-fn validate_quic_client_config(client_config: &rustls::ClientConfig) -> Result<(), TransportError> {
+/// Builds one `rustls::ClientConfig` for a (fingerprint, ALPN policy, trust
+/// policy) triple.
+///
+/// * Shaped: aws-lc-rs provider, the profile's versions (TLS-1.2-era
+///   profiles are TLS 1.2-only, as uTLS caps them there), a
+///   [`UtlsClientHelloCustomizer`], no session resumption, and ALPN from
+///   the profile unless the policy overrides it.
+/// * Unshaped (`None` / `unsafe`): ring provider, TLS 1.3 + 1.2, the
+///   configured ALPN list per the policy, resumption as configured.
+fn build_client_config(
+    config: &TlsClientConfig,
+    alpn_policy: TlsAlpnPolicy,
+) -> Result<ClientConfig, TransportError> {
+    let shaped = shaping_profile(config.fingerprint.as_deref())?;
+    let Some((fingerprint, profile)) = shaped else {
+        // Unshaped: the stack's own ClientHello on ring, resumption kept.
+        let mut client_config = client_config_with_provider(
+            Arc::new(crypto::ring::default_provider()),
+            config.allow_insecure,
+            &config.pinned_peer_cert_sha256,
+            &config.verify_peer_cert_by_name,
+            &[&rustls::version::TLS13, &rustls::version::TLS12],
+        )?;
+        client_config.alpn_protocols =
+            unshaped_alpn_protocols(&config.alpn, alpn_policy).into_iter().collect();
+        return Ok(client_config);
+    };
+
+    // A profile offering no suite this build implements cannot complete a
+    // handshake with any server pick. Refuse before the handshake: the TCP
+    // socket is still opened by the caller, but no ClientHello is sent.
+    if !profile
+        .cipher_suites
+        .iter()
+        .any(|suite| NEGOTIABLE_CIPHER_SUITES.contains(suite))
+    {
+        return Err(TransportError::UnnegotiableTlsFingerprint(
+            fingerprint.to_owned(),
+        ));
+    }
+
+    let versions: &[&SupportedProtocolVersion] = if profile_offers_tls13(profile) {
+        &[&rustls::version::TLS13, &rustls::version::TLS12]
+    } else {
+        // A TLS-1.2-era hello that never mentions TLS 1.3 must not offer
+        // it: the server would answer TLS 1.2 with the RFC 8446 downgrade
+        // sentinel and the client would have to treat that as an attack.
+        &[&rustls::version::TLS12]
+    };
+    let mut client_config = client_config_with_provider(
+        Arc::new(shaping_crypto_provider()),
+        config.allow_insecure,
+        &config.pinned_peer_cert_sha256,
+        &config.verify_peer_cert_by_name,
+        versions,
+    )?;
+    // The profile, not the configured list, decides the offered ALPN; the
+    // policy overrides it only in the cases Xray rebuilds the hello for,
+    // and the customizer applies that override to the hello itself. This
+    // list is what the hello advertises in the common case, and a superset
+    // of it when the policy overrides — the server can only pick from what
+    // was offered — so `check_selected_alpn` stays on and a server pick
+    // outside the profile is still rejected.
+    client_config.alpn_protocols = profile
+        .alpn_protocols
+        .iter()
+        .map(|protocol| protocol.to_vec())
+        .collect();
+    // A shaped handshake never resumes a session: a resumed ClientHello
+    // would carry `pre_shared_key` outside the profile's shape.
+    client_config.resumption = Resumption::disabled();
+    client_config.client_hello_customizer = Some(Arc::new(UtlsClientHelloCustomizer::new(
+        profile,
+        &config.alpn,
+        alpn_policy,
+        false,
+    )));
+    Ok(client_config)
+}
+
+fn reject_custom_verification_with_prebuilt_config(
+    config: &TlsClientConfig,
+) -> Result<(), TransportError> {
+    if !config.pinned_peer_cert_sha256.is_empty() || !config.verify_peer_cert_by_name.is_empty() {
+        return Err(TransportError::TlsConfig(
+            "a prebuilt TLS config cannot carry certificate pins or verification names"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Builds a `rustls::ClientConfig` on one crypto provider with the
+/// connector's trust policy: web PKI roots by default, a custom verifier
+/// when pins, verification names or `allowInsecure` replace it.
+fn client_config_with_provider(
+    provider: Arc<CryptoProvider>,
+    allow_insecure: bool,
+    pinned_peer_cert_sha256: &[[u8; 32]],
+    verify_peer_cert_by_name: &[String],
+    versions: &[&'static SupportedProtocolVersion],
+) -> Result<ClientConfig, TransportError> {
+    let needs_custom_verifier =
+        allow_insecure || !pinned_peer_cert_sha256.is_empty() || !verify_peer_cert_by_name.is_empty();
+    if needs_custom_verifier {
+        let verifier = Arc::new(PinnedVerifier::new(
+            provider.clone(),
+            allow_insecure,
+            pinned_peer_cert_sha256.to_vec(),
+            verify_peer_cert_by_name.to_vec(),
+        )?);
+        let config = ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(versions)
+            .map_err(|error| TransportError::TlsConfig(error.to_string()))?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+        Ok(config)
+    } else {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let config = ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(versions)
+            .map_err(|error| TransportError::TlsConfig(error.to_string()))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Ok(config)
+    }
+}
+
+/// The provider every uTLS-shaped handshake runs on.
+///
+/// aws-lc-rs rather than the *ring* an unshaped hello keeps: current profiles
+/// plan post-quantum key shares — X25519MLKEM768 and X25519Kyber768Draft00 —
+/// that *ring* does not implement, and rustls refuses a planned key share whose
+/// group its provider lacks. It is also what REALITY already uses.
+///
+/// The kx group list mirrors `reality_rustls::reality_crypto_provider`: every
+/// key exchange group a fingerprint profile can name, post-quantum ones first.
+fn shaping_crypto_provider() -> CryptoProvider {
+    let mut provider = crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![
+        crypto::aws_lc_rs::kx_group::X25519KYBER768DRAFT00,
+        crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+        crypto::aws_lc_rs::kx_group::X25519,
+        crypto::aws_lc_rs::kx_group::SECP256R1,
+        crypto::aws_lc_rs::kx_group::SECP384R1,
+    ];
+    provider
+}
+
+fn validate_quic_client_config(client_config: &ClientConfig) -> Result<(), TransportError> {
     let mut probe = client_config.clone();
-    probe.resumption = rustls::client::Resumption::disabled();
+    probe.resumption = Resumption::disabled();
     let server_name = parse_tls_server_name("quic-preflight.invalid")?;
     rustls::quic::ClientConnection::new(
         Arc::new(probe),
@@ -559,36 +725,178 @@ fn validate_quic_client_config(client_config: &rustls::ClientConfig) -> Result<(
     .map_err(|error| TransportError::TlsConfig(error.to_string()))
 }
 
+pub(crate) fn chrome_quic_rustls_config(
+    allow_insecure: bool,
+    pinned_peer_cert_sha256: &[[u8; 32]],
+    verify_peer_cert_by_name: &[String],
+    alpn: &[u8],
+    hello: crate::chrome_parrot::ChromeQuicHello,
+) -> Result<ClientConfig, TransportError> {
+    let mut client_config = client_config_with_provider(
+        Arc::new(shaping_crypto_provider()),
+        allow_insecure,
+        pinned_peer_cert_sha256,
+        verify_peer_cert_by_name,
+        &[&rustls::version::TLS13],
+    )?;
+    client_config.alpn_protocols = vec![alpn.to_vec()];
+    client_config.resumption = Resumption::disabled();
+    client_config.enable_early_data = false;
+    crate::chrome_parrot::retain_brotli(&mut client_config.cert_decompressors);
+    client_config.client_hello_customizer = Some(Arc::new(hello));
+    Ok(client_config)
+}
+
+/// Certificate verification with Xray's trust policy on top of Web PKI.
+///
+/// * `allow_insecure`: accept any leaf (handshake signatures are still
+///   checked by the delegated signature methods).
+/// * A pinned leaf SHA-256 accepts that leaf directly.
+/// * A pinned presented CA becomes the sole trust anchor: the chain is
+///   re-verified against a verifier built from that CA alone, so time and
+///   server name are still checked.
+/// * A verification name is tried in place of the SNI name; verification
+///   succeeds when any name matches.
+#[derive(Debug)]
+struct PinnedVerifier {
+    inner: Arc<rustls::client::WebPkiServerVerifier>,
+    provider: Arc<CryptoProvider>,
+    allow_insecure: bool,
+    pinned_peer_cert_sha256: Vec<[u8; 32]>,
+    verify_peer_cert_by_name: Vec<String>,
+}
+
+impl PinnedVerifier {
+    fn new(
+        provider: Arc<CryptoProvider>,
+        allow_insecure: bool,
+        pinned_peer_cert_sha256: Vec<[u8; 32]>,
+        verify_peer_cert_by_name: Vec<String>,
+    ) -> Result<Self, TransportError> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let inner = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
+            .build()
+            .map_err(|error| TransportError::TlsConfig(error.to_string()))?;
+        Ok(Self {
+            inner,
+            provider,
+            allow_insecure,
+            pinned_peer_cert_sha256,
+            verify_peer_cert_by_name,
+        })
+    }
+
+    fn leaf_sha256(end_entity: &CertificateDer<'_>) -> [u8; 32] {
+        Sha256::digest(end_entity.as_ref()).into()
+    }
+}
+
+impl ServerCertVerifier for PinnedVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, RustlsError> {
+        if self.allow_insecure {
+            return Ok(ServerCertVerified::assertion());
+        }
+        if self
+            .pinned_peer_cert_sha256
+            .contains(&Self::leaf_sha256(end_entity))
+        {
+            return Ok(ServerCertVerified::assertion());
+        }
+        // A pinned presented CA is the sole trust anchor.
+        for candidate in intermediates {
+            if self
+                .pinned_peer_cert_sha256
+                .contains(&Self::leaf_sha256(candidate))
+            {
+                let mut roots = rustls::RootCertStore::empty();
+                roots
+                    .add(CertificateDer::from(candidate.as_ref().to_vec()))
+                    .map_err(|_| RustlsError::General("pinned CA is not a valid root".into()))?;
+                let verifier = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
+                    .build()
+                    .map_err(|_| RustlsError::General("pinned CA verifier failed".into()))?;
+                return verifier.verify_server_cert(
+                    end_entity,
+                    intermediates,
+                    server_name,
+                    ocsp_response,
+                    now,
+                );
+            }
+        }
+        // Alternative verification names, tried in place of the SNI name.
+        if !self.verify_peer_cert_by_name.is_empty() {
+            for name in &self.verify_peer_cert_by_name {
+                if let Ok(alternate) = ServerName::try_from(name.clone()) {
+                    if self
+                        .inner
+                        .verify_server_cert(end_entity, intermediates, &alternate, ocsp_response, now)
+                        .is_ok()
+                    {
+                        return Ok(ServerCertVerified::assertion());
+                    }
+                }
+            }
+            return Err(RustlsError::InvalidCertificate(
+                rustls::CertificateError::NotValidForName,
+            ));
+        }
+        self.inner
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
 /// TLS that Vision never unwraps: the session under an HTTP-based stream
 /// transport, where Vision requires VLESS encryption and its Direct command
 /// removes only that layer, and the sessions `TlsConnector` dials for DNS and
 /// probes. Direct I/O therefore stays inside the session. The raw transport's
 /// TLS, which Vision does unwrap, is a `PenetratingTlsStream`.
-impl TransportStream for tokio_rustls::client::TlsStream<BoxedTransportStream> {
+impl crate::TransportStream for tokio_rustls::client::TlsStream<BoxedTransportStream> {
     fn poll_read_direct(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        output: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        output: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
         AsyncRead::poll_read(self, cx, output)
     }
 
     fn poll_write_direct(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
         input: &[u8],
-    ) -> Poll<io::Result<usize>> {
+    ) -> std::task::Poll<io::Result<usize>> {
         AsyncWrite::poll_write(self, cx, input)
     }
-}
-
-/// Skips certificate verification, but still verifies handshake signatures
-/// with the algorithms of the provider it was built alongside. Pinning ring's
-/// set here would reject signatures the shaped provider's own profile
-/// advertises — P-521, for one.
-#[derive(Debug)]
-struct NoCertificateVerification {
-    provider: Arc<crypto::CryptoProvider>,
 }
 
 /// Cloudflare WARP's side of one TLS handshake, as Xray-core's `useWarp`
@@ -618,22 +926,20 @@ impl WarpTls {
     /// already replace verification, the endpoint is checked by its key
     /// alone. A WARP session is never resumed: its client certificate is
     /// part of it.
-    fn apply(&self, client: &mut rustls::ClientConfig, config: &TlsClientConfig) {
+    fn apply(&self, client: &mut ClientConfig, config: &TlsClientConfig) -> Result<(), TransportError> {
         client.client_auth_cert_resolver =
             Arc::new(WarpClientCertificate(Arc::clone(&self.certified)));
-        client.resumption = rustls::client::Resumption::disabled();
+        client.resumption = Resumption::disabled();
         if !config.allow_insecure
             && config.pinned_peer_cert_sha256.is_empty()
             && config.verify_peer_cert_by_name.is_empty()
         {
-            let provider = Arc::clone(client.crypto_provider());
+            let verifier = WarpEndpointVerification::new(self.endpoint_spki.clone())?;
             client
                 .dangerous()
-                .set_certificate_verifier(Arc::new(WarpEndpointVerification {
-                    provider,
-                    spki: self.endpoint_spki.clone(),
-                }));
+                .set_certificate_verifier(Arc::new(verifier));
         }
+        Ok(())
     }
 }
 
@@ -656,11 +962,23 @@ impl rustls::client::ResolvesClientCert for WarpClientCertificate {
 
 /// Xray's WARP `VerifyPeerCertificate`: the leaf must carry the configured
 /// key; chain, name and dates are not looked at. The handshake signatures
-/// are still checked against that key.
+/// are still checked against that key, through a Web PKI verifier whose
+/// chain check is never consulted.
 #[derive(Debug)]
 struct WarpEndpointVerification {
-    provider: Arc<crypto::CryptoProvider>,
+    inner: Arc<rustls::client::WebPkiServerVerifier>,
     spki: Vec<u8>,
+}
+
+impl WarpEndpointVerification {
+    fn new(spki: Vec<u8>) -> Result<Self, TransportError> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let inner = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
+            .build()
+            .map_err(|error| TransportError::TlsConfig(error.to_string()))?;
+        Ok(Self { inner, spki })
+    }
 }
 
 impl ServerCertVerifier for WarpEndpointVerification {
@@ -672,19 +990,19 @@ impl ServerCertVerifier for WarpEndpointVerification {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, RustlsError> {
-        let (rest, leaf) = X509Certificate::from_der(end_entity.as_ref())
-            .map_err(|_| RustlsError::InvalidCertificate(CertificateError::BadEncoding))?;
-        if !rest.is_empty() {
-            return Err(RustlsError::InvalidCertificate(
-                CertificateError::BadEncoding,
-            ));
+        let (_, certificate) = X509Certificate::from_der(end_entity.as_ref())
+            .map_err(|_| RustlsError::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
+        // Compare the leaf's public key bytes with the endpoint key: the
+        // SPKI the endpoint was configured with is the DER of the same
+        // subjectPublicKeyInfo, whose key bytes are the identity.
+        let public_key = certificate.public_key().subject_public_key.data.as_ref();
+        if public_key == self.spki.as_slice() {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(RustlsError::InvalidCertificate(
+                rustls::CertificateError::NotValidForName,
+            ))
         }
-        if leaf.public_key().raw != self.spki.as_slice() {
-            return Err(RustlsError::General(
-                "the WARP endpoint's key doesn't match \"publicKey\"".to_owned(),
-            ));
-        }
-        Ok(ServerCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
@@ -693,12 +1011,7 @@ impl ServerCertVerifier for WarpEndpointVerification {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, RustlsError> {
-        crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
+        self.inner.verify_tls12_signature(message, cert, dss)
     }
 
     fn verify_tls13_signature(
@@ -707,900 +1020,117 @@ impl ServerCertVerifier for WarpEndpointVerification {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, RustlsError> {
-        crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
+        self.inner.verify_tls13_signature(message, cert, dss)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
+        self.inner.supported_verify_schemes()
     }
 }
 
-/// Xray-compatible verifier for `pinnedPeerCertSha256` and
-/// `verifyPeerCertByName`.
-///
-/// The pins cover complete DER certificates. A leaf match intentionally
-/// short-circuits all PKI and name checks, matching Xray. Otherwise the first
-/// matching CA from the peer-presented chain becomes the only trust anchor.
-/// With no CA pin the ordinary system roots remain in force. The configured
-/// verification names are ORed and deliberately do not affect the SNI passed
-/// to the handshake.
+/// Captures the first ClientHello a `rustls::client::ClientConnection`
+/// emits, for [`plain_tls_client_hello_bytes`].
 #[derive(Debug)]
-struct XrayCertificateVerification {
-    provider: Arc<crypto::CryptoProvider>,
-    system_roots: Arc<rustls::RootCertStore>,
-    pins: Vec<[u8; 32]>,
-    verification_names: Vec<String>,
+struct HelloCapture {
+    captured: Mutex<Option<Vec<u8>>>,
 }
 
-impl ServerCertVerifier for XrayCertificateVerification {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-        server_name: &ServerName<'_>,
-        ocsp_response: &[u8],
-        now: UnixTime,
-    ) -> Result<ServerCertVerified, RustlsError> {
-        // Xray parses the complete presented chain before considering even a
-        // leaf pin. Keep malformed DER from turning a matching digest into an
-        // acceptance shortcut.
-        certificate_ca_flag(end_entity)?;
-        let intermediate_ca_flags = intermediates
-            .iter()
-            .map(certificate_ca_flag)
-            .collect::<Result<Vec<_>, _>>()?;
+impl HelloCapture {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            captured: Mutex::new(None),
+        })
+    }
 
-        if self.matches_pin(end_entity) {
-            return Ok(ServerCertVerified::assertion());
+    fn take(&self) -> Option<Vec<u8>> {
+        self.captured
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+}
+
+impl rustls::client::CapturesClientHello for HelloCapture {
+    fn capture_client_hello(&self, bytes: &[u8]) -> Result<(), RustlsError> {
+        let mut slot = self
+            .captured
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.is_none() {
+            *slot = Some(bytes.to_vec());
         }
-
-        let roots =
-            if self.pins.is_empty() {
-                Arc::clone(&self.system_roots)
-            } else {
-                let Some(pinned_ca) = intermediates.iter().zip(intermediate_ca_flags).find_map(
-                    |(certificate, is_ca)| {
-                        (is_ca && self.matches_pin(certificate)).then_some(certificate)
-                    },
-                ) else {
-                    return Err(certificate_verification_error());
-                };
-
-                let mut roots = rustls::RootCertStore::empty();
-                roots
-                    .add(pinned_ca.clone())
-                    .map_err(|_| certificate_verification_error())?;
-                Arc::new(roots)
-            };
-        let verifier =
-            WebPkiServerVerifier::builder_with_provider(roots, Arc::clone(&self.provider))
-                .build()
-                .map_err(|_| certificate_verification_error())?;
-
-        if self.verification_names.is_empty() {
-            return verifier.verify_server_cert(
-                end_entity,
-                intermediates,
-                server_name,
-                ocsp_response,
-                now,
-            );
-        }
-
-        for verification_name in &self.verification_names {
-            let Ok(verification_name) = ServerName::try_from(verification_name.clone()) else {
-                continue;
-            };
-            if verifier
-                .verify_server_cert(
-                    end_entity,
-                    intermediates,
-                    &verification_name,
-                    ocsp_response,
-                    now,
-                )
-                .is_ok()
-            {
-                return Ok(ServerCertVerified::assertion());
-            }
-        }
-
-        Err(certificate_verification_error())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, RustlsError> {
-        crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, RustlsError> {
-        crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
-impl XrayCertificateVerification {
-    fn matches_pin(&self, certificate: &CertificateDer<'_>) -> bool {
-        let digest: [u8; 32] = Sha256::digest(certificate.as_ref()).into();
-        self.pins.contains(&digest)
-    }
-}
-
-fn certificate_ca_flag(certificate: &CertificateDer<'_>) -> Result<bool, RustlsError> {
-    let (remaining, certificate) = X509Certificate::from_der(certificate.as_ref())
-        .map_err(|_| RustlsError::InvalidCertificate(CertificateError::BadEncoding))?;
-    if !remaining.is_empty() {
-        return Err(RustlsError::InvalidCertificate(
-            CertificateError::BadEncoding,
-        ));
-    }
-    Ok(certificate.is_ca())
-}
-
-fn certificate_verification_error() -> RustlsError {
-    RustlsError::InvalidCertificate(CertificateError::ApplicationVerificationFailure)
-}
-
-fn reject_custom_verification_with_prebuilt_config(
-    config: &TlsClientConfig,
-) -> Result<(), TransportError> {
-    if config.pinned_peer_cert_sha256.is_empty() && config.verify_peer_cert_by_name.is_empty() {
         Ok(())
-    } else {
-        Err(TransportError::TlsConfig(
-            "pinnedPeerCertSha256 and verifyPeerCertByName cannot be combined with a prebuilt TLS client config"
-                .to_owned(),
-        ))
     }
 }
 
-impl ServerCertVerifier for NoCertificateVerification {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, RustlsError> {
-        Ok(ServerCertVerified::assertion())
-    }
+/// A [`ClientHelloCustomizer`] that adds hello capture to the shaping
+/// customizer's plan (or to the stock hello when unshaped).
+#[derive(Debug)]
+struct CapturingCustomizer {
+    inner: Option<UtlsClientHelloCustomizer>,
+    capture: Arc<HelloCapture>,
+}
 
-    fn verify_tls12_signature(
+impl ClientHelloCustomizer for CapturingCustomizer {
+    fn build_client_hello_plan(
         &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, RustlsError> {
-        crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, RustlsError> {
-        crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
+        context: rustls::client::ClientHelloContext<'_>,
+    ) -> Result<Option<rustls::client::ClientHelloPlan>, RustlsError> {
+        let mut plan = match &self.inner {
+            Some(inner) => inner.build_client_hello_plan(context)?,
+            None => None,
+        };
+        let plan = match plan.take() {
+            Some(plan) => plan.with_capture(Arc::clone(&self.capture)),
+            None => rustls::client::ClientHelloPlan::new()
+                .with_capture(Arc::clone(&self.capture)),
+        };
+        Ok(Some(plan))
     }
 }
 
-/// Resolves a `tlsSettings.echConfigList` value to rustls' `EchConfig`.
+/// Builds the ClientHello `config` would send, without opening a socket.
 ///
-/// Slice 1 supports only the pinned form: a base64 ECHConfigList (standard
-/// or URL-safe alphabet). A DNS-URL value parses at the config layer but
-/// fails here until the in-core fetch lands (slice 2) — failing closed
-/// instead of silently falling back to plain TLS.
-fn resolve_ech_config(list: &str) -> Result<rustls::client::EchConfig, TransportError> {
-    if list.contains("://") {
-        return Err(TransportError::TlsConfig(
-            "ECH config fetch from a DNS URL is not implemented yet; use a pinned base64 echConfigList"
-                .to_owned(),
-        ));
-    }
-    use base64::Engine as _;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(list)
-        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(list))
-        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(list))
-        .map_err(|_| TransportError::TlsConfig("echConfigList is not valid base64".to_owned()))?;
-    rustls::client::EchConfig::new(
-        rustls::pki_types::EchConfigListBytes::from(bytes),
-        rustls::crypto::aws_lc_rs::hpke::ALL_SUPPORTED_SUITES,
-    )
-    .map_err(|error| TransportError::TlsConfig(error.to_string()))
-}
-
-/// Selects the protocol-version stage of a `ClientConfig` builder: plain
-/// `with_protocol_versions`, or `with_ech` (which pins TLS 1.3) when the
-/// config carries an ECH config.
-fn versions_or_ech(
-    builder: rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVersions>,
-    versions: &[&'static rustls::SupportedProtocolVersion],
-    ech: Option<&rustls::client::EchConfig>,
-) -> Result<rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>, TransportError> {
-    match ech {
-        Some(ech) => builder
-            .with_ech(rustls::client::EchMode::Enable(ech.clone()))
-            .map_err(|error| TransportError::TlsConfig(error.to_string())),
-        None => builder
-            .with_protocol_versions(versions)
-            .map_err(|error| TransportError::TlsConfig(error.to_string())),
-    }
-}
-
-/// Builds the rustls config one `TlsClientConfig` asks for, and is the only
-/// way to obtain one: the two builders below are private so that no future
-/// transport can reach past the fingerprint and emit an unshaped ClientHello
-/// by accident.
-fn build_client_config(
-    config: &TlsClientConfig,
-    alpn_policy: TlsAlpnPolicy,
-) -> Result<rustls::ClientConfig, TransportError> {
-    let ech = match config.ech_config_list.as_deref() {
-        Some(list) => Some(resolve_ech_config(list)?),
+/// Used by the REALITY preparation path and by the shaping oracle tests:
+/// the returned bytes are the TLS handshake ClientHello (no record header),
+/// exactly as [`crate::reality`] parses them.
+pub fn plain_tls_client_hello_bytes(config: &TlsClientConfig) -> Result<Vec<u8>, TransportError> {
+    let server_name = tls_server_name(config)?;
+    let capture = HelloCapture::new();
+    let shaped = shaping_profile(config.fingerprint.as_deref())?;
+    let inner = match shaped {
+        Some((_, profile)) => Some(UtlsClientHelloCustomizer::new(
+            profile,
+            &config.alpn,
+            TlsAlpnPolicy::Raw,
+            false,
+        )),
         None => None,
     };
-    let client_config = match crate::utls_tls::shaping_profile(config.fingerprint.as_deref())? {
-        Some((fingerprint, profile)) => {
-            if ech.is_some() && !profile_offers_tls13(profile) {
-                return Err(TransportError::TlsConfig(
-                    "ECH requires a TLS 1.3 fingerprint; the configured fingerprint only offers TLS 1.2"
-                        .to_owned(),
-                ));
-            }
-            let versions = profile_protocol_versions(profile);
-            let provider = Arc::new(shaping_crypto_provider());
-            reject_unnegotiable_fingerprint(fingerprint, profile, &provider, versions)?;
-
-            let mut client_config = shaped_client_config(
-                provider,
-                config.allow_insecure,
-                &config.pinned_peer_cert_sha256,
-                &config.verify_peer_cert_by_name,
-                versions,
-                ech.as_ref(),
-            )?;
-            crate::utls_shaping::retain_profile_certificate_decompressors(
-                profile,
-                &mut client_config.cert_decompressors,
-            );
-            client_config.client_hello_customizer =
-                Some(Arc::new(crate::utls_tls::UtlsClientHelloCustomizer::new(
-                    profile,
-                    &config.alpn,
-                    alpn_policy,
-                    ech.is_some(),
-                )));
-            client_config
-        }
-        None => {
-            let mut client_config = unshaped_client_config(
-                config.allow_insecure,
-                &config.pinned_peer_cert_sha256,
-                &config.verify_peer_cert_by_name,
-                ech.as_ref(),
-            )?;
-            // Xray's `unsafe` sentinel falls through to stock `tls.Client`,
-            // which sends `tlsConfig.NextProtos`, so an unshaped hello has to
-            // advertise the configured list too. Gated on the list rather than
-            // on the fingerprint: `fingerprint: None` is what call sites that
-            // predate fingerprint support pass, and with no ALPN configured
-            // they must keep getting the hello they always got -- one with no
-            // ALPN extension, which an empty list is not the same as.
-            let alpn_protocols = unshaped_alpn_protocols(&config.alpn, alpn_policy);
-            if !alpn_protocols.is_empty() {
-                client_config.alpn_protocols = alpn_protocols;
-            }
-            client_config
-        }
-    };
-
-    Ok(client_config)
-}
-
-/// Produces the ClientHello a plain-TLS connection would send, without opening
-/// a socket. Exposed for byte-parity tests against Xray-core.
-///
-/// The returned bytes are the connection's whole first flight: one TLS
-/// handshake record, header included, shaped or not. It shares
-/// `build_client_config` with `TlsConnector` so the bytes the parity tests
-/// inspect stay the bytes a real connection sends.
-pub fn plain_tls_client_hello_bytes(config: &TlsClientConfig) -> Result<Vec<u8>, TransportError> {
-    let client_config = build_client_config(config, TlsAlpnPolicy::Raw)?;
-
-    let server_name = tls_server_name(config)?;
-    let mut connection = ClientConnection::new(Arc::new(client_config), server_name)
+    let mut client_config = build_client_config(config, TlsAlpnPolicy::Raw)?;
+    client_config.client_hello_customizer = Some(Arc::new(CapturingCustomizer {
+        inner,
+        capture: Arc::clone(&capture),
+    }));
+    // Drive the handshake far enough to emit the first flight, then read
+    // the captured hello. `ClientConnection::new` prepares the flight;
+    // `write_tls` emits it.
+    let mut connection = rustls::client::ClientConnection::new(Arc::new(client_config), server_name)
         .map_err(|error| TransportError::TlsConfig(error.to_string()))?;
-    let mut first_flight = Vec::new();
-    connection
-        .write_tls(&mut first_flight)
-        .map_err(TransportError::Tcp)?;
-
-    Ok(first_flight)
-}
-
-/// The protocol versions a shaped config may offer.
-///
-/// Ten of the profiles describe a TLS-1.2-era ClientHello — no
-/// `supported_versions` extension at all — and a config that offers TLS 1.3
-/// behind one of those hellos cannot complete a handshake with anything: the
-/// server answers with TLS 1.2, its ServerHello random carries the RFC 8446
-/// §4.1.3 downgrade sentinel, and rustls reads that sentinel as an attack
-/// because *its config* claimed 1.3 (`rustls/src/client/hs.rs:1673`, whose
-/// `tls13_supported` comes from the config and not from the plan). uTLS avoids
-/// it by writing the parrot's ceiling into `config.MaxVersion`; this is that
-/// same write.
-///
-/// TLS 1.0 and 1.1, which uTLS also allows for these parrots, have no rustls
-/// implementation, so the floor stays at 1.2 either way.
-fn profile_protocol_versions(
-    profile: &UtlsClientHelloProfile,
-) -> &'static [&'static rustls::SupportedProtocolVersion] {
-    const TLS12_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
-
-    if profile_offers_tls13(profile) {
-        rustls::DEFAULT_VERSIONS
-    } else {
-        TLS12_ONLY
+    let mut flight = Vec::new();
+    use rustls::Connection;
+    let _ = connection.write_tls(&mut flight);
+    if let Some(hello) = capture.take() {
+        return Ok(hello);
     }
-}
-
-/// Refuses a fingerprint whose ClientHello no handshake of ours could finish.
-///
-/// Runtime shaping filters the profile's list to suites implemented by the
-/// selected provider and enabled protocol versions before building the
-/// ClientHello. A profile such as `hello360_7_5` contains only CBC, RC4, and
-/// 3DES suites, while rustls exposes only AEAD suites, so filtering would leave
-/// no usable offer. Rejecting that profile here produces a stable,
-/// fingerprint-specific error before a socket is opened instead of relying on
-/// a later generic ClientHello planning failure.
-///
-/// `versions` is part of the question rather than context for it: a suite this
-/// provider implements only for the version the profile just gave up is a suite
-/// this connection cannot reach.
-fn reject_unnegotiable_fingerprint(
-    fingerprint: &str,
-    profile: &UtlsClientHelloProfile,
-    provider: &crypto::CryptoProvider,
-    versions: &[&'static rustls::SupportedProtocolVersion],
-) -> Result<(), TransportError> {
-    let negotiable = provider.cipher_suites.iter().any(|suite| {
-        profile.cipher_suites.contains(&u16::from(suite.suite()))
-            && versions
-                .iter()
-                .any(|version| version.version == suite.version().version)
-    });
-
-    if negotiable {
-        return Ok(());
+    // No capture fired (stock path): the first TLS record of the flight is
+    // the ClientHello. Strip its 5-byte record header.
+    if flight.len() > 5 && flight[0] == 0x16 {
+        let len = u16::from_be_bytes([flight[3], flight[4]]) as usize;
+        let end = 5usize.saturating_add(len).min(flight.len());
+        return Ok(flight[5..end].to_vec());
     }
-
-    Err(TransportError::UnnegotiableTlsFingerprint(
-        fingerprint.to_owned(),
+    Err(TransportError::TlsConfig(
+        "could not capture a ClientHello from the TLS config".to_owned(),
     ))
-}
-
-/// Builds the client config for a handshake that sends rustls' own
-/// ClientHello, on the *ring* provider plain TLS has always used. Keeping this
-/// branch on *ring* is what makes "no shaping" reproduce the pre-shaping
-/// ClientHello exactly.
-fn unshaped_client_config(
-    allow_insecure: bool,
-    pinned_peer_cert_sha256: &[[u8; 32]],
-    verify_peer_cert_by_name: &[String],
-    ech: Option<&rustls::client::EchConfig>,
-) -> Result<rustls::ClientConfig, TransportError> {
-    client_config_with_provider(
-        Arc::new(rustls::crypto::ring::default_provider()),
-        allow_insecure,
-        pinned_peer_cert_sha256,
-        verify_peer_cert_by_name,
-        rustls::DEFAULT_VERSIONS,
-        ech,
-    )
-}
-
-/// Builds the client config for a uTLS-shaped handshake.
-///
-/// The provider arrives built because `build_client_config` has already
-/// consulted its cipher suites: whether the fingerprint is negotiable at all is
-/// a question about this very provider, and asking it twice would let the two
-/// answers drift.
-fn shaped_client_config(
-    provider: Arc<crypto::CryptoProvider>,
-    allow_insecure: bool,
-    pinned_peer_cert_sha256: &[[u8; 32]],
-    verify_peer_cert_by_name: &[String],
-    versions: &[&'static rustls::SupportedProtocolVersion],
-    ech: Option<&rustls::client::EchConfig>,
-) -> Result<rustls::ClientConfig, TransportError> {
-    let mut config = client_config_with_provider(
-        provider,
-        allow_insecure,
-        pinned_peer_cert_sha256,
-        verify_peer_cert_by_name,
-        versions,
-        ech,
-    )?;
-    // A resumed handshake sends a second ClientHello carrying pre_shared_key,
-    // which is outside the shape the fingerprint describes.
-    config.resumption = rustls::client::Resumption::disabled();
-
-    Ok(config)
-}
-
-fn client_config_with_provider(
-    provider: Arc<crypto::CryptoProvider>,
-    allow_insecure: bool,
-    pinned_peer_cert_sha256: &[[u8; 32]],
-    verify_peer_cert_by_name: &[String],
-    versions: &[&'static rustls::SupportedProtocolVersion],
-    ech: Option<&rustls::client::EchConfig>,
-) -> Result<rustls::ClientConfig, TransportError> {
-    if allow_insecure
-        && (!pinned_peer_cert_sha256.is_empty() || !verify_peer_cert_by_name.is_empty())
-    {
-        return Err(TransportError::TlsConfig(
-            "allow_insecure cannot be combined with pinnedPeerCertSha256 or verifyPeerCertByName"
-                .to_owned(),
-        ));
-    }
-    if allow_insecure {
-        return insecure_rustls_client_config(provider, versions, ech);
-    }
-    let root_store = rustls::RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-    };
-    if !pinned_peer_cert_sha256.is_empty() || !verify_peer_cert_by_name.is_empty() {
-        return custom_verification_rustls_client_config(
-            provider,
-            root_store,
-            pinned_peer_cert_sha256,
-            verify_peer_cert_by_name,
-            versions,
-            ech,
-        );
-    }
-
-    rustls_client_config(provider, root_store, versions, ech)
-}
-
-fn custom_verification_rustls_client_config(
-    provider: Arc<crypto::CryptoProvider>,
-    system_roots: rustls::RootCertStore,
-    pinned_peer_cert_sha256: &[[u8; 32]],
-    verify_peer_cert_by_name: &[String],
-    versions: &[&'static rustls::SupportedProtocolVersion],
-    ech: Option<&rustls::client::EchConfig>,
-) -> Result<rustls::ClientConfig, TransportError> {
-    let verifier = Arc::new(XrayCertificateVerification {
-        provider: Arc::clone(&provider),
-        system_roots: Arc::new(system_roots),
-        pins: pinned_peer_cert_sha256.to_vec(),
-        verification_names: verify_peer_cert_by_name.to_vec(),
-    });
-    versions_or_ech(
-        rustls::ClientConfig::builder_with_provider(provider),
-        versions,
-        ech,
-    )
-    .map(|builder| {
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(verifier)
-            .with_no_client_auth()
-    })
-}
-
-/// The rustls configuration of a ChromeParrot QUIC client: TLS 1.3 alone on
-/// the shaping provider, which has the X25519MLKEM768 key share the hello
-/// plans, brotli as the only certificate compression it offers, no
-/// resumption and no early data, and `hello` shaping the ClientHello.
-pub(crate) fn chrome_quic_rustls_config(
-    allow_insecure: bool,
-    pinned_peer_cert_sha256: &[[u8; 32]],
-    verify_peer_cert_by_name: &[String],
-    alpn: &[u8],
-    hello: crate::chrome_parrot::ChromeQuicHello,
-) -> Result<rustls::ClientConfig, TransportError> {
-    let mut client_config = client_config_with_provider(
-        Arc::new(shaping_crypto_provider()),
-        allow_insecure,
-        pinned_peer_cert_sha256,
-        verify_peer_cert_by_name,
-        &[&rustls::version::TLS13],
-        None,
-    )?;
-    client_config.alpn_protocols = vec![alpn.to_vec()];
-    client_config.resumption = rustls::client::Resumption::disabled();
-    client_config.enable_early_data = false;
-    crate::chrome_parrot::retain_brotli(&mut client_config.cert_decompressors);
-    client_config.client_hello_customizer = Some(Arc::new(hello));
-    Ok(client_config)
-}
-
-/// The provider every uTLS-shaped handshake runs on.
-///
-/// aws-lc-rs rather than the *ring* an unshaped hello keeps: current profiles
-/// plan post-quantum key shares — X25519MLKEM768 and X25519Kyber768Draft00 —
-/// that *ring* does not implement, and rustls refuses a planned key share whose
-/// group its provider lacks. It is also what REALITY already uses.
-///
-/// The kx group list mirrors `reality_rustls::reality_crypto_provider`: every
-/// key exchange group a fingerprint profile can name, post-quantum ones first.
-fn shaping_crypto_provider() -> crypto::CryptoProvider {
-    let mut provider = crypto::aws_lc_rs::default_provider();
-    provider.kx_groups = vec![
-        crypto::aws_lc_rs::kx_group::X25519KYBER768DRAFT00,
-        crypto::aws_lc_rs::kx_group::X25519MLKEM768,
-        crypto::aws_lc_rs::kx_group::X25519,
-        crypto::aws_lc_rs::kx_group::SECP256R1,
-        crypto::aws_lc_rs::kx_group::SECP384R1,
-    ];
-    provider
-}
-
-fn rustls_client_config(
-    provider: Arc<crypto::CryptoProvider>,
-    root_store: rustls::RootCertStore,
-    versions: &[&'static rustls::SupportedProtocolVersion],
-    ech: Option<&rustls::client::EchConfig>,
-) -> Result<rustls::ClientConfig, TransportError> {
-    versions_or_ech(
-        rustls::ClientConfig::builder_with_provider(provider),
-        versions,
-        ech,
-    )
-    .map(|builder| {
-        builder
-            .with_root_certificates(root_store)
-            .with_no_client_auth()
-    })
-}
-
-fn insecure_rustls_client_config(
-    provider: Arc<crypto::CryptoProvider>,
-    versions: &[&'static rustls::SupportedProtocolVersion],
-    ech: Option<&rustls::client::EchConfig>,
-) -> Result<rustls::ClientConfig, TransportError> {
-    let verifier = Arc::new(NoCertificateVerification {
-        provider: Arc::clone(&provider),
-    });
-    versions_or_ech(
-        rustls::ClientConfig::builder_with_provider(provider),
-        versions,
-        ech,
-    )
-    .map(|builder| {
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(verifier)
-            .with_no_client_auth()
-    })
-}
-
-#[cfg(test)]
-mod http3_tests {
-    use super::*;
-    use rcgen::{
-        BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-        KeyUsagePurpose,
-    };
-
-    fn verification_chain() -> (CertificateDer<'static>, CertificateDer<'static>) {
-        let mut ca_params = CertificateParams::new(Vec::<String>::new())
-            .expect("empty CA subject alt names are valid");
-        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        ca_params.key_usages = vec![
-            KeyUsagePurpose::DigitalSignature,
-            KeyUsagePurpose::KeyCertSign,
-            KeyUsagePurpose::CrlSign,
-        ];
-        let ca_key = KeyPair::generate().expect("generate CA key");
-        let ca_cert = ca_params.self_signed(&ca_key).expect("self-sign CA");
-        let ca_issuer = Issuer::new(ca_params, ca_key);
-
-        let leaf_key = KeyPair::generate().expect("generate leaf key");
-        let mut leaf_params =
-            CertificateParams::new(vec!["server.test".to_owned(), "127.0.0.1".to_owned()])
-                .expect("valid leaf names");
-        leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        let leaf_cert = leaf_params
-            .signed_by(&leaf_key, &ca_issuer)
-            .expect("sign leaf with CA");
-
-        (leaf_cert.der().clone(), ca_cert.der().clone())
-    }
-
-    fn ordinary_root_verifier(
-        ca: &CertificateDer<'static>,
-        names: &[&str],
-    ) -> XrayCertificateVerification {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(ca.clone()).expect("add test root");
-        XrayCertificateVerification {
-            provider: Arc::new(rustls::crypto::ring::default_provider()),
-            system_roots: Arc::new(roots),
-            pins: Vec::new(),
-            verification_names: names.iter().map(|name| (*name).to_owned()).collect(),
-        }
-    }
-
-    fn input(allow_insecure: bool, alpn: &[&str], fingerprint: Option<&str>) -> TlsClientConfig {
-        TlsClientConfig {
-            server_name: "example.com".to_owned(),
-            allow_insecure,
-            pinned_peer_cert_sha256: Vec::new(),
-            verify_peer_cert_by_name: Vec::new(),
-            alpn: alpn.iter().map(|value| (*value).to_owned()).collect(),
-            ech_config_list: None,
-            ech_dialer_proxy: None,
-            fingerprint: fingerprint.map(str::to_owned),
-        }
-    }
-
-    #[test]
-    fn stock_http3_tls_ignores_stream_shape_and_shares_a_semantic_cache() {
-        let connector = TlsConnector::system().expect("system TLS connector");
-        let first = connector
-            .http3_client_config_for(&input(
-                false,
-                &["http/1.1"],
-                Some("unsupported-stream-fingerprint"),
-            ))
-            .expect("H3 ignores stream fingerprint shaping");
-        assert_eq!(first.alpn_protocols, [b"h3".to_vec()]);
-        assert!(first.client_hello_customizer.is_none());
-
-        let equivalent = connector
-            .http3_client_config_for(&input(false, &["h2"], Some("chrome")))
-            .expect("equivalent secure H3 config");
-        assert!(Arc::ptr_eq(&first, &equivalent));
-
-        let cloned_connector = connector.clone();
-        let from_clone = cloned_connector
-            .http3_client_config_for(&input(false, &[], None))
-            .expect("connector clone shares H3 cache");
-        assert!(Arc::ptr_eq(&first, &from_clone));
-
-        let insecure = connector
-            .http3_client_config_for(&input(true, &[], None))
-            .expect("insecure H3 config");
-        assert!(!Arc::ptr_eq(&first, &insecure));
-
-        let mut named = input(false, &[], None);
-        named.verify_peer_cert_by_name = vec!["cert.example".to_owned()];
-        let named_config = connector
-            .http3_client_config_for(&named)
-            .expect("H3 verification-name config");
-        let named_again = connector
-            .http3_client_config_for(&named)
-            .expect("cached H3 verification-name config");
-        assert!(Arc::ptr_eq(&named_config, &named_again));
-        assert!(!Arc::ptr_eq(&first, &named_config));
-    }
-
-    #[test]
-    fn quic_tls_cache_separates_http3_and_doq_application_protocols() {
-        let connector = TlsConnector::system().expect("system TLS connector");
-        let h3 = connector
-            .quic_client_config_for(&input(false, &["ignored"], Some("chrome")), b"h3")
-            .expect("HTTP/3 QUIC config");
-        let doq = connector
-            .quic_client_config_for(&input(false, &["ignored"], Some("chrome")), b"doq")
-            .expect("DoQ QUIC config");
-        let doq_again = connector
-            .quic_client_config_for(&input(false, &[], None), b"doq")
-            .expect("cached DoQ QUIC config");
-
-        assert_eq!(h3.alpn_protocols, [b"h3".to_vec()]);
-        assert_eq!(doq.alpn_protocols, [b"doq".to_vec()]);
-        assert!(!Arc::ptr_eq(&h3, &doq));
-        assert!(Arc::ptr_eq(&doq, &doq_again));
-    }
-
-    #[test]
-    fn ordinary_roots_or_dns_and_ip_verification_names_without_reusing_sni() {
-        let (leaf, ca) = verification_chain();
-        let presented_chain = [ca.clone()];
-        let handshake_name = ServerName::try_from("wrong-sni.test".to_owned()).expect("valid SNI");
-
-        for names in [
-            &["wrong.test", "SERVER.TEST."][..],
-            &["wrong.test", "127.0.0.1"][..],
-        ] {
-            ordinary_root_verifier(&ca, names)
-                .verify_server_cert(
-                    &leaf,
-                    &presented_chain,
-                    &handshake_name,
-                    &[],
-                    UnixTime::now(),
-                )
-                .expect("one matching DNS/IP SAN must satisfy the OR list");
-        }
-
-        assert!(
-            ordinary_root_verifier(&ca, &["wrong-one.test", "wrong-two.test"])
-                .verify_server_cert(
-                    &leaf,
-                    &presented_chain,
-                    &handshake_name,
-                    &[],
-                    UnixTime::now(),
-                )
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn pinned_http3_tls_is_cloned_sanitized_and_requires_tls13() {
-        let mut pinned = unshaped_client_config(false, &[], &[], None).expect("pinned TLS config");
-        pinned.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        let pinned = Arc::new(pinned);
-        let connector = TlsConnector::with_pinned_client_config(Arc::clone(&pinned));
-        let h3 = connector
-            .http3_client_config_for(&input(false, &["ignored"], Some("ignored")))
-            .expect("derive H3 config from pinned roots/verifier");
-        assert!(!Arc::ptr_eq(&pinned, &h3));
-        assert_eq!(h3.alpn_protocols, [b"h3".to_vec()]);
-        assert!(h3.client_hello_customizer.is_none());
-
-        let mut named = input(false, &[], None);
-        named.verify_peer_cert_by_name = vec!["cert.example".to_owned()];
-        assert!(matches!(
-            connector.http3_client_config_for(&named),
-            Err(TransportError::TlsConfig(_))
-        ));
-        let mut pinned_policy = input(false, &[], None);
-        pinned_policy.pinned_peer_cert_sha256 = vec![[0x11; 32]];
-        assert!(matches!(
-            connector.http3_client_config_for(&pinned_policy),
-            Err(TransportError::TlsConfig(_))
-        ));
-
-        let tls12_only = client_config_with_provider(
-            Arc::new(rustls::crypto::ring::default_provider()),
-            false,
-            &[],
-            &[],
-            &[&rustls::version::TLS12],
-            None,
-        )
-        .expect("TLS 1.2-only pinned config");
-        let connector = TlsConnector::with_pinned_client_config(Arc::new(tls12_only));
-        assert!(matches!(
-            connector.http3_client_config_for(&input(false, &[], None)),
-            Err(TransportError::TlsConfig(_))
-        ));
-    }
-
-    /// Cloudflare's published ECHConfigList for cloudflare-ech.com, fetched
-    /// 2026-11-25. The keys rotate; these tests only build the first flight,
-    /// never connect, so rotation cannot break them.
-    const CLOUDFLARE_ECH: &str = "AEX+DQBBlAAgACAeUKbX0efnz7S4ardHYPaRON3+4GB2UJ6iBY4xKZo6fAAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA=";
-
-    fn ech_config(fingerprint: &str, list: &str) -> TlsClientConfig {
-        TlsClientConfig {
-            server_name: "www.cloudflare.com".to_owned(),
-            allow_insecure: false,
-            pinned_peer_cert_sha256: Vec::new(),
-            verify_peer_cert_by_name: Vec::new(),
-            alpn: Vec::new(),
-            ech_config_list: Some(list.to_owned()),
-            ech_dialer_proxy: None,
-            fingerprint: Some(fingerprint.to_owned()),
-        }
-    }
-
-    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-        haystack
-            .windows(needle.len())
-            .any(|window| window == needle)
-    }
-
-    #[test]
-    fn ech_pinned_list_shaped_hello_hides_inner_sni() {
-        let record = plain_tls_client_hello_bytes(&ech_config("chrome", CLOUDFLARE_ECH))
-            .unwrap_or_else(|error| panic!("ECH shaped hello: {error}"));
-        let hello = &record[5..];
-        // The outer SNI is the ECH config's public_name, and the extension
-        // itself (type 0xfe0d) is present; the real (inner) name must not
-        // appear in cleartext anywhere in the first flight. The shaped
-        // profile's GREASE ECH would conflict with managed ECH if it were
-        // not suppressed, so building the hello at all proves the suppression.
-        assert!(contains(hello, b"cloudflare-ech.com"), "outer SNI missing");
-        assert!(
-            contains(hello, &[0xfe, 0x0d]),
-            "ECH extension missing from the outer hello"
-        );
-        assert!(
-            !contains(hello, b"www.cloudflare.com"),
-            "inner SNI leaked in cleartext"
-        );
-    }
-
-    #[test]
-    fn ech_pinned_list_unshaped_hello_hides_inner_sni() {
-        let record = plain_tls_client_hello_bytes(&ech_config("unsafe", CLOUDFLARE_ECH))
-            .unwrap_or_else(|error| panic!("ECH unshaped hello: {error}"));
-        let hello = &record[5..];
-        assert!(contains(hello, b"cloudflare-ech.com"), "outer SNI missing");
-        assert!(
-            !contains(hello, b"www.cloudflare.com"),
-            "inner SNI leaked in cleartext"
-        );
-    }
-
-    #[test]
-    fn ech_dns_url_fails_closed() {
-        let error = plain_tls_client_hello_bytes(&ech_config(
-            "chrome",
-            "cloudflare-ech.com+https://1.1.1.1/dns-query",
-        ))
-        .unwrap_err();
-        assert!(
-            error.to_string().contains("not implemented yet"),
-            "unexpected error: {error}"
-        );
-    }
-
-    #[test]
-    fn ech_rejects_tls12_fingerprint() {
-        let error =
-            plain_tls_client_hello_bytes(&ech_config("android", CLOUDFLARE_ECH)).unwrap_err();
-        assert!(
-            error.to_string().contains("TLS 1.3"),
-            "unexpected error: {error}"
-        );
-    }
 }
