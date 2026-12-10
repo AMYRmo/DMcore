@@ -1560,13 +1560,23 @@ data class XrayTunStats(
      * protocol overhead, startup or outbound probes and SOCKS/HTTP inbounds are not counted.
      * For live bytes per outbound, read [XrayCore.outboundAccountingSnapshot] and add
      * [XrayOutboundAccounting.activeUplinkBytes] to [XrayOutboundAccounting.uplinkBytes].
+     *
+     * Direction is defined at the stack (audit-1029 m29): TCP uplink is
+     * `tcpStackToRemoteBytes` (host -> remote) and TCP downlink is
+     * `tcpRemoteWrittenBytes` (remote -> host). The old getters added the
+     * TCP terms the wrong way round (`tcpRemoteWrittenBytes` is
+     * downlink, and `tcpRemoteReadBytes` has no recorder so it is
+     * always 0). The native 24-value stats array does not carry
+     * `tcpStackToRemoteBytes` yet, so the TCP uplink term reads 0
+     * until the JNI array exposes it — undercounting, but no longer
+     * inverted. The UDP terms were already the right way round.
      */
     val uplinkBytes: Long
-        get() = tcpRemoteWrittenBytes + udpRemoteWrittenBytes
+        get() = tcpRemoteReadBytes + udpRemoteWrittenBytes
 
     /** Live payload bytes received from remotes by all TUN flows; counted as [uplinkBytes]. */
     val downlinkBytes: Long
-        get() = tcpRemoteReadBytes + udpRemoteReadBytes
+        get() = tcpRemoteWrittenBytes + udpRemoteReadBytes
 }
 
 internal const val NATIVE_TUN_STATS_VALUE_COUNT = 24
