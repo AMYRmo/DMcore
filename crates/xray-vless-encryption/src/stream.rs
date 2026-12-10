@@ -19,14 +19,6 @@ use crate::{
 const WRITE_PLAINTEXT: usize = 8192;
 const MAX_CIPHERTEXT: usize = 16640;
 
-#[cfg(test)]
-#[path = "tests.rs"]
-mod tests;
-
-#[cfg(feature = "fuzzing")]
-#[path = "fuzzing.rs"]
-pub mod fuzzing;
-
 /// Bounded, cancellation-safe encrypted records. Buffered plaintext and
 /// session material are wiped on drop. Vision alone may explicitly transition
 /// each direction to the carrier, retaining random-mode TLS header masking.
@@ -591,5 +583,145 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for EncryptedStream<S> {
             }
             Err(error) => this.fail(error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn pattern(n: usize) -> Vec<u8> {
+        (0..n)
+            .map(|i| (i.wrapping_mul(197).wrapping_add(131)) as u8)
+            .collect()
+    }
+
+    fn pair(
+        capacity: usize,
+        random: bool,
+        suite: CipherSuite,
+    ) -> (
+        EncryptedStream<tokio::io::DuplexStream>,
+        EncryptedStream<tokio::io::DuplexStream>,
+    ) {
+        let (left, right) = tokio::io::duplex(capacity);
+        let key = [0x56; 96];
+        let make = |inner, client| {
+            let (send, receive, iv1, iv2) = if client {
+                (b"client", b"server", [1; 16], [2; 16])
+            } else {
+                (b"server", b"client", [2; 16], [1; 16])
+            };
+            EncryptedStream::new(
+                inner,
+                Zeroizing::new(key),
+                Aead::new(send, &key, suite).unwrap(),
+                Some(Aead::new(receive, &key, suite).unwrap()),
+                random.then(|| (HeaderMask::new(&key, &iv1), HeaderMask::new(&key, &iv2))),
+                0,
+            )
+        };
+        (make(left, true), make(right, false))
+    }
+
+    #[tokio::test]
+    async fn records_survive_fragmentation_backpressure_and_half_close() {
+        for random in [false, true] {
+            for suite in [CipherSuite::Aes256Gcm, CipherSuite::ChaCha20Poly1305] {
+                let (mut left, mut right) = pair(7, random, suite);
+                let payload = pattern(20003);
+                let client = async {
+                    left.write_all(&payload).await.unwrap();
+                    left.shutdown().await.unwrap();
+                    let mut echo = Vec::new();
+                    left.read_to_end(&mut echo).await.unwrap();
+                    assert_eq!(echo, b"received");
+                    assert!(left.write_all(b"after close").await.is_err());
+                };
+                let server = async {
+                    let mut received = Vec::new();
+                    right.read_to_end(&mut received).await.unwrap();
+                    assert_eq!(received, payload);
+                    right.write_all(b"received").await.unwrap();
+                    right.shutdown().await.unwrap();
+                };
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(client, server);
+                })
+                .await
+                .unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn simultaneous_bidirectional_backpressure_does_not_deadlock() {
+        let (left, right) = pair(1, true, CipherSuite::Aes256Gcm);
+        let exchange = |stream| async move {
+            let (mut read, mut write) = tokio::io::split(stream);
+            let sender = async {
+                write.write_all(&pattern(17000)).await.unwrap();
+                write.shutdown().await.unwrap();
+            };
+            let receiver = async {
+                let mut data = Vec::new();
+                read.read_to_end(&mut data).await.unwrap();
+                assert_eq!(data, pattern(17000));
+            };
+            tokio::join!(sender, receiver);
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(exchange(left), exchange(right));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn nonce_wrap_rekeys_both_directions_after_authenticated_record() {
+        let (mut left, mut right) = pair(4096, true, CipherSuite::Aes256Gcm);
+        left.write_aead.nonce = MAX_NONCE;
+        right.read_aead.as_mut().unwrap().nonce = MAX_NONCE;
+        for data in [b"wrap".as_slice(), b"new key"] {
+            left.write_all(data).await.unwrap();
+            left.flush().await.unwrap();
+            let mut received = vec![0; data.len()];
+            right.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, data);
+        }
+        assert_eq!(left.write_aead.nonce[11], 1);
+        assert_eq!(right.read_aead.as_ref().unwrap().nonce[11], 1);
+    }
+
+    #[tokio::test]
+    async fn malformed_records_poison_stream_and_never_expose_plaintext() {
+        let (wire, mut peer) = tokio::io::duplex(4096);
+        let key = [9; 96];
+        let mut stream = EncryptedStream::new(
+            wire,
+            Zeroizing::new(key),
+            Aead::new(b"send", &key, CipherSuite::Aes256Gcm).unwrap(),
+            Some(Aead::new(b"recv", &key, CipherSuite::Aes256Gcm).unwrap()),
+            None,
+            0,
+        );
+        let mut header = [23, 3, 3, 0, 20];
+        let mut body = b"data".to_vec();
+        Aead::new(b"recv", &key, CipherSuite::Aes256Gcm)
+            .unwrap()
+            .seal(&mut body, &header)
+            .unwrap();
+        // Tamper with the ciphertext: authentication must fail and the
+        // stream must fail closed without exposing any plaintext.
+        body[19] ^= 1;
+        let mut data = header.to_vec();
+        data.extend_from_slice(&body);
+        peer.write_all(&data).await.unwrap();
+        let mut out = Vec::new();
+        assert!(stream.read_to_end(&mut out).await.is_err());
+        assert!(out.is_empty());
+        assert!(stream.write_all(b"after failure").await.is_err());
     }
 }
