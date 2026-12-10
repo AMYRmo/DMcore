@@ -1,0 +1,28 @@
+[package]
+name = "xray-aether"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# Deliberately NOT license.workspace (MPL-2.0): this crate drives the vendored
+# Aether crate (vendor/aether, AGPL-3.0-only), so anything built on it is
+# AGPL-3.0. See src/lib.rs.
+license = "AGPL-3.0-only"
+repository.workspace = true
+publish.workspace = true
+description = "In-process WARP/MASQUE driver: thin wrapper over the vendored Aether v2.4.0 crate"
+
+[dependencies]
+# The Aether crate, vendored at vendor/aether (tag v2.4.0, commit d58f9d56).
+# Its quiche/octets path deps are rewritten to vendor/aether-quiche.
+aether = { path = "../../vendor/aether", default-features = false }
+libc.workspace = true
+# `log` is not a workspace dependency; resolve it from crates.io like the
+# Aether crate does (the merged Cargo.lock pins 0.4.34).
+log = "0.4"
+serde.workspace = true
+serde_json.workspace = true
+
+[features]
+default = []
+# Same flag as the upstream Android build (`--features tor`): Arti 0.46.
+tor = ["aether/tor"]
