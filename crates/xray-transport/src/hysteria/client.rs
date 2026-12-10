@@ -16,9 +16,10 @@ use tokio::time::timeout;
 use zeroize::Zeroizing;
 
 use crate::quic_congestion::ControllerSwitch;
-use crate::stream::{
+use crate::quic::H3QuicConfig;
+use crate::quic_carrier::{
     configure_quic_datagram_socket, connect_quic_transport_with_datagrams, H3ConnectConfig,
-    H3Error, H3QuicConfig, QuicSendWindow, QUIC_INITIAL_SEND_WINDOW,
+    H3Error, QuicSendWindow, QUIC_INITIAL_SEND_WINDOW,
 };
 use crate::{TlsClientConfig, TlsConnector, TransportError};
 
