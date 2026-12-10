@@ -58,7 +58,6 @@ impl TunDns {
                 }
             }
         };
-        let _ = bootstrap_resolver();
         let runtime = Arc::new(DnsOutboundRuntime::new(
             resolver,
             fake_dns,
