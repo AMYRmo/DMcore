@@ -18,11 +18,11 @@ mod transport_tests {
     use tokio::net::TcpListener;
     use tokio_rustls::TlsAcceptor;
     use xray_routing::{Network, Target, TargetAddr};
-    use xray_transport::stream::TransportLayer;
     use xray_transport::{
         BoxedTransportStream, ConnectorConfig, HappyEyeballsConfig, RealityClientConfig,
         RealityTlsEngine, ResolvedTcpConnector, SocketHandle, SocketProtector, TcpConnector,
-        TlsClientConfig, TlsConnector, TransportConnector, TransportDialer, TransportError,
+        TlsConnector, TransportConnector, TransportDialer, TransportError,
+        TransportLayer,
     };
 
     #[test]
