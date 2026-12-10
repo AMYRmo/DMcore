@@ -19,8 +19,9 @@
 //! HTTP/3 unless `tlsSettings.alpn` names `h2` and not `h3` (then HTTP/2).
 //! H3: TLS ALPN `h3` alone, fingerprint not used, QUIC starts 1350-byte
 //! packets, refuses incoming streams, 30 s idle timeout, 10 s keepalive,
-//! `xmux.hKeepAlivePeriod` overrides; congestion `brutal` runs BBR with
-//! `bbrProfile`, `force-brutal` runs Brutal. H2: TCP+TLS as raw transport,
+//! `xmux.hKeepAlivePeriod` overrides; congestion `brutal` runs Xray's BBR
+//! with `bbrProfile`, `force-brutal` runs Brutal (installed post-handshake
+//! through a controller switch). H2: TCP+TLS as raw transport,
 //! server must negotiate `h2`, SETTINGS 65536 header table, no push, 6 MiB
 //! stream window, 256 KiB header list, connection window 15 MiB, stream
 //! window reopened in 1 MiB steps; request after the server's first SETTINGS
@@ -56,11 +57,11 @@
 //! masked-QUIC carrier for H3 belongs to the dialer wave. `realm` on H3 is
 //! implemented (the introduced socket is handed to Quinn). A network change
 //! closes the tunnel instead of rebinding it (the old `move_udp_carrier`
-//! rebind); the dialer wave owns the rebind. Quinn issues its own
-//! connection IDs: the 4-byte (MASQUE) and 20-byte (WARP) lengths are
-//! recorded on `H3QuicConfig` but not applied. User-Agent presets are
-//! hardcoded here: the old `stream::masquerade` helpers are gone with the
-//! old tree.
+//! rebind); the dialer wave owns the rebind. The 4-byte (MASQUE) and
+//! 20-byte (WARP) connection-ID lengths are applied to the endpoint
+//! through `QuicConfig` when the config does not name one. User-Agent
+//! presets resolve through the `masquerade` anchor, so they track the
+//! same browser versions the rest of the stack claims.
 
 use std::future::poll_fn;
 use std::io;
@@ -105,16 +106,6 @@ pub const DEFAULT_PATH: &str = "/.well-known/masque/ip/*/*/";
 const QUIC_GO_USER_AGENT: &str = "quic-go HTTP/3";
 /// Xray's `http2DefaultUserAgent`, its HTTP/2 client's `golang` default.
 const GO_HTTP2_USER_AGENT: &str = "Go-http-client/2.0";
-
-/// The User-Agent presets, as the deleted `stream::masquerade` helpers
-/// anchored them. Only the browser family and version shape matter to a
-/// proxy; these are current releases at the time of writing.
-const CHROME_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
-const FIREFOX_USER_AGENT: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:144.0) Gecko/20100101 Firefox/144.0";
-const SAFARI_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
-const EDGE_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36 Edg/141.0.0.0";
-const CURL_USER_AGENT: &str = "curl/8.11.1";
 
 /// What `masqueSettings` asks of the request. Its `Debug` leaves the header
 /// values out, Authorization among them.
@@ -190,7 +181,9 @@ enum UserAgent {
 
 /// Xray's `setUserAgent`: absent means `chrome`; `chrome`, `firefox`,
 /// `safari`, `edge` and `curl` are presets; `golang` leaves the library's
-/// default and empty sends none.
+/// default and empty sends none. Presets resolve through the
+/// `masquerade` anchor, so they track the same browser versions the rest
+/// of the stack claims instead of freezing at write time.
 fn user_agent(headers: &[(String, Zeroizing<String>)]) -> UserAgent {
     let configured = headers
         .iter()
@@ -198,11 +191,11 @@ fn user_agent(headers: &[(String, Zeroizing<String>)]) -> UserAgent {
         .map(|(_, value)| value.as_str());
     match configured.unwrap_or("chrome") {
         "" => UserAgent::Omitted,
-        "chrome" => UserAgent::Value(CHROME_USER_AGENT.to_owned()),
-        "firefox" => UserAgent::Value(FIREFOX_USER_AGENT.to_owned()),
-        "safari" => UserAgent::Value(SAFARI_USER_AGENT.to_owned()),
-        "edge" => UserAgent::Value(EDGE_USER_AGENT.to_owned()),
-        "curl" => UserAgent::Value(CURL_USER_AGENT.to_owned()),
+        "chrome" => UserAgent::Value(crate::masquerade::anchored_chrome_user_agent()),
+        "firefox" => UserAgent::Value(crate::masquerade::anchored_firefox_user_agent()),
+        "safari" => UserAgent::Value(crate::masquerade::anchored_safari_user_agent()),
+        "edge" => UserAgent::Value(crate::masquerade::anchored_edge_user_agent()),
+        "curl" => UserAgent::Value(crate::masquerade::anchored_curl_user_agent()),
         "golang" => UserAgent::LibraryDefault,
         other => UserAgent::Value(other.to_owned()),
     }
@@ -2915,7 +2908,7 @@ impl std::fmt::Debug for MasqueH3Config {
 /// Opens a tunnel. The caller bounds the whole establishment with Xray's
 /// ten-second deadline; dropping the future closes what it opened.
 pub async fn dial_h3(
-    config: MasqueH3Config,
+    mut config: MasqueH3Config,
     tls: &TlsConnector,
 ) -> Result<MasqueTunnel, MasqueError> {
     // The hop carrier and the UDP masks on H3 live in the dialer wave's
@@ -2936,6 +2929,17 @@ pub async fn dial_h3(
             "MASQUE over HTTP/3 does not support UDP masks in this build".to_owned(),
         ));
     }
+    // The connection-ID length MASQUE/WARP expect when the config does
+    // not name one: 4 bytes for MASQUE, 20 for WARP. It reaches the
+    // endpoint through `QuicConfig` instead of being recorded and
+    // dropped, as it was before.
+    if config.quic.connection_id_len.is_none() {
+        config.quic.connection_id_len = Some(if config.warp.is_some() {
+            20
+        } else {
+            QUIC_CONNECTION_ID_LEN
+        });
+    }
     let warp = config.warp.as_ref();
     let rustls_config = match warp {
         Some(warp) => warp
@@ -2948,7 +2952,7 @@ pub async fn dial_h3(
         .quic
         .to_quic_config(&config.tls.server_name, b"h3")
         .map_err(|error| MasqueError::Dial(error.to_string()))?;
-    let client_config = crate::quic::quinn_client_config_with_datagrams(
+    let (client_config, switch) = crate::quic::quinn_client_config_with_datagrams_switched(
         rustls_config,
         &quic,
         (
@@ -2972,7 +2976,7 @@ pub async fn dial_h3(
             .into_std()
             .map_err(|error| MasqueError::Dial(error.to_string()))?;
         let mut endpoint = quinn::Endpoint::new(
-            quinn::EndpointConfig::default(),
+            crate::quic::endpoint_config_for(&quic),
             None,
             socket,
             Arc::new(quinn::TokioRuntime),
@@ -2991,6 +2995,7 @@ pub async fn dial_h3(
             &config.tls.server_name,
             client_config,
             config.socket_protector.as_deref(),
+            &quic,
         )
         .await
         .map_err(dial_error)?;
@@ -2999,6 +3004,16 @@ pub async fn dial_h3(
             quic_conn.inner().clone(),
         )
     };
+    // The handshake is complete: install the congestion controller the
+    // flat config could not express up front (Brutal at its fixed rate,
+    // or Xray's BBR profile for `brutal`/profiled BBR), instead of
+    // silently running quinn BBR. No switch means the built-in
+    // controller already is the configured one.
+    if let (Some(switch), Some(installed)) =
+        (&switch, config.quic.installed_controller(None))
+    {
+        switch.install(installed);
+    }
     let close = |connection: &quinn::Connection| {
         connection.close(quinn::VarInt::from_u32(0x100), b"");
     };
