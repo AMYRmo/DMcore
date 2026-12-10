@@ -516,6 +516,13 @@ Java_org_xrayrust_mobile_XrayCore_nativeFfiCapabilities(JNIEnv *, jclass) {
   return static_cast<jlong>(xray_ffi_capabilities());
 }
 
+// ABI 1.19: the forward-compatible capability query for bits >= 32
+// (AETHER). Same value as xray_ffi_capabilities() today.
+extern "C" JNIEXPORT jlong JNICALL
+Java_org_xrayrust_mobile_XrayCore_nativeFfiCapabilitiesEx(JNIEnv *, jclass) {
+  return static_cast<jlong>(xray_ffi_capabilities_ex());
+}
+
 // These byte owners contain profile credentials. Wipe before deallocation on
 // both return and exception paths; JVM strings/arrays are owned by the caller.
 namespace {
@@ -1669,24 +1676,37 @@ jstring aether_snapshot_json(
     JNIEnv *env,
     const AetherJsonFunction &snapshot,
     const char *invalid_length_message) {
-  size_t required = 0;
-  XrayError *error = nullptr;
-  XrayStatus status = snapshot(nullptr, 0, &required, &error);
-  if (!check_status(env, status, error)) {
-    return nullptr;
-  }
+  // The size query and the fetch are two calls: if the job flips
+  // running -> done between them, the done JSON is larger than the
+  // queried size and the fetch returns BufferTooSmall. That is the poll
+  // that observes completion, so retry the size-query+fetch once
+  // instead of failing the poll (the Kotlin poll loop treats any poll
+  // failure as terminal and would tear down a healthy session).
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    size_t required = 0;
+    XrayError *error = nullptr;
+    XrayStatus status = snapshot(nullptr, 0, &required, &error);
+    if (!check_status(env, status, error)) {
+      return nullptr;
+    }
 
-  std::vector<char> buffer(required + 1, '\0');
-  size_t written = 0;
-  status = snapshot(buffer.data(), buffer.size(), &written, &error);
-  if (!check_status(env, status, error)) {
-    return nullptr;
+    std::vector<char> buffer(required + 1, '\0');
+    size_t written = 0;
+    status = snapshot(buffer.data(), buffer.size(), &written, &error);
+    if (status == XRAY_STATUS_BUFFER_TOO_SMALL && attempt == 0) {
+      xray_error_free(error);
+      continue;
+    }
+    if (!check_status(env, status, error)) {
+      return nullptr;
+    }
+    if (written > required) {
+      throw_illegal_argument(env, invalid_length_message);
+      return nullptr;
+    }
+    return utf8_to_jstring(env, std::string_view(buffer.data(), written));
   }
-  if (written > required) {
-    throw_illegal_argument(env, invalid_length_message);
-    return nullptr;
-  }
-  return utf8_to_jstring(env, std::string_view(buffer.data(), written));
+  return nullptr;
 }
 
 using AetherJobStartFunction =
