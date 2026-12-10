@@ -2399,6 +2399,15 @@ pub struct TlsSettings {
     pub alpn: Vec<String>,
     pub ech_config_list: Option<String>,
     pub ech_dialer_proxy: Option<String>,
+    /// `tlsSettings.enableSessionResumption`, verbatim. `None` means the
+    /// field was absent (transport default); `Some(false)` must disable
+    /// session resumption even on the unshaped path, and `Some(true)` on
+    /// a fingerprinted (shaped) member is honoured only if the transport
+    /// can resume without breaking the fingerprint shape. The transport
+    /// half — carrying this into `TlsClientConfig` and honouring it in
+    /// `tls.rs` — is still open (audit-1029 m1); this field is the
+    /// parser/model side of that plumbing.
+    pub enable_session_resumption: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
