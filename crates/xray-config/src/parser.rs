@@ -39,11 +39,11 @@ use crate::{
     HttpUpgradeSettings, HysteriaOutboundSettings, HysteriaSettings, InboundConfig,
     InboundProtocol, InboundSniffingConfig, IpCidr, KcpHeader, KcpMask, KcpSettings,
     LoopbackOutboundSettings, MasqueOutboundSettings, MasqueSettings, MasqueWarpSettings,
-    MuxSettings, MuxUdp443, Network, ObservatoryConfig, OutboundConfig,
+    MuxSettings, MuxUdp443, Network, NoiseSegment, ObservatoryConfig, OutboundConfig,
     OutboundProxySettings, OutboundSettings, PolicyConfig, PolicyLevelConfig, PolicySystemConfig,
     ProxyProtocolVersion, QuicBbrProfile, QuicCongestion, QuicIntervalRange, QuicParamsSettings,
     QuicUdpHopSettings, RealitySettings, RealityShortId, RealmIpMode, RealmMask, RealmPortMapping,
-    RealmScheme, RealmStunServer, RoutingBalancer, RoutingBalancerStrategy, RoutingConfig,
+    RealmScheme, RealmStunServer, RoutingAttributes, RoutingBalancer, RoutingBalancerStrategy, RoutingConfig,
     RoutingDomainStrategy, RoutingLeastLoadCost, RoutingLeastLoadSettings, RoutingOrigin,
     RoutingPortRange, RoutingRule, RoutingRuleTarget, RoutingUsers, SalamanderMask,
     Shadowsocks2022OutboundSettings, SniffingDestination, SocketOptions, SocksInboundSettings,
@@ -652,8 +652,6 @@ impl Parser<'_> {
         let sniffing = inbound
             .get("sniffing")
             .map(|sniffing| self.parse_inbound_sniffing(sniffing, &path))
-            .transpose()
-            .ok()
             .flatten();
         let user_level = self.parse_inbound_user_level(&inbound, index);
         let allow_unauthenticated_lan = self.parse_allow_unauthenticated_lan(&inbound, &path);
@@ -1303,9 +1301,9 @@ impl Parser<'_> {
         let (block_delay, log_level) = self.parse_freedom_block_options(&rule, path, action);
         Some(FreedomFinalRule {
             action,
-            networks,
-            port_ranges,
-            ip_matchers,
+            networks: networks?,
+            port_ranges: port_ranges?,
+            ip_matchers: ip_matchers?,
             block_delay,
             log_level,
         })
@@ -1886,8 +1884,6 @@ impl Parser<'_> {
                 let sniffing = reverse
                     .get("sniffing")
                     .map(|sniffing| self.parse_sniffing(sniffing, &format!("{reverse_path}.sniffing")))
-                    .transpose()
-                    .ok()
                     .flatten();
                 Some(VlessReverseSettings {
                     tag,
@@ -3299,7 +3295,7 @@ impl Parser<'_> {
         let reality = Value::Object(reality.clone());
         // REALITY has no dedicated surface table: its fields are the Go
         // RealityConfig fields, checked inline.
-        for key in reality.keys() {
+        for key in reality.as_object().into_iter().flat_map(|object| object.keys()) {
             if ![
                 "serverName", "fingerprint", "publicKey", "shortId", "spiderX", "mldsa65Verify",
             ]
@@ -4542,7 +4538,7 @@ impl Parser<'_> {
             match kind_of(&mask).as_deref() {
                 Some("filter") => {
                     self.validate_filter_mask(
-                        mask.get("settings"),
+                        mask.get("settings").unwrap_or(&Value::Null),
                         &format!("{mask_path}.settings"),
                     );
                 }
@@ -4735,7 +4731,7 @@ impl Parser<'_> {
             }
             if let Some(text) = value.as_str() {
                 self.validate_ip_rule_list(text, settings_path);
-            } else if let Some(Value::Array(_)) = value.as_array() {
+            } else if value.as_array().is_some() {
                 // Array form is accepted the same way.
             }
         }
@@ -5494,7 +5490,7 @@ impl Parser<'_> {
         }
         let gecko_packet_size = match settings.get("packetSize") {
             None | Some(Value::Null) => None,
-            Some(value) => match parse_fragment_range_value(value) {
+            Some(value) => match parse_fragment_range_value(Some(value)) {
                 Some(range) if range.to > 0 => {
                     if range.from < 1 || range.from > range.to || range.to > 2048 {
                         self.error(
@@ -5887,7 +5883,7 @@ impl Parser<'_> {
         let tls = match settings.get("tlsConfig") {
             None | Some(Value::Null) => Some(None),
             Some(value) if value.is_object() => {
-                Some(Some(self.parse_tls_settings(value, &tls_path)))
+                self.parse_tls_settings(value, &tls_path).map(Some)
             }
             Some(_) => {
                 self.error(&tls_path, "realm tlsConfig must be an object or null");
@@ -6489,12 +6485,12 @@ impl Parser<'_> {
 /// A sudoku `customTable` is 8 characters of 2 x, 2 p and 4 v.
 fn parse_fragment_ranges(value: Option<&Value>) -> Vec<crate::FragmentRange> {
     match value {
-        Some(Value::String(text)) => parse_fragment_range_value(&Value::String(text.clone()))
+        Some(Value::String(text)) => parse_fragment_range_value(Some(&Value::String(text.clone())))
             .map(|range| vec![range])
             .unwrap_or_default(),
         Some(Value::Array(values)) => values
             .iter()
-            .filter_map(parse_fragment_range_value)
+            .filter_map(|value| parse_fragment_range_value(Some(value)))
             .collect(),
         Some(Value::Number(_)) => parse_fragment_range_value(value)
             .map(|range| vec![range])
