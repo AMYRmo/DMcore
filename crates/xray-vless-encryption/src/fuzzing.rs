@@ -1,14 +1,25 @@
 //! In-memory fuzz drivers. Only compiled with the explicit `fuzzing` feature;
 //! the production API cannot construct a stream with caller-selected secrets.
-use std::{cell::RefCell, io::Cursor, rc::Rc};
+//!
+//! Ported from the reference implementation: `records` exercises raw framing,
+//! authenticated records, masking, padding, rekey, fragmentation and output
+//! integrity; `handshake` drives the real client handshake against a
+//! generated server reply, including authenticated malformed peer
+//! keys/tickets/padding.
+
+use std::{cell::RefCell, io, io::Cursor, pin::Pin, rc::Rc, task::{Context, Poll}};
 
 use aws_lc_rs::kem::{EncapsulationKey, ML_KEM_768};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::Zeroizing;
 
-use super::*;
-use crate::{CipherSuite, Encryption, XorMode};
+use crate::{
+    crypto::{Aead, HeaderMask, MAX_NONCE},
+    stream::EncryptedStream,
+    CipherSuite, Encryption, XorMode,
+};
 
 type Reply = Box<dyn FnOnce(&[u8]) -> Vec<u8>>;
 
