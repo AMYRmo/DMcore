@@ -6,6 +6,7 @@ use base64::{
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
     Engine,
 };
+
 pub(super) fn import(text: &str, dns: &[String]) -> Result<ImportedProfile, ImportError> {
     let text = text.trim();
     if text.chars().any(|c| c.is_whitespace() || c.is_control()) {
