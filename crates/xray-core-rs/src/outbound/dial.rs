@@ -110,6 +110,7 @@ pub fn tls_client_config(tls: &TlsSettings, server_hint: &str) -> TlsClientConfi
         fingerprint: tls.fingerprint.clone(),
         ech_config_list: tls.ech_config_list.clone(),
         ech_dialer_proxy: tls.ech_dialer_proxy.clone(),
+        enable_session_resumption: tls.enable_session_resumption,
     }
 }
 
