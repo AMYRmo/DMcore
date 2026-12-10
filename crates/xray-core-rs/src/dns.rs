@@ -15,14 +15,25 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use xray_config::{
-    DnsConfig, DnsHostTarget, DnsQueryStrategy, DnsServerConfig, DomainHostIndex,
-};
+use xray_config::{DnsConfig, DnsHostTarget, DnsServerConfig, DomainHostIndex};
 use xray_routing::TargetAddr;
 use xray_transport::{
-    CachingDnsResolver, ConfiguredDnsResolver, DnsLookup, DnsResolver, NameServer,
-    SystemDnsResolver, TransportError,
+    CachingDnsResolver, ConfiguredDnsResolver, DnsLookup, DnsQueryStrategy, DnsResolver,
+    NameServer, SystemDnsResolver, TransportError,
 };
+
+/// The config and transport crates each define a `DnsQueryStrategy`
+/// with the same three variants; the transport one is canonical for the
+/// resolver trait, so convert at this boundary.
+fn transport_query_strategy(
+    strategy: xray_config::DnsQueryStrategy,
+) -> xray_transport::DnsQueryStrategy {
+    match strategy {
+        xray_config::DnsQueryStrategy::UseIp => xray_transport::DnsQueryStrategy::UseIp,
+        xray_config::DnsQueryStrategy::UseIpv4 => xray_transport::DnsQueryStrategy::UseIpv4,
+        xray_config::DnsQueryStrategy::UseIpv6 => xray_transport::DnsQueryStrategy::UseIpv6,
+    }
+}
 
 /// The resolver the core uses for outbound server names: hosts table,
 /// then the configured DNS servers, then the system resolver.
@@ -46,7 +57,7 @@ impl CoreDnsResolver {
             .filter_map(name_server_of)
             .collect::<Vec<_>>();
         let configured = ConfiguredDnsResolver::new(dns.hosts.clone(), servers, Arc::clone(&system))
-            .with_query_strategy(dns.query_strategy.clone())
+            .with_query_strategy(transport_query_strategy(dns.query_strategy))
             .with_name_server_fallback_policy(dns.disable_fallback, dns.disable_fallback_if_match)
             .with_parallel_query(dns.enable_parallel_query);
         let configured = if dns.disable_cache {
