@@ -48,6 +48,7 @@ enum class XrayFfiCapability(val mask: Long) {
     TunMtu(1L shl 29),
     VlessProfileImport(1L shl 30),
     Autoselect(1L shl 31),
+    Aether(1L shl 32),
 }
 
 /** Concurrent flows per Hysteria outbound; all inbounds share one bounded session. */
@@ -712,6 +713,267 @@ class XrayCore private constructor(handle: Long) : Closeable {
 
         @JvmStatic
         private external fun nativeNew(): Long
+
+        // --- Aether (ABI 1.19): the vendored WARP/MASQUE core, driven
+        // in-process through the xray_aether_* FFI. Static: the Aether
+        // job registry is global, not tied to one XrayCore handle, so
+        // these take no core handle. A job is a u64 id: start it, poll
+        // it for {"state":"running"} or {"state":"done","result":{...}},
+        // cancel it to stop it, free it when done. The inner "result"
+        // is the job's own ok/error reply — read its "ok" field, a
+        // failed scan or registration is reported there, not as an
+        // exception. core_start takes a JSON array of CLI-arg strings,
+        // the exact CLI the app already builds (AetherArgs).
+        private fun requireAether() {
+            val info = ffiInfo()
+            check(info.version.minor >= 19) {
+                "in-process Aether requires xray FFI ABI minor 19, got ${info.version.minor}"
+            }
+            check(info.supports(XrayFfiCapability.Aether)) {
+                "required xray FFI capability is unavailable: Aether"
+            }
+        }
+
+        /** True when this library ships the in-process Aether core (ABI 1.19). */
+        @JvmStatic
+        fun aetherAvailable(): Boolean {
+            val info = ffiInfo()
+            return info.version.minor >= 19 && info.supports(XrayFfiCapability.Aether)
+        }
+
+        /** The vendored Aether release behind this ABI as JSON. Requires ABI 1.19. */
+        @JvmStatic
+        fun aetherVersion(): String {
+            requireAether()
+            return nativeAetherVersion()
+        }
+
+        /**
+         * Starts the whole Aether pipeline from [argumentsJson], a JSON array of CLI-arg
+         * strings, and returns the job id. One session at a time; starting a second
+         * fails with [XrayCoreException]. Requires ABI 1.19.
+         */
+        @JvmStatic
+        fun aetherCoreStart(argumentsJson: String): Long {
+            requireAether()
+            return nativeAetherCoreStart(argumentsJson)
+        }
+
+        /** Polls an Aether job once, as JSON. Requires ABI 1.19. */
+        @JvmStatic
+        fun aetherJobPoll(jobId: Long): String {
+            requireAether()
+            return nativeAetherJobPoll(jobId)
+        }
+
+        /** Asks a running Aether job to stop; its poll then reports {"state":"stopped"}. Requires ABI 1.19. */
+        @JvmStatic
+        fun aetherJobCancel(jobId: Long) {
+            requireAether()
+            nativeAetherJobCancel(jobId)
+        }
+
+        /** Frees an Aether job's registry slot (cancelling it first). Requires ABI 1.19. */
+        @JvmStatic
+        fun aetherJobFree(jobId: Long) {
+            requireAether()
+            nativeAetherJobFree(jobId)
+        }
+
+        /**
+         * Opens (provisioning if needed) the identity at payload["path"] as a job;
+         * the done result carries {"identity": <id>, "summary": {...}}.
+         * Payload JSON: {"path", "transport"? ("masque"|"wireguard"), "model"?, "locale"?, "team"?}.
+         * Requires ABI 1.19.
+         */
+        @JvmStatic
+        fun aetherIdentityOpen(payloadJson: String): Long {
+            requireAether()
+            return nativeAetherIdentityOpen(payloadJson)
+        }
+
+        /** The summary of a live identity handle as JSON. Requires ABI 1.19. */
+        @JvmStatic
+        fun aetherIdentitySummary(identityId: Long): String {
+            requireAether()
+            return nativeAetherIdentitySummary(identityId)
+        }
+
+        /** Frees an identity handle. Requires ABI 1.19. */
+        @JvmStatic
+        fun aetherIdentityFree(identityId: Long) {
+            requireAether()
+            nativeAetherIdentityFree(identityId)
+        }
+
+        /**
+         * Starts an endpoint scan as a job; the done result carries {"endpoint": "ip:port"}.
+         * Payload JSON: {"transport"?, "mode"?, "ip"?, "profile"?, "ports"?, "excluded"?, "ech"?}.
+         * Requires ABI 1.19.
+         */
+        @JvmStatic
+        fun aetherScanStart(identityId: Long, payloadJson: String): Long {
+            requireAether()
+            return nativeAetherScanStart(identityId, payloadJson)
+        }
+
+        /**
+         * Starts a single-endpoint verification as a job; the done result carries {"reachable": bool}.
+         * Payload JSON: {"peer", "transport"?, "socks"?, "http"?, "profile"?, "keepalive"?, "ech"?}.
+         * Requires ABI 1.19.
+         */
+        @JvmStatic
+        fun aetherVerifyStart(identityId: Long, payloadJson: String): Long {
+            requireAether()
+            return nativeAetherVerifyStart(identityId, payloadJson)
+        }
+
+        /**
+         * Opens one tunnel to a pinned peer as a job; the done result carries
+         * {"state": "closed"} or {"state": "stopped"}. Same payload shape as [aetherVerifyStart].
+         * Requires ABI 1.19.
+         */
+        @JvmStatic
+        fun aetherTunnelStart(identityId: Long, payloadJson: String): Long {
+            requireAether()
+            return nativeAetherTunnelStart(identityId, payloadJson)
+        }
+
+        /**
+         * Starts a --register run as a job; the job exits when every requested identity is saved.
+         * The caller must still verify the identity files. Payload JSON: {"kind"
+         * ("all"|"wg"|"masque"|"gool-classic"|"mim"|"gool"), "files_dir" (required), "upstream"?,
+         * "tor_reverse"?, "psiphon_reverse"?, "api_address"?, "api_sni"?, "api_host"?, "fragment"?,
+         * "fragment_size"?, "fragment_delay"?, "ech"?, "ech_dns"?, "ech_domain"?, "fingerprint"?}.
+         * Requires ABI 1.19.
+         */
+        @JvmStatic
+        fun aetherRegisterStart(payloadJson: String): Long {
+            requireAether()
+            return nativeAetherRegisterStart(payloadJson)
+        }
+
+        // Zero Trust (deferred by the app, but not lost): thin pass-throughs to the FFI.
+
+        /** Starts a Zero Trust email sign-in as a job; the done result carries {"token": "..."}. Requires ABI 1.19. */
+        @JvmStatic
+        fun aetherTeamSignIn(payloadJson: String): Long {
+            requireAether()
+            return nativeAetherTeamSignIn(payloadJson)
+        }
+
+        /** Requests a Zero Trust login code by email as a job. Requires ABI 1.19. */
+        @JvmStatic
+        fun aetherTeamCodeRequest(payloadJson: String): Long {
+            requireAether()
+            return nativeAetherTeamCodeRequest(payloadJson)
+        }
+
+        /** Re-sends the login code for a sign-in session as a job. Requires ABI 1.19. */
+        @JvmStatic
+        fun aetherTeamCodeResend(sessionId: Long): Long {
+            requireAether()
+            return nativeAetherTeamCodeResend(sessionId)
+        }
+
+        /** Submits a Zero Trust login code as a job. Requires ABI 1.19. */
+        @JvmStatic
+        fun aetherTeamCodeSubmit(sessionId: Long, code: String): Long {
+            requireAether()
+            return nativeAetherTeamCodeSubmit(sessionId, code)
+        }
+
+        /** Frees a Zero Trust sign-in session. Requires ABI 1.19. */
+        @JvmStatic
+        fun aetherTeamSessionFree(sessionId: Long) {
+            requireAether()
+            nativeAetherTeamSessionFree(sessionId)
+        }
+
+        /** Stores a Zero Trust token for later use. Requires ABI 1.19. */
+        @JvmStatic
+        fun aetherTeamTokenSet(token: String) {
+            requireAether()
+            nativeAetherTeamTokenSet(token)
+        }
+
+        /** Clears the stored Zero Trust token. Requires ABI 1.19. */
+        @JvmStatic
+        fun aetherTeamTokenClear() {
+            requireAether()
+            nativeAetherTeamTokenClear()
+        }
+
+        /**
+         * Sets a process environment variable for the in-process Aether core. The spawned core
+         * used to get these from its own environment (SSL_CERT_DIR for the Android CA directories,
+         * HOME/TMPDIR); the in-process core reads the app process environment instead, so the app
+         * sets them here before starting a job. Plain libc, independent of the FFI version.
+         */
+        @JvmStatic
+        fun aetherSetEnvironmentVariable(name: String, value: String) {
+            nativeAetherSetEnvironmentVariable(name, value)
+        }
+
+        @JvmStatic
+        private external fun nativeAetherVersion(): String
+
+        @JvmStatic
+        private external fun nativeAetherCoreStart(argumentsJson: String): Long
+
+        @JvmStatic
+        private external fun nativeAetherJobPoll(jobId: Long): String
+
+        @JvmStatic
+        private external fun nativeAetherJobCancel(jobId: Long)
+
+        @JvmStatic
+        private external fun nativeAetherJobFree(jobId: Long)
+
+        @JvmStatic
+        private external fun nativeAetherIdentityOpen(payloadJson: String): Long
+
+        @JvmStatic
+        private external fun nativeAetherIdentitySummary(identityId: Long): String
+
+        @JvmStatic
+        private external fun nativeAetherIdentityFree(identityId: Long)
+
+        @JvmStatic
+        private external fun nativeAetherScanStart(identityId: Long, payloadJson: String): Long
+
+        @JvmStatic
+        private external fun nativeAetherVerifyStart(identityId: Long, payloadJson: String): Long
+
+        @JvmStatic
+        private external fun nativeAetherTunnelStart(identityId: Long, payloadJson: String): Long
+
+        @JvmStatic
+        private external fun nativeAetherRegisterStart(payloadJson: String): Long
+
+        @JvmStatic
+        private external fun nativeAetherTeamSignIn(payloadJson: String): Long
+
+        @JvmStatic
+        private external fun nativeAetherTeamCodeRequest(payloadJson: String): Long
+
+        @JvmStatic
+        private external fun nativeAetherTeamCodeResend(sessionId: Long): Long
+
+        @JvmStatic
+        private external fun nativeAetherTeamCodeSubmit(sessionId: Long, code: String): Long
+
+        @JvmStatic
+        private external fun nativeAetherTeamSessionFree(sessionId: Long)
+
+        @JvmStatic
+        private external fun nativeAetherTeamTokenSet(token: String)
+
+        @JvmStatic
+        private external fun nativeAetherTeamTokenClear()
+
+        @JvmStatic
+        private external fun nativeAetherSetEnvironmentVariable(name: String, value: String)
     }
 
     /**
