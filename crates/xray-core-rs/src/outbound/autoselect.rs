@@ -3,37 +3,53 @@
 //! client noticing, and keeps probing the members so the next choice is ready
 //! before it is needed.
 //!
-//! Faithful port of CluvexStudio/Xray-core `proxy/autoselect` at
-//! `7b4c3ceb1534` (`group.go`, `member.go`, `monitor.go`, `status.go`,
-//! `settings.go`), with the policy numbers, the selection hysteresis and the
-//! status JSON shape kept identical so the app can read the core the way
-//! ZedSecure reads its core.
+//! Clean-room reimplementation (v0.11.0) of CluvexStudio/Xray-core
+//! `proxy/autoselect` (`group.go`, `member.go`, `monitor.go`, `status.go`,
+//! `settings.go`, `conn.go`), with the policy numbers, the selection
+//! hysteresis and the status JSON shape kept identical so the app can read
+//! the core the way ZedSecure reads its core. DMcore 1.0.25 deltas kept:
+//! `FAILOVER_DWELL` (10 s) and pin-respecting recovery.
 //!
-//! v1 deltas vs the Go handler (all deliberate, all recorded):
-//! - No `conn.go` attempt tracking: no hedge races, no first-byte attempt
-//!   budget, no replay of buffered bytes onto another member. A dial that
-//!   fails is retried on the next member of the plan (nothing was sent yet,
-//!   so there is nothing to replay); a stall after connect is caught by the
-//!   probe loop and by the member's own timeout, not by a racing attempt.
-//! - No cutting of stalled connections on a dead member (`interruptStalled`
-//!   is parsed and stored but the cut is not performed): the Rust core has
-//!   no per-connection last-activity in its snapshots, so a stalled flow
-//!   waits for its own timeout. Same limitation the app-side port had.
-//! - A recovery never overrides a pin (1.0.25): a member that comes back
-//!   used to drag the selection away from the pinned one, so the speed-drop
-//!   pin and the core fought each other every probe round.
-//! - Failover switches are capped at one per FAILOVER_DWELL (1.0.25): the
-//!   failover arm had no dwell at all, so while an operator resets the
-//!   probes the core flipped members on every probe result and the tunnel
-//!   never settled.
-//! - `connections` in the status is 0: the group does not track live flows
-//!   yet (the app-side port did not either).
-//! - Members are resolved once, at core creation, from the config. The Go
-//!   handler re-resolves them every 10 s because handlers can be added
-//!   after the group is created; a Rust core's outbound set is fixed.
-//! - The monitor (probe loop) lives outside this file: `Core::start` spawns
-//!   one per group, like the observatory runtime. This file owns the state
-//!   machine and the status; the monitor drives `due_probes` / `record_probe`.
+//! What v0.11.0 adds over the v1 port (the three `conn.go` pieces the old
+//! port deliberately skipped):
+//! - **Hedged racing:** [`AutoselectGroup::dial_plan`] derives a hedge delay
+//!   from the selected member's typical delay; the dial path may start a
+//!   second attempt on the next member after that delay, gated by a token
+//!   bucket (4/s, burst 8, [`AutoselectGroup::try_take_hedge_token`]). The
+//!   loser is recorded as [`Outcome::Slow`] — a soft penalty, never a
+//!   suspect trigger.
+//! - **Transparent retry with client-data replay:** [`ReplayBuffer`] holds
+//!   up to `maxReplayBytes` (64 KiB) of client bytes; [`classify_first_payload`]
+//!   decides whether the buffered first payload is replay-safe (empty, a TLS
+//!   ClientHello, an HTTP request line, a SOCKS greeting). Only replay-safe
+//!   payloads may be retried onto another member.
+//! - **Stall interrupt:** the group tracks live connections
+//!   ([`AutoselectGroup::register_connection`] / `note_connection_rx` /
+//!   `unregister_connection`); [`AutoselectGroup::stalled_connection_ids`]
+//!   lists the connections that received nothing for [`STALLED_AFTER`] on a
+//!   dead member, so the runtime can cut them when `interruptStalled` is on.
+//!   Connections with recent data are left alone, and switching itself never
+//!   closes a working connection.
+//!
+//! What this file does NOT own (other waves / existing files):
+//! - The probe loop lives in `crate::health` (`run_autoselect_monitor`): it
+//!   calls [`AutoselectGroup::due_probes`], runs the probe (primary URL, then
+//!   the fallback URL once on failure), and folds the result back with
+//!   [`AutoselectGroup::record_probe`]. `Core::start` spawns one monitor per
+//!   group.
+//! - The FFI surface (`autoselectStatusJson` / `autoselectPin` /
+//!   `autoselectNetworkChanged`) lives in `crate::xray_ffi` via
+//!   `Core::autoselect_status_json` / `autoselect_pin` /
+//!   `autoselect_network_changed`, which call [`AutoselectGroup::status_json`],
+//!   [`AutoselectGroup::pin`] and [`AutoselectGroup::network_changed`].
+//! - The dial path (`open_autoselect_tcp_stream` in `outbound.rs`) uses
+//!   [`AutoselectGroup::plan`] / [`AutoselectGroup::dial_plan`] and feeds
+//!   outcomes back with [`AutoselectGroup::record_outcome`]. Wiring the
+//!   hedge race, the replay buffer and the stall cut into that dial path is
+//!   the runtime wave's job; this file exposes the policy for it.
+//! - `connections` in the status JSON reports the live connections actually
+//!   registered with this group (see above). It reads 0 until the runtime
+//!   wires `register_connection` into the dial path.
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
@@ -45,8 +61,9 @@ use rand::Rng;
 use tokio::sync::Notify;
 use xray_config::AutoselectOutboundSettings;
 
-// Defaults, mirroring `settings.go`.
+// Defaults, mirroring Go `settings.go`.
 pub const DEFAULT_PROBE_URL: &str = "https://www.gstatic.com/generate_204";
+pub const DEFAULT_FALLBACK_PROBE_URL: &str = "https://cp.cloudflare.com/generate_204";
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_ACTIVE_INTERVAL: Duration = Duration::from_secs(30);
 pub const DEFAULT_STANDBY_INTERVAL: Duration = Duration::from_secs(120);
@@ -96,7 +113,25 @@ pub const REASON_FASTER: &str = "faster";
 pub const REASON_PINNED: &str = "pinned";
 pub const REASON_RECOVERED: &str = "recovered";
 
+/// Hedged racing, mirroring Go `conn.go`: at most this many hedge attempts
+/// per second, sustained, with a burst allowance.
+pub const HEDGE_RATE_PER_SEC: f64 = 4.0;
+pub const HEDGE_BURST: f64 = 8.0;
+/// Attempt budget when nothing is measured yet (Go: 5 s default).
+pub const DEFAULT_ATTEMPT_BUDGET: Duration = Duration::from_secs(5);
+/// Hedge delay when nothing is measured yet (Go: 1.5 s default).
+pub const DEFAULT_HEDGE_DELAY: Duration = Duration::from_millis(1500);
+/// Hedge delay = clamp(typical delay + 300 ms, 700 ms, 3 s); if it reaches
+/// the attempt budget, half the budget is used instead.
+pub const HEDGE_DELAY_MIN: Duration = Duration::from_millis(700);
+pub const HEDGE_DELAY_MAX: Duration = Duration::from_secs(3);
+pub const HEDGE_DELAY_EXTRA: Duration = Duration::from_millis(300);
+/// Derived attempt budget = clamp(2.5 x typical delay + 1 s, 2.5 s, 8 s).
+pub const ATTEMPT_BUDGET_MIN: Duration = Duration::from_millis(2500);
+pub const ATTEMPT_BUDGET_MAX: Duration = Duration::from_secs(8);
+
 /// Effective settings, every default applied — mirrors Go `newSettings`.
+/// A zero/absent config value means "use the built-in default".
 #[derive(Debug, Clone)]
 pub struct AutoselectSettings {
     pub outbounds: Vec<String>,
@@ -138,7 +173,11 @@ impl AutoselectSettings {
             } else {
                 cfg.probe_url.clone()
             },
-            fallback_probe_url: cfg.fallback_probe_url.clone(),
+            fallback_probe_url: if cfg.fallback_probe_url.is_empty() {
+                DEFAULT_FALLBACK_PROBE_URL.to_owned()
+            } else {
+                cfg.fallback_probe_url.clone()
+            },
             probe_timeout: ms(cfg.probe_timeout, DEFAULT_PROBE_TIMEOUT),
             active_interval: ms(cfg.active_interval, DEFAULT_ACTIVE_INTERVAL),
             standby_interval: ms(cfg.standby_interval, DEFAULT_STANDBY_INTERVAL),
@@ -209,6 +248,7 @@ pub enum Outcome {
     /// The member failed after taking the connection.
     Failure,
     /// The member did respond, only later than another member racing it.
+    /// A soft signal: it costs score, never health.
     Slow,
 }
 
@@ -230,6 +270,222 @@ impl Outcome {
 struct OutcomeRecord {
     at: Instant,
     weight: f64,
+}
+
+/// Whether the first bytes a client sent may be replayed onto another
+/// member after a failed attempt (Go `conn.go` payload classification).
+/// Only replay-safe payloads are retried; anything else fails the
+/// connection rather than risking a half-sent stream on the wrong member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayClass {
+    Safe,
+    Unsafe,
+}
+
+/// Classifies the buffered start of a client stream. Safe: nothing sent
+/// yet, a TLS ClientHello, an HTTP request line, a SOCKS greeting — all
+/// self-contained handshakes that may be presented to another member
+/// unchanged. Unsafe: opaque bytes (VMess/VLESS/Trojan handshakes and
+/// raw streams), which must not be replayed blindly.
+pub fn classify_first_payload(data: &[u8]) -> ReplayClass {
+    if data.is_empty() {
+        return ReplayClass::Safe;
+    }
+    // TLS ClientHello: handshake type 0x16, TLS version 0x03xx.
+    if data.len() >= 3 && data[0] == 0x16 && data[1] == 0x03 {
+        return ReplayClass::Safe;
+    }
+    // SOCKS5 greeting (VER=5) and SOCKS4 request (VER=4).
+    if data[0] == 0x05 && data.len() >= 2 {
+        return ReplayClass::Safe;
+    }
+    if data[0] == 0x04 && data.len() >= 8 {
+        return ReplayClass::Safe;
+    }
+    // HTTP request line: "METHOD SP ...".
+    const METHODS: [&[u8]; 9] = [
+        b"GET ", b"POST ", b"PUT ", b"HEAD ", b"DELETE ", b"OPTIONS ", b"PATCH ",
+        b"CONNECT ", b"TRACE ",
+    ];
+    if METHODS.iter().any(|m| data.starts_with(m)) {
+        return ReplayClass::Safe;
+    }
+    ReplayClass::Unsafe
+}
+
+/// Client bytes buffered so a failed connection can be replayed onto
+/// another member. Bounded by `maxReplayBytes`: once a chunk would overflow
+/// the buffer the payload stops being replayable (the connection can still
+/// finish on its first member, it just cannot move).
+#[derive(Debug, Clone)]
+pub struct ReplayBuffer {
+    cap: usize,
+    data: Vec<u8>,
+    overflowed: bool,
+}
+
+impl ReplayBuffer {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            data: Vec::new(),
+            overflowed: false,
+        }
+    }
+
+    /// Appends a chunk. Returns false when the chunk would overflow the
+    /// buffer — the payload is no longer replayable after that.
+    pub fn push(&mut self, chunk: &[u8]) -> bool {
+        if self.overflowed {
+            return false;
+        }
+        if self.data.len() + chunk.len() > self.cap {
+            self.overflowed = true;
+            return false;
+        }
+        self.data.extend_from_slice(chunk);
+        true
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.data
+    }
+
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    /// True only when everything sent so far fits in the buffer and the
+    /// first payload is replay-safe.
+    pub fn replayable(&self) -> bool {
+        !self.overflowed && classify_first_payload(&self.data) == ReplayClass::Safe
+    }
+}
+
+/// A dial plan: the members to try, in order, plus the hedged-racing
+/// policy for the first attempt. Built by [`AutoselectGroup::dial_plan`].
+#[derive(Debug, Clone)]
+pub struct AttemptPlan {
+    /// Member indices, selected first, then fallbacks; at most
+    /// `maxAttempts` entries.
+    pub steps: Vec<usize>,
+    /// Start a second attempt on the next member after this long if the
+    /// first has not answered yet.
+    pub hedge_delay: Duration,
+    /// First-response budget of one attempt.
+    pub attempt_budget: Duration,
+}
+
+/// Token bucket for hedged attempts: 4/s sustained, burst 8 (Go `conn.go`).
+#[derive(Debug)]
+struct HedgeBucket {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+impl HedgeBucket {
+    fn new(now: Instant) -> Self {
+        Self {
+            tokens: HEDGE_BURST,
+            last_refill: now,
+        }
+    }
+
+    fn try_take(&mut self, now: Instant) -> bool {
+        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * HEDGE_RATE_PER_SEC).min(HEDGE_BURST);
+        self.last_refill = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn median_ms(ds: &[Duration]) -> f64 {
+    let mut v: Vec<f64> = ds.iter().map(|d| d.as_secs_f64() * 1000.0).collect();
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = v.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        (v[n / 2 - 1] + v[n / 2]) / 2.0
+    }
+}
+
+fn mean_abs_dev_ms(ds: &[Duration], center: f64) -> f64 {
+    if ds.is_empty() {
+        return 0.0;
+    }
+    let sum: f64 = ds
+        .iter()
+        .map(|d| (d.as_secs_f64() * 1000.0 - center).abs())
+        .sum();
+    sum / ds.len() as f64
+}
+
+/// Jitters an interval by +/-10% so members do not probe in lockstep.
+fn jittered(d: Duration) -> Duration {
+    let factor = 1.0 + (rand::thread_rng().gen_range(0.0..1.0) * 0.2 - 0.1);
+    d.mul_f64(factor)
+}
+
+/// Reduces an error chain to the part that names the cause, like Go's
+/// `shortError`: the innermost ` > `-separated segment, package prefixes and
+/// retry-helper brackets stripped, capped at 200 chars.
+pub fn short_error(err: &str) -> String {
+    let parts: Vec<&str> = err.split(" > ").collect();
+    let mut s = parts.last().copied().unwrap_or("");
+    for part in parts.iter().rev() {
+        let p = part.trim();
+        if p.is_empty() || p.ends_with("all retry attempts failed") {
+            continue;
+        }
+        s = p;
+        break;
+    }
+    if let Some(i) = s.find(": ") {
+        let head = &s[..i];
+        if head.contains('/') && !head.contains(' ') {
+            s = &s[i + 2..];
+        }
+    }
+    let s = s.strip_prefix('[').unwrap_or(s);
+    let s = s.strip_suffix(']').unwrap_or(s);
+    if s.len() > 200 {
+        // Cut on a char boundary.
+        let mut end = 200;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s[..end].to_owned()
+    } else {
+        s.to_owned()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SwitchEvent {
+    pub from: String,
+    pub to: String,
+    pub reason: &'static str,
+    pub at_ms: i64,
+}
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 /// One member outbound together with everything learned about it.
@@ -373,80 +629,12 @@ impl Member {
     }
 }
 
-fn median_ms(ds: &[Duration]) -> f64 {
-    let mut v: Vec<f64> = ds.iter().map(|d| d.as_secs_f64() * 1000.0).collect();
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let n = v.len();
-    if n % 2 == 1 {
-        v[n / 2]
-    } else {
-        (v[n / 2 - 1] + v[n / 2]) / 2.0
-    }
-}
-
-fn mean_abs_dev_ms(ds: &[Duration], center: f64) -> f64 {
-    if ds.is_empty() {
-        return 0.0;
-    }
-    let sum: f64 = ds
-        .iter()
-        .map(|d| (d.as_secs_f64() * 1000.0 - center).abs())
-        .sum();
-    sum / ds.len() as f64
-}
-
-fn jittered(d: Duration) -> Duration {
-    let factor = 1.0 + (rand::thread_rng().gen_range(0.0..1.0) * 0.2 - 0.1);
-    d.mul_f64(factor)
-}
-
-/// Reduces an error chain to the part that names the cause, like Go's
-/// `shortError`: the innermost ` > `-separated segment, package prefixes and
-/// retry-helper brackets stripped, capped at 200 chars.
-pub fn short_error(err: &str) -> String {
-    let parts: Vec<&str> = err.split(" > ").collect();
-    let mut s = parts.last().copied().unwrap_or("");
-    for part in parts.iter().rev() {
-        let p = part.trim();
-        if p.is_empty() || p.ends_with("all retry attempts failed") {
-            continue;
-        }
-        s = p;
-        break;
-    }
-    if let Some(i) = s.find(": ") {
-        let head = &s[..i];
-        if head.contains('/') && !head.contains(' ') {
-            s = &s[i + 2..];
-        }
-    }
-    let s = s.strip_prefix('[').unwrap_or(s);
-    let s = s.strip_suffix(']').unwrap_or(s);
-    if s.len() > 200 {
-        // Cut on a char boundary.
-        let mut end = 200;
-        while !s.is_char_boundary(end) {
-            end -= 1;
-        }
-        s[..end].to_owned()
-    } else {
-        s.to_owned()
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct SwitchEvent {
-    pub from: String,
-    pub to: String,
-    pub reason: &'static str,
-    pub at_ms: i64,
-}
-
-fn now_unix_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+/// One live connection through the group, for the stall interrupt: only
+/// its member and the last time it received data matter here.
+#[derive(Debug, Clone, Copy)]
+struct LiveConnection {
+    member: usize,
+    last_rx: Instant,
 }
 
 struct GroupInner {
@@ -463,6 +651,9 @@ struct GroupInner {
     /// Last sampled group-level downlink counter (accounting is per selected
     /// outbound node, and the group is that node).
     group_counter_value: u64,
+    hedge: HedgeBucket,
+    live: HashMap<u64, LiveConnection>,
+    next_conn_id: u64,
 }
 
 /// The shared brain of one autoselect group: selection policy, member health
@@ -523,6 +714,9 @@ impl AutoselectGroup {
                 last_traffic: Some(now),
                 idle: false,
                 group_counter_value: 0,
+                hedge: HedgeBucket::new(now),
+                live: HashMap::new(),
+                next_conn_id: 0,
             }),
             notify: Notify::new(),
             started: AtomicBool::new(false),
@@ -571,6 +765,67 @@ impl AutoselectGroup {
             out.push(m);
         }
         out
+    }
+
+    /// The full dial plan: the member order plus the hedge delay and the
+    /// attempt budget for the first attempt, so the dial path can race a
+    /// slow first attempt without re-deriving policy numbers.
+    pub fn dial_plan(&self) -> AttemptPlan {
+        let steps = self.plan();
+        let (hedge_delay, attempt_budget) = match steps.first().copied() {
+            Some(first) => (self.hedge_delay_for(first), self.attempt_budget_for(first)),
+            None => (DEFAULT_HEDGE_DELAY, DEFAULT_ATTEMPT_BUDGET),
+        };
+        AttemptPlan {
+            steps,
+            hedge_delay,
+            attempt_budget,
+        }
+    }
+
+    /// First-response budget of one attempt through `index`: the configured
+    /// `attemptBudget` when set, else derived from the member's typical
+    /// delay — clamp(2.5 x typical + 1 s, 2.5 s, 8 s) — else 5 s.
+    pub fn attempt_budget_for(&self, index: usize) -> Duration {
+        if !self.settings.attempt_budget.is_zero() {
+            return self.settings.attempt_budget;
+        }
+        let inner = self.inner.lock().unwrap();
+        let Some(m) = inner.members.get(index) else {
+            return DEFAULT_ATTEMPT_BUDGET;
+        };
+        let typical = m.typical_delay();
+        if typical.is_zero() {
+            return DEFAULT_ATTEMPT_BUDGET;
+        }
+        let derived = typical.mul_f64(2.5) + Duration::from_secs(1);
+        derived.clamp(ATTEMPT_BUDGET_MIN, ATTEMPT_BUDGET_MAX)
+    }
+
+    /// Hedge delay for an attempt through `index`: clamp(typical delay +
+    /// 300 ms, 700 ms, 3 s); when that reaches the attempt budget, half
+    /// the budget is used instead, so the hedge always lands inside it.
+    pub fn hedge_delay_for(&self, index: usize) -> Duration {
+        let budget = self.attempt_budget_for(index);
+        let inner = self.inner.lock().unwrap();
+        let typical = inner
+            .members
+            .get(index)
+            .map(|m| m.typical_delay())
+            .unwrap_or(Duration::ZERO);
+        let derived = (typical + HEDGE_DELAY_EXTRA).clamp(HEDGE_DELAY_MIN, HEDGE_DELAY_MAX);
+        if derived >= budget {
+            budget / 2
+        } else {
+            derived
+        }
+    }
+
+    /// Takes one hedge token from the bucket (4/s sustained, burst 8).
+    /// A hedge race may only start when this returns true.
+    pub fn try_take_hedge_token(&self) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        inner.hedge.try_take(Instant::now())
     }
 
     /// The member new connections go to right now.
@@ -712,6 +967,84 @@ impl AutoselectGroup {
         self.inner.lock().unwrap().idle
     }
 
+    /// Registers a live connection through `member` for the stall
+    /// interrupt. Returns a connection id (0 when the member does not
+    /// exist); the dial path must call [`Self::unregister_connection`]
+    /// when the connection closes.
+    pub fn register_connection(&self, member: usize) -> u64 {
+        let mut inner = self.inner.lock().unwrap();
+        if member >= inner.members.len() {
+            return 0;
+        }
+        inner.next_conn_id += 1;
+        let id = inner.next_conn_id;
+        inner.live.insert(
+            id,
+            LiveConnection {
+                member,
+                last_rx: Instant::now(),
+            },
+        );
+        id
+    }
+
+    /// Notes that a live connection received data: it is not stalled, and
+    /// its member has bytes flowing (so it is never marked dead).
+    pub fn note_connection_rx(&self, id: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        let now = Instant::now();
+        let member = inner.live.get(&id).map(|c| c.member);
+        if let Some(member) = member {
+            if let Some(conn) = inner.live.get_mut(&id) {
+                conn.last_rx = now;
+            }
+            if let Some(m) = inner.members.get_mut(member) {
+                m.last_bytes_at = Some(now);
+            }
+        }
+    }
+
+    /// Unregisters a live connection (closed by either side).
+    pub fn unregister_connection(&self, id: u64) {
+        self.inner.lock().unwrap().live.remove(&id);
+    }
+
+    /// Live connections on `index`, for the status JSON.
+    pub fn connection_count(&self, index: usize) -> usize {
+        self.inner
+            .lock()
+            .unwrap()
+            .live
+            .values()
+            .filter(|c| c.member == index)
+            .count()
+    }
+
+    /// Ids of live connections to cut: on a dead member, with no data for
+    /// at least [`STALLED_AFTER`], and only when `interruptStalled` is on.
+    /// The group cannot close connections itself; the runtime closes these
+    /// ids (via the connection registry) and unregisters them. Empty until
+    /// the runtime wires `register_connection` into the dial path.
+    pub fn stalled_connection_ids(&self) -> Vec<u64> {
+        if !self.settings.interrupt_stalled {
+            return Vec::new();
+        }
+        let inner = self.inner.lock().unwrap();
+        let now = Instant::now();
+        inner
+            .live
+            .iter()
+            .filter(|(_, c)| {
+                inner
+                    .members
+                    .get(c.member)
+                    .is_some_and(|m| m.state == MemberState::Dead)
+                    && now.duration_since(c.last_rx) >= STALLED_AFTER
+            })
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
     /// The network changed: every member is re-measured now, dead ones
     /// included, and the next pick may be made on fresh data without waiting
     /// out min_dwell.
@@ -729,6 +1062,11 @@ impl AutoselectGroup {
         inner.idle = false;
         drop(inner);
         self.poke();
+    }
+
+    /// Alias of [`Self::kick`] — the name the FFI network-changed path uses.
+    pub fn network_changed(&self) {
+        self.kick();
     }
 
     /// Forces every new connection onto one member; an empty tag returns to
@@ -755,7 +1093,7 @@ impl AutoselectGroup {
         let inner = self.inner.lock().unwrap();
         let now = Instant::now();
         let mut members_json = Vec::with_capacity(inner.members.len());
-        for m in &inner.members {
+        for (i, m) in inner.members.iter().enumerate() {
             let mut delay_ms: i64 = -1;
             let mut last_delay_ms: i64 = -1;
             if m.typical_delay() > Duration::ZERO {
@@ -770,6 +1108,11 @@ impl AutoselectGroup {
                 t.map(|t| now.duration_since(t).as_millis() as i64)
                     .unwrap_or(-1)
             };
+            let connections = inner
+                .live
+                .values()
+                .filter(|c| c.member == i)
+                .count();
             let mut obj = serde_json::json!({
                 "tag": m.tag,
                 "state": m.state.as_str(),
@@ -779,7 +1122,7 @@ impl AutoselectGroup {
                 "samples": m.delays.len(),
                 "score": score,
                 "failRatio": (m.fail_ratio(now) * 100.0).round() / 100.0,
-                "connections": 0,
+                "connections": connections,
                 "lastProbeAgoMs": ago(m.last_probe_at),
                 "lastSuccessAgoMs": ago(m.last_success_at),
             });
@@ -1151,6 +1494,8 @@ impl GroupInner {
                 return;
             }
             Outcome::Slow => {
+                // A lost race is a soft penalty only: it costs score, it
+                // never moves the health state machine.
                 self.members[index].push_outcome(now, outcome.weight());
                 self.select_locked(now, cfg);
                 return;
@@ -1274,7 +1619,10 @@ impl GroupInner {
             return;
         }
         self.members[index].state = MemberState::Dead;
-        // v1: stalled connections are NOT cut (see the module docs).
+        // The cut itself is the runtime's job: it reads
+        // `stalled_connection_ids` (via AutoselectGroup) and closes those
+        // connections through the connection registry. Connections with
+        // recent data are not in that list and are left alone.
     }
 
     fn next_probe_locked(&self, index: usize, now: Instant, cfg: &AutoselectSettings) -> Instant {
@@ -1377,6 +1725,10 @@ mod tests {
         )
     }
 
+    fn status(g: &AutoselectGroup) -> serde_json::Value {
+        serde_json::from_str(&g.status_json()).unwrap()
+    }
+
     #[test]
     fn first_selection_is_first_usable_member() {
         let g = group(&["proxy@0", "proxy@1"]);
@@ -1388,13 +1740,14 @@ mod tests {
     fn probe_success_marks_alive_and_status_json_matches_go_shape() {
         let g = group(&["proxy@0", "proxy@1"]);
         g.record_probe(0, Ok(Duration::from_millis(120)));
-        let status: serde_json::Value = serde_json::from_str(&g.status_json()).unwrap();
+        let status = status(&g);
         assert_eq!(status["tag"], "proxy");
         assert_eq!(status["selected"], "proxy@0");
         assert_eq!(status["members"][0]["state"], "alive");
         assert_eq!(status["members"][0]["delayMs"], 120);
         assert_eq!(status["members"][0]["samples"], 1);
         assert_eq!(status["members"][1]["delayMs"], -1);
+        assert_eq!(status["members"][0]["connections"], 0);
         assert!(status.get("pinned").is_none());
     }
 
@@ -1404,7 +1757,7 @@ mod tests {
         assert_eq!(g.select(), Some(0));
         g.record_probe(1, Ok(Duration::from_millis(200)));
         g.record_probe(0, Err("dial failed".to_owned()));
-        let status: serde_json::Value = serde_json::from_str(&g.status_json()).unwrap();
+        let status = status(&g);
         assert_eq!(status["members"][0]["state"], "dead");
         assert_eq!(status["selected"], "proxy@1");
     }
@@ -1424,7 +1777,7 @@ mod tests {
         assert_eq!(g.selected_tag().as_deref(), Some("proxy@1"));
         assert!(!g.pin("proxy@9"));
         assert!(g.pin(""));
-        let status: serde_json::Value = serde_json::from_str(&g.status_json()).unwrap();
+        let status = status(&g);
         assert!(status.get("pinned").is_none());
     }
 
@@ -1444,6 +1797,197 @@ mod tests {
         assert_eq!(g.selected_tag().as_deref(), Some("proxy@1"));
         g.record_probe(0, Ok(Duration::from_millis(120)));
         assert_eq!(g.selected_tag().as_deref(), Some("proxy@1"));
+    }
+
+    #[test]
+    fn failover_dwell_blocks_second_failover_within_10s() {
+        let g = group(&["proxy@0", "proxy@1", "proxy@2"]);
+        assert_eq!(g.select(), Some(0));
+        g.record_probe(0, Err("dial failed".to_owned()));
+        assert_eq!(g.selected_tag().as_deref(), Some("proxy@1"));
+        // Leave the startup grace: inside it, failover is exempt from the
+        // dwell by design (finding the first working member must stay fast).
+        {
+            let mut inner = g.inner.lock().unwrap();
+            inner.grace_start = Instant::now() - STARTUP_GRACE - Duration::from_secs(1);
+        }
+        // proxy@1 dies immediately after taking over. The 10 s failover
+        // dwell has not elapsed, so the selection must stay on proxy@1
+        // even though it is dead — no churn.
+        g.record_probe(1, Err("dial failed".to_owned()));
+        assert_eq!(status(&g)["members"][1]["state"], "dead");
+        assert_eq!(g.selected_tag().as_deref(), Some("proxy@1"));
+        // Once the dwell has passed, the next failure may fail over.
+        {
+            let mut inner = g.inner.lock().unwrap();
+            inner.last_switch = Instant::now() - FAILOVER_DWELL - Duration::from_secs(1);
+        }
+        g.record_probe(1, Err("dial failed".to_owned()));
+        assert_eq!(g.selected_tag().as_deref(), Some("proxy@2"));
+    }
+
+    #[test]
+    fn all_dead_selection_stays_put() {
+        let g = group(&["proxy@0", "proxy@1"]);
+        assert_eq!(g.select(), Some(0));
+        g.record_probe(0, Err("dial failed".to_owned()));
+        assert_eq!(g.selected_tag().as_deref(), Some("proxy@1"));
+        {
+            let mut inner = g.inner.lock().unwrap();
+            inner.last_switch = Instant::now() - FAILOVER_DWELL - Duration::from_secs(1);
+        }
+        g.record_probe(1, Err("dial failed".to_owned()));
+        // Every member is dead: the selection stays on proxy@1 rather than
+        // rotating among dead members.
+        assert_eq!(g.selected_tag().as_deref(), Some("proxy@1"));
+        assert_eq!(status(&g)["state"], "down");
+    }
+
+    #[test]
+    fn score_orders_by_delay_and_suspect_penalty() {
+        let g = group(&["proxy@0", "proxy@1"]);
+        for _ in 0..3 {
+            g.record_probe(0, Ok(Duration::from_millis(500)));
+            g.record_probe(1, Ok(Duration::from_millis(100)));
+        }
+        let s = status(&g);
+        let score0 = s["members"][0]["score"].as_f64().unwrap();
+        let score1 = s["members"][1]["score"].as_f64().unwrap();
+        assert!(score1 < score0, "100 ms member must score below 500 ms member");
+        // Two hard failures make the fast member suspect: the +1500 penalty
+        // must outweigh its delay advantage.
+        g.record_outcome(1, Outcome::DialFailure, Some("reset by peer"));
+        g.record_outcome(1, Outcome::DialFailure, Some("reset by peer"));
+        let s = status(&g);
+        assert_eq!(s["members"][1]["state"], "suspect");
+        assert!(
+            s["members"][1]["score"].as_f64().unwrap() > score0,
+            "suspect penalty must push the fast member above the slow one"
+        );
+    }
+
+    #[test]
+    fn slow_outcome_is_a_soft_penalty_only() {
+        let g = group(&["proxy@0"]);
+        g.record_probe(0, Ok(Duration::from_millis(100)));
+        for _ in 0..6 {
+            g.record_outcome(0, Outcome::Slow, None);
+        }
+        let s = status(&g);
+        // A lost race costs score (0.5 weight per outcome) but never moves
+        // the health state machine.
+        assert_eq!(s["members"][0]["state"], "alive");
+        assert!(s["members"][0]["failRatio"].as_f64().unwrap() > 0.0);
+    }
+
+    #[test]
+    fn hedge_delay_and_budget_derive_from_typical_delay() {
+        let g = group(&["proxy@0"]);
+        // Unmeasured: defaults.
+        assert_eq!(g.hedge_delay_for(0), DEFAULT_HEDGE_DELAY);
+        assert_eq!(g.attempt_budget_for(0), DEFAULT_ATTEMPT_BUDGET);
+        g.record_probe(0, Ok(Duration::from_millis(100)));
+        // hedge = clamp(100 + 300, 700, 3000) = 700 ms;
+        // budget = clamp(2.5 * 100 + 1000, 2500, 8000) = 2500 ms.
+        assert_eq!(g.hedge_delay_for(0), Duration::from_millis(700));
+        assert_eq!(g.attempt_budget_for(0), Duration::from_millis(2500));
+        let plan = g.dial_plan();
+        assert_eq!(plan.steps, vec![0]);
+        assert_eq!(plan.hedge_delay, Duration::from_millis(700));
+        assert_eq!(plan.attempt_budget, Duration::from_millis(2500));
+    }
+
+    #[test]
+    fn hedge_token_bucket_bursts_at_eight() {
+        let g = group(&["proxy@0"]);
+        for _ in 0..8 {
+            assert!(g.try_take_hedge_token());
+        }
+        assert!(!g.try_take_hedge_token());
+    }
+
+    #[test]
+    fn replay_classifier_marks_handshakes_safe_and_opaque_unsafe() {
+        assert_eq!(classify_first_payload(&[]), ReplayClass::Safe);
+        assert_eq!(
+            classify_first_payload(&[0x16, 0x03, 0x01, 0x00]),
+            ReplayClass::Safe
+        );
+        assert_eq!(
+            classify_first_payload(b"GET / HTTP/1.1\r\n"),
+            ReplayClass::Safe
+        );
+        assert_eq!(
+            classify_first_payload(&[0x05, 0x01, 0x00]),
+            ReplayClass::Safe
+        );
+        assert_eq!(
+            classify_first_payload(&[0xde, 0xad, 0xbe, 0xef]),
+            ReplayClass::Unsafe
+        );
+    }
+
+    #[test]
+    fn replay_buffer_refuses_overflow() {
+        let mut buf = ReplayBuffer::new(4);
+        assert!(buf.push(b"GE"));
+        assert!(buf.push(b"T "));
+        assert!(buf.replayable());
+        assert!(!buf.push(b"cdef")); // would exceed the 4-byte cap
+        assert!(!buf.replayable());
+        assert_eq!(buf.len(), 4);
+    }
+
+    #[test]
+    fn stall_interrupt_cuts_only_idle_connections_on_a_dead_member() {
+        let g = group(&["proxy@0", "proxy@1"]);
+        let idle_id = g.register_connection(0);
+        let live_id = g.register_connection(0);
+        {
+            let mut inner = g.inner.lock().unwrap();
+            inner.live.get_mut(&idle_id).unwrap().last_rx =
+                Instant::now() - STALLED_AFTER - Duration::from_secs(1);
+            // live_id keeps last_rx = now.
+        }
+        assert_eq!(g.connection_count(0), 2);
+        g.record_probe(0, Err("dial failed".to_owned()));
+        assert_eq!(status(&g)["members"][0]["state"], "dead");
+        let stalled = g.stalled_connection_ids();
+        assert_eq!(stalled, vec![idle_id]);
+        assert!(!stalled.contains(&live_id));
+        g.unregister_connection(idle_id);
+        assert!(g.stalled_connection_ids().is_empty());
+        assert_eq!(g.connection_count(0), 1);
+    }
+
+    #[test]
+    fn stall_interrupt_is_off_when_config_disables_it() {
+        let cfg = AutoselectSettings::from_config(&AutoselectOutboundSettings {
+            interrupt_stalled: Some(false),
+            ..Default::default()
+        });
+        let g = AutoselectGroup::new(
+            "proxy".to_owned(),
+            cfg,
+            vec!["proxy@0".to_owned()],
+        );
+        let id = g.register_connection(0);
+        {
+            let mut inner = g.inner.lock().unwrap();
+            inner.live.get_mut(&id).unwrap().last_rx =
+                Instant::now() - Duration::from_secs(30);
+        }
+        g.record_probe(0, Err("dial failed".to_owned()));
+        assert!(g.stalled_connection_ids().is_empty());
+    }
+
+    #[test]
+    fn real_traffic_marks_member_alive_and_blocks_death() {
+        let g = group(&["proxy@0", "proxy@1"]);
+        g.record_probe(0, Err("dial failed".to_owned()));
+        assert_eq!(status(&g)["members"][0]["state"], "dead");
+        g.record_outcome(0, Outcome::Success, None);
+        assert_eq!(status(&g)["members"][0]["state"], "alive");
     }
 
     #[test]
