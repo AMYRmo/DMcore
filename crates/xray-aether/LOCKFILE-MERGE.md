@@ -1,0 +1,122 @@
+# Cargo.lock merge report — DMcore 0.11.0 + Aether v2.4.0
+
+- DMcore lock entries: 337; Aether lock entries: 599; merged entries: 687.
+- New packages added: 315 (aether, amplify, amplify_derive, amplify_num, amplify_syn, android_system_properties, anstream, anstyle, anstyle-parse, anstyle-query, anstyle-wincon, arti-client, ascii, assert_matches, async_executors, asynchronous-codec, atomic, base16ct, bincode, bindgen, bitvec, blanket, boring, boring-sys, boringtun, bs58, bstr, by_address, bytemuck, caret, cexpr, chrono, clang-sys, coarsetime, colorchoice, convert_case, cookie, cookie-factory, cookie_store, core-foundation-sys, crossbeam-queue, crossbeam-utils, crypto-bigint, darling, darling_core, darling_macro, debug_panic, derive-deftly, derive-deftl…).
+- Unified to a newer version within the same caret class: 64.
+  - anyhow 1.0.103 -> 1.0.104
+  - autocfg 1.5.0 -> 1.5.1
+  - bitflags 2.11.1 -> 2.13.1
+  - bumpalo 3.20.2 -> 3.20.3
+  - cc 1.2.62 -> 1.4.4
+  - cpufeatures 0.3.0 -> 0.3.1
+  - data-encoding 2.11.0 -> 2.11.1
+  - defmt 1.1.0 -> 1.1.1
+  - defmt-macros 1.1.0 -> 1.1.1
+  - displaydoc 0.2.5 -> 0.2.7
+  - either 1.15.0 -> 1.18.0
+  - find-msvc-tools 0.1.9 -> 0.1.11
+  - flate2 1.1.9 -> 1.1.10
+  - futures 0.3.32 -> 0.3.34
+  - futures-executor 0.3.32 -> 0.3.34
+  - getrandom 0.4.2 -> 0.4.3
+  - hybrid-array 0.4.12 -> 0.4.15
+  - icu_collections 2.2.0 -> 2.3.0
+  - icu_locale_core 2.2.0 -> 2.3.0
+  - icu_normalizer 2.2.0 -> 2.3.0
+  - icu_normalizer_data 2.2.0 -> 2.3.0
+  - icu_properties 2.2.0 -> 2.3.0
+  - icu_properties_data 2.2.0 -> 2.3.0
+  - icu_provider 2.2.0 -> 2.3.1
+  - indexmap 2.14.0 -> 2.14.1
+  - jobserver 0.1.34 -> 0.1.35
+  - js-sys 0.3.98 -> 0.3.104
+  - keccak 0.2.0 -> 0.2.2
+  - libc 0.2.186 -> 0.2.189
+  - litemap 0.8.2 -> 0.8.3
+  - log 0.4.29 -> 0.4.34
+  - memchr 2.8.0 -> 2.8.3
+  - mio 1.2.0 -> 1.2.2
+  - nix 0.31.2 -> 0.31.3
+  - num-bigint 0.4.6 -> 0.4.8
+  - num-integer 0.1.46 -> 0.1.47
+  - pkg-config 0.3.33 -> 0.3.34
+  - potential_utf 0.1.5 -> 0.1.6
+  - proc-macro2 1.0.106 -> 1.0.107
+  - quote 1.0.45 -> 1.0.47
+  - rand 0.8.6 -> 0.8.8
+  - regex 1.13.0 -> 1.13.1
+  - regex-automata 0.4.14 -> 0.4.18
+  - rustls-pki-types 1.14.1 -> 1.15.1
+  - rustversion 1.0.22 -> 1.0.23
+  - syn 2.0.117 -> 2.0.119
+  - time 0.3.47 -> 0.3.55
+  - time-core 0.1.8 -> 0.1.9
+  - time-macros 0.2.27 -> 0.2.32
+  - tinystr 0.8.3 -> 0.8.4
+  - tokio-macros 2.7.0 -> 2.7.2
+  - typenum 1.20.0 -> 1.20.1
+  - wasip2 1.0.3+wasi-0.2.9 -> 1.0.4+wasi-0.2.12
+  - wasm-bindgen 0.2.121 -> 0.2.127
+  - wasm-bindgen-macro 0.2.121 -> 0.2.127
+  - wasm-bindgen-macro-support 0.2.121 -> 0.2.127
+  - wasm-bindgen-shared 0.2.121 -> 0.2.127
+  - writeable 0.6.3 -> 0.6.4
+  - zerocopy 0.8.48 -> 0.8.57
+  - zerocopy-derive 0.8.48 -> 0.8.57
+  - zerotrie 0.2.4 -> 0.2.5
+  - zerovec 0.11.6 -> 0.11.8
+  - zerovec-derive 0.11.3 -> 0.11.6
+  - zmij 1.0.21 -> 1.0.23
+- Aether registry entries dropped in favour of the DMcore [patch.crates-io] vendored entry: 5.
+  - h2 0.4.19
+  - quinn 0.11.11
+  - quinn-proto 0.11.17
+  - rustls 0.23.43
+  - smoltcp 0.14.0
+- Dependency references remapped: 279.
+  - 'anyhow' -> 'anyhow'
+  - 'async-compression' -> 'async-compression'
+  - 'autocfg' -> 'autocfg'
+  - 'bitflags 2.11.1' -> 'bitflags 2.13.1'
+  - 'brotli-decompressor' -> 'brotli-decompressor'
+  - 'cc' -> 'cc'
+  - 'cpufeatures 0.3.0' -> 'cpufeatures 0.3.1'
+  - 'crc32fast' -> 'crc32fast'
+  - 'data-encoding' -> 'data-encoding'
+  - 'defmt' -> 'defmt'
+  - 'displaydoc' -> 'displaydoc'
+  - 'either' -> 'either'
+  - 'flate2' -> 'flate2'
+  - 'futures' -> 'futures'
+  - 'getrandom 0.4.2' -> 'getrandom 0.4.3'
+  - 'h2' -> 'h2'
+  - 'hybrid-array' -> 'hybrid-array'
+  - 'icu_normalizer' -> 'icu_normalizer'
+  - 'icu_properties' -> 'icu_properties'
+  - 'indexmap' -> 'indexmap 2.14.1'
+  - 'js-sys' -> 'js-sys'
+  - 'keccak' -> 'keccak 0.2.2'
+  - 'libc' -> 'libc'
+  - 'log' -> 'log'
+  - 'memchr' -> 'memchr'
+  - 'mio' -> 'mio'
+  - 'nix' -> 'nix'
+  - 'num-bigint' -> 'num-bigint'
+  - 'pin-project-lite' -> 'pin-project-lite'
+  - 'pkg-config' -> 'pkg-config'
+  - 'proc-macro2' -> 'proc-macro2'
+  - 'quinn' -> 'quinn'
+  - 'quote' -> 'quote'
+  - 'rand 0.8.6' -> 'rand 0.8.8'
+  - 'regex' -> 'regex'
+  - 'regex-automata' -> 'regex-automata'
+  - 'rustls' -> 'rustls'
+  - 'rustls-pki-types' -> 'rustls-pki-types'
+  - 'rustls-webpki' -> 'rustls-webpki'
+  - 'rustversion' -> 'rustversion'
+  - … and 14 more.
+- CONFLICTS: 0.
+
+Hand-written from exact versions in `aether/Cargo.lock` (tag v2.4.0).
+CI must confirm: `cargo metadata` / the AAR build will fail loudly
+if this merge is not exactly what cargo would resolve.
