@@ -472,7 +472,7 @@ impl TransportDialer {
                 .await
             }
             TransportLayer::WebSocket(websocket) => {
-                connect_websocket(
+                let stream = connect_websocket(
                     self.connect_resolved_with_alpn_policy(
                         config,
                         original_target,
@@ -481,12 +481,13 @@ impl TransportDialer {
                         TlsAlpnPolicy::Http1Upgrade,
                     )
                     .await?,
-                    websocket,
+                    websocket.clone(),
                 )
-                .await
+                .await?;
+                Ok(Box::new(stream) as BoxedTransportStream)
             }
             TransportLayer::HttpUpgrade(upgrade) => {
-                connect_httpupgrade(
+                let stream = connect_httpupgrade(
                     self.connect_resolved_with_alpn_policy(
                         config,
                         original_target,
@@ -495,9 +496,10 @@ impl TransportDialer {
                         TlsAlpnPolicy::Http1Upgrade,
                     )
                     .await?,
-                    upgrade,
+                    upgrade.clone(),
                 )
-                .await
+                .await?;
+                Ok(Box::new(stream) as BoxedTransportStream)
             }
             TransportLayer::Grpc(grpc) => {
                 grpc.open_stream(self, config, original_target, candidates, happy_eyeballs)
@@ -1333,7 +1335,7 @@ impl XhttpTransport {
             None,
         )
         .await
-        .map(Box::new)
+        .map(|transport| Box::new(transport) as BoxedTransportStream)
     }
 
     /// Opens a logical flow whose GET uses an independently configured pool
@@ -1470,7 +1472,7 @@ impl XhttpTransport {
             server_name: material.server_name,
             tls_config: material.tls_config,
             socket_protector: material.socket_protector,
-            quic: quic.clone(),
+            quic: quic.as_ref().clone(),
             realm: quic.udp_realm.as_ref().map(|_| dialer.realm_env()),
             network_changes: Some(dialer.network_changes().clone()),
         };
