@@ -25,6 +25,10 @@ use crate::fake_dns::FakeDns;
 use crate::outbound::{DnsOutbound, DnsRuleAction};
 use crate::CoreError;
 
+/// Maximum `dns.hosts` domain redirects followed for one query
+/// before answering empty (audit-1029 m22 loop guard).
+const MAX_HOSTS_REDIRECT_HOPS: usize = 5;
+
 /// What the runtime did with a query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DnsDecision {
@@ -101,7 +105,7 @@ impl DnsOutboundRuntime {
         }
         // 2. The hosts table.
         if let Some(target) = self.hosts.lookup(&query.qname) {
-            return Ok(Some(self.hosts_answer(query, &target)));
+            return Ok(Some(self.hosts_answer(query, &target).await));
         }
         // 3. Fake IP (A only; AAAA gets an empty NOERROR so the client
         // does not fall back to a real AAAA that would leak the domain).
@@ -160,7 +164,41 @@ impl DnsOutboundRuntime {
         build_dns_response(query, &answers, 0, true)
     }
 
-    fn hosts_answer(&self, query: &DnsQuery, target: &DnsHostTarget) -> Vec<u8> {
+    async fn hosts_answer(&self, query: &DnsQuery, target: &DnsHostTarget) -> Vec<u8> {
+        match target {
+            DnsHostTarget::Domain(redirect) => {
+                // A hosts entry pointing at another domain is
+                // resolved through the normal resolver (audit-1029
+                // m22): follow the redirect chain through the hosts
+                // table first (a redirect may point at another
+                // redirect), then resolve the final name. A loop, a
+                // chain longer than the guard, or a resolver failure
+                // answers empty rather than wrong.
+                let mut name = redirect.clone();
+                let mut visited = vec![query.qname.clone()];
+                for _ in 0..MAX_HOSTS_REDIRECT_HOPS {
+                    if visited.iter().any(|seen| seen == &name) {
+                        return build_dns_empty_response(query);
+                    }
+                    visited.push(name.clone());
+                    match self.hosts.lookup(&name) {
+                        Some(DnsHostTarget::Domain(next)) => name = next,
+                        Some(other) => return self.hosts_answer_direct(query, &other),
+                        None => {
+                            return match self.resolver.resolve_all(&name, 53).await {
+                                Ok(lookup) => self.lookup_answer(query, &lookup),
+                                Err(_) => build_dns_empty_response(query),
+                            };
+                        }
+                    }
+                }
+                build_dns_empty_response(query)
+            }
+            other => self.hosts_answer_direct(query, other),
+        }
+    }
+
+    fn hosts_answer_direct(&self, query: &DnsQuery, target: &DnsHostTarget) -> Vec<u8> {
         match target {
             DnsHostTarget::Ip(ip) => match (query.qtype, ip) {
                 (DnsQuery::TYPE_A, IpAddr::V4(ip)) => build_dns_response(
@@ -197,9 +235,9 @@ impl DnsOutboundRuntime {
                 }
             }
             DnsHostTarget::Domain(_) => {
-                // A hosts entry pointing at another domain is resolved
-                // through the normal path by the caller; here it is an
-                // empty answer rather than a wrong one.
+                // Unreachable through `hosts_answer` (the Domain case
+                // is resolved there); defensive empty answer rather
+                // than a wrong one.
                 build_dns_empty_response(query)
             }
             DnsHostTarget::Rcode(rcode) => build_dns_error_response(query, *rcode),
