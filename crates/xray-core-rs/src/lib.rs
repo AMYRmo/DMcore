@@ -428,10 +428,10 @@ impl Core {
         let tun = Arc::new(TunEndpoint::new_with_queue_depths(
             xray_tun::TunConfig {
                 mtu: tun_runtime_options.mtu.get(),
-                queue_depth: queue.inbound_depth,
+                queue_depth: queue.inbound_queue_depth,
             },
-            queue.inbound_depth,
-            queue.outbound_depth,
+            queue.inbound_queue_depth,
+            queue.outbound_queue_depth,
         ));
         let tun_driver = TunDriver::new(
             &config,
@@ -636,6 +636,7 @@ impl Core {
         self.probe_runner
             .probe_outbound_url(&self.outbound_router, &options)
             .await
+            .map(|delay| OutboundProbeOutcome::Reachable { delay })
     }
 
     /// The listen address of a bound inbound, by tag.
