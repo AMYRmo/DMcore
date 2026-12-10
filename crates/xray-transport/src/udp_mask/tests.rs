@@ -347,7 +347,7 @@ fn held_datagrams_stop_at_the_budget() {
 #[test]
 fn udphop_is_refused() {
     let hop = HysteriaCarrierConfig {
-        udp_hop: crate::stream::H3UdpHopConfig {
+        udp_hop: crate::quic::H3UdpHopConfig {
             ports: vec![4000, 4001],
             interval_min: Duration::from_secs(30),
             interval_max: Duration::from_secs(30),
