@@ -1853,7 +1853,7 @@ pub async fn open_autoselect_tcp_stream(
                     loser = Some(std::mem::replace(&mut *second_fut, Box::pin(async { (usize::MAX, Err(CoreError::NoSupportedOutbound)) })));
                     break (plan.steps[0], result.1);
                 }
-                result = second_fut => {
+                result = &mut *second_fut => {
                     loser = Some(std::mem::replace(&mut first, Box::pin(async { (usize::MAX, Err(CoreError::NoSupportedOutbound)) })));
                     break (plan.steps[1], result.1);
                 }
