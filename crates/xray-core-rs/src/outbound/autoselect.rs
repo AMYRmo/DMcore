@@ -73,13 +73,12 @@ pub const DEFAULT_IDLE_AFTER: Duration = Duration::from_secs(180);
 pub const DEFAULT_SWITCH_RATIO_PERMILLE: u32 = 300;
 pub const DEFAULT_SWITCH_MIN_GAIN: Duration = Duration::from_millis(60);
 pub const DEFAULT_MIN_DWELL: Duration = Duration::from_secs(60);
-/// Failover switches are capped at one per FAILOVER_DWELL (1.0.25): without
-/// it the core flips members on every probe result while an operator resets
-/// the probes, so the tunnel never settles on one member. The dial plan
-/// still retries the alternatives on every connection, so traffic keeps
-/// flowing through the fallbacks meanwhile. Startup grace is exempt —
-/// finding the first working member must stay fast.
-pub const FAILOVER_DWELL: Duration = Duration::from_secs(10);
+/// Recovery switches (a dead member coming back) are capped at one per
+/// RECOVERY_DWELL: the 10 s [`FAILOVER_DWELL`] guarantee does NOT cover
+/// recovery — a revived member takes over promptly, but two recoveries
+/// inside 3 s still do not churn the selection. Startup grace is exempt,
+/// like failover.
+pub const RECOVERY_DWELL: Duration = Duration::from_secs(3);
 pub const DEFAULT_MAX_ATTEMPTS: i32 = 3;
 pub const DEFAULT_MAX_REPLAY_BYTES: i32 = 64 * 1024;
 pub const DEFAULT_CONCURRENCY: i32 = 8;
@@ -648,9 +647,6 @@ struct GroupInner {
     events: Vec<SwitchEvent>,
     last_traffic: Option<Instant>,
     idle: bool,
-    /// Last sampled group-level downlink counter (accounting is per selected
-    /// outbound node, and the group is that node).
-    group_counter_value: u64,
     hedge: HedgeBucket,
     live: HashMap<u64, LiveConnection>,
     next_conn_id: u64,
@@ -713,7 +709,6 @@ impl AutoselectGroup {
                 // for idleAfter after creation and only then goes idle.
                 last_traffic: Some(now),
                 idle: false,
-                group_counter_value: 0,
                 hedge: HedgeBucket::new(now),
                 live: HashMap::new(),
                 next_conn_id: 0,
@@ -924,17 +919,21 @@ impl AutoselectGroup {
 
     /// Mirror of Go `sampleCountersLocked`: the monitor feeds the member's
     /// current downlink counter value; any move means bytes arrived.
+    ///
+    /// The relay passes a cumulative per-member counter (see
+    /// `AutoselectRelay`), so a call always carries fresh evidence when
+    /// bytes flowed; `last_bytes_at` is refreshed on every call with a
+    /// non-zero counter regardless of whether the value moved, so a
+    /// stalled member is never kept alive by a stale equality.
     pub fn note_bytes(&self, tag: &str, downlink: u64) {
         let mut inner = self.inner.lock().unwrap();
         let now = Instant::now();
         if let Some(&i) = inner.by_tag.get(tag) {
             let m = &mut inner.members[i];
-            if downlink != m.counter_value {
-                if downlink > 0 {
-                    m.last_bytes_at = Some(now);
-                }
-                m.counter_value = downlink;
+            if downlink > 0 {
+                m.last_bytes_at = Some(now);
             }
+            m.counter_value = downlink;
         }
     }
 
@@ -945,21 +944,6 @@ impl AutoselectGroup {
         if let Some(m) = inner.members.get_mut(index) {
             m.probing = false;
             m.probe_started = None;
-        }
-    }
-
-    /// Group-level downlink accounting: the registry counts bytes under the
-    /// group tag, not the member's, so a moving counter is credited to the
-    /// member currently selected.
-    pub fn note_group_bytes(&self, downlink: u64) {
-        let mut inner = self.inner.lock().unwrap();
-        if downlink != inner.group_counter_value {
-            if downlink > 0 {
-                if let Some(sel) = inner.selected {
-                    inner.members[sel].last_bytes_at = Some(Instant::now());
-                }
-            }
-            inner.group_counter_value = downlink;
         }
     }
 
@@ -1070,11 +1054,18 @@ impl AutoselectGroup {
     }
 
     /// Forces every new connection onto one member; an empty tag returns to
-    /// automatic selection. Reports whether the member exists.
+    /// automatic selection. Reports whether the member exists. Pinning a
+    /// member that is already dead is refused: a dead pin would stick the
+    /// selection on a member that cannot serve.
     pub fn pin(&self, tag: &str) -> bool {
         let mut inner = self.inner.lock().unwrap();
-        if !tag.is_empty() && !inner.by_tag.contains_key(tag) {
-            return false;
+        if !tag.is_empty() {
+            let Some(&i) = inner.by_tag.get(tag) else {
+                return false;
+            };
+            if inner.members[i].state == MemberState::Dead {
+                return false;
+            }
         }
         inner.pinned = tag.to_owned();
         let now = Instant::now();
@@ -1163,8 +1154,14 @@ impl GroupInner {
         }
         if !self.pinned.is_empty() {
             if let Some(&i) = self.by_tag.get(&self.pinned) {
-                self.set_selected_locked(i, REASON_PINNED, now, cfg);
-                return self.selected;
+                // A pin is a preference, not a promise to a corpse: while
+                // the pinned member is dead, selection falls through to
+                // automatic selection (and re-asserts the pin when the
+                // member recovers, since this branch runs again then).
+                if self.members[i].state != MemberState::Dead {
+                    self.set_selected_locked(i, REASON_PINNED, now, cfg);
+                    return self.selected;
+                }
             }
         }
         let cur = self.selected;
@@ -1250,6 +1247,16 @@ impl GroupInner {
                             return false;
                         }
                     }
+                }
+                // A member real traffic just recovered carries no delay
+                // sample (so its score is None) but is proven working:
+                // do not trade it away for a probed member until its own
+                // probe lands.
+                if self.members[cur]
+                    .last_passive_ok
+                    .is_some_and(|t| now.duration_since(t) < cfg.active_interval)
+                {
+                    return false;
                 }
                 true
             }
@@ -1482,12 +1489,17 @@ impl GroupInner {
                 // 1.0.25: a pin is a promise — a recovering member must not
                 // drag the selection away from the pinned one (the
                 // pin/recovered fight in the 1.0.23 on-device log).
+                // Recovery still goes through the recovery dwell
+                // (RECOVERY_DWELL, not the 10 s failover dwell): two
+                // recoveries inside 3 s do not churn the selection.
                 if was_not_alive
                     && was_down
                     && self.pinned.is_empty()
                     && self
                         .selected
                         .is_some_and(|s| self.members[s].state == MemberState::Dead)
+                    && (self.in_grace_locked(now)
+                        || now.duration_since(self.last_switch) >= RECOVERY_DWELL)
                 {
                     self.set_selected_locked(index, REASON_RECOVERED, now, cfg);
                 }
@@ -1559,11 +1571,14 @@ impl GroupInner {
                 let was_down = m.state == MemberState::Dead;
                 m.state = MemberState::Alive;
                 // 1.0.25: a pin is a promise — see record_outcome_locked.
+                // Recovery goes through the recovery dwell (see above).
                 if was_down
                     && self.pinned.is_empty()
                     && self
                         .selected
                         .is_some_and(|s| self.members[s].state == MemberState::Dead)
+                    && (self.in_grace_locked(now)
+                        || now.duration_since(self.last_switch) >= RECOVERY_DWELL)
                 {
                     // Borrow of `m` ends here: `set_selected_locked` needs
                     // `&mut self`. The member update above is complete.
@@ -1782,11 +1797,13 @@ mod tests {
     }
 
     #[test]
-    fn pin_survives_member_recovery() {
+    fn pin_is_a_preference_when_the_pinned_member_is_dead() {
         // 1.0.25: a recovering member used to drag the selection away from
         // the pinned one (the pin/recovered fight in the 1.0.23 on-device
-        // log). Pin proxy@1, kill it, then revive proxy@0: the selection
-        // must stay on proxy@1.
+        // log). Pin proxy@1, kill it, then revive proxy@0: while the
+        // pinned member is dead the selection falls through to the
+        // healthy member instead of sticking on the corpse (audit-1029
+        // M15); when the pinned member recovers, the pin re-asserts.
         let g = group(&["proxy@0", "proxy@1"]);
         assert_eq!(g.select(), Some(0));
         g.record_probe(0, Err("dial failed".to_owned()));
@@ -1794,8 +1811,15 @@ mod tests {
         assert_eq!(g.selected_tag().as_deref(), Some("proxy@1"));
         assert!(g.pin("proxy@1"));
         g.record_probe(1, Err("dial failed".to_owned()));
+        // Both members are dead: nothing usable to fall through to.
         assert_eq!(g.selected_tag().as_deref(), Some("proxy@1"));
+        // Pinning a member that is already dead is refused.
+        assert!(!g.pin("proxy@1"));
         g.record_probe(0, Ok(Duration::from_millis(120)));
+        // The pinned member is still dead, so the revived member serves.
+        assert_eq!(g.selected_tag().as_deref(), Some("proxy@0"));
+        g.record_probe(1, Ok(Duration::from_millis(90)));
+        // The pinned member recovered: the pin re-asserts.
         assert_eq!(g.selected_tag().as_deref(), Some("proxy@1"));
     }
 
@@ -1824,6 +1848,26 @@ mod tests {
         }
         g.record_probe(1, Err("dial failed".to_owned()));
         assert_eq!(g.selected_tag().as_deref(), Some("proxy@2"));
+        // Recovery switches go through their own dwell (RECOVERY_DWELL,
+        // 3 s — not the 10 s failover dwell): proxy@2 dies right after
+        // taking over, and proxy@1 recovers inside the recovery dwell,
+        // so the selection must stay on proxy@2 for now.
+        g.record_probe(2, Err("dial failed".to_owned()));
+        assert_eq!(g.selected_tag().as_deref(), Some("proxy@2"));
+        g.record_probe(1, Ok(Duration::from_millis(100)));
+        assert_eq!(g.selected_tag().as_deref(), Some("proxy@2"));
+        // proxy@1 dies again, then the last switch ages past the
+        // recovery dwell (but not the failover dwell): reviving it now
+        // recovers the selection onto proxy@1.
+        g.record_probe(1, Err("dial failed".to_owned()));
+        g.record_probe(1, Err("dial failed".to_owned()));
+        assert_eq!(status(&g)["members"][1]["state"], "dead");
+        {
+            let mut inner = g.inner.lock().unwrap();
+            inner.last_switch = Instant::now() - RECOVERY_DWELL - Duration::from_secs(1);
+        }
+        g.record_probe(1, Ok(Duration::from_millis(100)));
+        assert_eq!(g.selected_tag().as_deref(), Some("proxy@1"));
     }
 
     #[test]
