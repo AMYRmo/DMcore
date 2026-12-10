@@ -4,6 +4,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* ABI version. Compile-time check: reject any other major before
+ * interpreting the minor. Within major 1 a newer minor only adds symbols,
+ * capability bits, enum values, or size-negotiated struct tails. The
+ * runtime getters xray_ffi_version_major() / xray_ffi_version_minor()
+ * report the same values. */
+#define XRAY_FFI_ABI_MAJOR 1
+#define XRAY_FFI_ABI_MINOR 19
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -251,6 +259,12 @@ typedef enum XrayFfiCapability {
   XRAY_FFI_CAPABILITY_AUTOSELECT = 1u << 31
 } XrayFfiCapability;
 
+/* ABI 1.19, AETHER. Bit 32 lives outside the 32-bit capability enum above:
+ * use this define (or xray_ffi_capabilities_ex()) to test it. Aether is
+ * the in-process WARP/MASQUE core; see the xray_aether_* declarations at
+ * the end of this header. */
+#define XRAY_FFI_CAPABILITY_AETHER (1ull << 32)
+
 /* ABI 1.9. Outcome written by xray_core_probe_outbound_url through an int32_t.
  * Failure kinds mirror the outbound health snapshot's lastFailureKind. */
 typedef enum XrayOutboundProbeFailureKind {
@@ -266,6 +280,9 @@ typedef enum XrayOutboundProbeFailureKind {
 uint32_t xray_ffi_version_major(void);
 uint32_t xray_ffi_version_minor(void);
 uint64_t xray_ffi_capabilities(void);
+/* ABI 1.19. Same value as xray_ffi_capabilities(); the forward-compatible
+ * query for capability bits >= 32 (AETHER). */
+uint64_t xray_ffi_capabilities_ex(void);
 
 /* ABI 1.5, PROFILE_IMPORT plus the selected outbound capability.
  * VLESS links require ABI 1.17, PROFILE_IMPORT and VLESS_PROFILE_IMPORT.
@@ -615,6 +632,95 @@ XrayStatus xray_tun_stats(
     XrayCoreHandle *handle,
     XrayTunStats *stats,
     XrayError **error);
+
+/* ABI 1.19, AETHER. The vendored Aether core (WARP/MASQUE, v2.4.0)
+ * driven in-process instead of as a separate process. The vendored crate
+ * already exports its own aether_* symbols, so DMcore's surface is
+ * prefixed xray_aether_* to avoid duplicate symbols; call these names.
+ * Every function returns XrayStatus and reports through the XrayError **
+ * out-parameter with the ordinary ownership contract; a panic anywhere
+ * becomes XRAY_STATUS_PANIC. JSON answers use the buffer/written
+ * snapshot pattern: *written is always the JSON length, a null buffer is
+ * a size query, a short buffer is BUFFER_TOO_SMALL. Job ids and identity
+ * ids are the vendored core's own uint64_t handles. A job poll answers
+ * {"state":"running"} or {"state":"done","result":{...}}; the inner
+ * result is the job's own ok/error reply -- read its "ok" field, a
+ * failed scan or registration is reported there, not as an FFI status. */
+XrayStatus xray_aether_version(
+    char *buffer, size_t buffer_len, size_t *written, XrayError **error);
+/* Starts the whole Aether pipeline from a JSON array of CLI-arg strings
+ * (the exact CLI the app already builds) and returns the job id in
+ * job_id. A null arguments pointer means an empty argv. Poll the job
+ * with xray_aether_job_poll: {"state":"closed"} on a clean exit,
+ * {"state":"stopped"} on cancel, an error result on failure. One
+ * session at a time; starting a second fails with INVALID_ARGUMENT. */
+XrayStatus xray_aether_core_start(
+    const char *arguments, uint64_t *job_id, XrayError **error);
+XrayStatus xray_aether_job_poll(
+    uint64_t job_id, char *buffer, size_t buffer_len, size_t *written,
+    XrayError **error);
+/* Asks a running Aether job to stop. The poll then reports
+ * {"state":"stopped"}. Cancelling a finished job is a no-op. */
+XrayStatus xray_aether_job_cancel(uint64_t job_id, XrayError **error);
+/* Frees an Aether job's registry slot (cancelling it first). Freeing an
+ * unknown id is a no-op. */
+XrayStatus xray_aether_job_free(uint64_t job_id, XrayError **error);
+/* Opens (provisioning if needed) the identity at payload["path"] as a
+ * job. Payload JSON: {"path", "transport"? ("masque"|"wireguard"),
+ * "model"?, "locale"?, "team"?}. The done result carries
+ * {"identity": <id>, "summary": {...}, "path": "..."}. */
+XrayStatus xray_aether_identity_open(
+    const char *payload, uint64_t *job_id, XrayError **error);
+/* Writes the summary of a live identity handle as JSON (device_id,
+ * ipv4, ipv6, organization, gateway_proxy, assigned_endpoint,
+ * has_masque_cert, cert_issued_at, cert_usable). */
+XrayStatus xray_aether_identity_summary(
+    uint64_t identity_id, char *buffer, size_t buffer_len, size_t *written,
+    XrayError **error);
+/* Frees an identity handle. Unknown ids are a no-op. */
+XrayStatus xray_aether_identity_free(uint64_t identity_id, XrayError **error);
+/* Starts an endpoint scan as a job. Payload JSON: {"transport"?,
+ * "mode"?, "ip"?, "profile"?, "ports"?, "excluded"?, "ech"?}. The done
+ * result carries {"endpoint": "ip:port"}. Cancellable mid-scan. */
+XrayStatus xray_aether_scan_start(
+    uint64_t identity_id, const char *payload, uint64_t *job_id,
+    XrayError **error);
+/* Starts an endpoint verification as a job (same payload shape as the
+ * scan). */
+XrayStatus xray_aether_verify_start(
+    uint64_t identity_id, const char *payload, uint64_t *job_id,
+    XrayError **error);
+/* Starts a WARP tunnel as a job. Payload JSON carries the tunnel
+ * settings (transport, endpoint, listeners, exit location, and the
+ * identity's keys). */
+XrayStatus xray_aether_tunnel_start(
+    uint64_t identity_id, const char *payload, uint64_t *job_id,
+    XrayError **error);
+/* Starts a device registration as a job. Payload JSON carries the
+ * registration request (team, model, locale). */
+XrayStatus xray_aether_register_start(
+    const char *payload, uint64_t *job_id, XrayError **error);
+/* Starts a Zero Trust team sign-in as a job. Payload JSON carries the
+ * team sign-in request. The done result carries the session id. */
+XrayStatus xray_aether_team_sign_in(
+    const char *payload, uint64_t *job_id, XrayError **error);
+/* Requests a team sign-in code for a session (payload JSON). */
+XrayStatus xray_aether_team_code_request(
+    const char *payload, uint64_t *job_id, XrayError **error);
+/* Re-sends the team sign-in code for a session. */
+XrayStatus xray_aether_team_code_resend(
+    uint64_t session_id, uint64_t *job_id, XrayError **error);
+/* Submits a team sign-in code for a session. */
+XrayStatus xray_aether_team_code_submit(
+    uint64_t session_id, const char *code, uint64_t *job_id,
+    XrayError **error);
+/* Frees a team session. Unknown ids are a no-op. */
+XrayStatus xray_aether_team_session_free(
+    uint64_t session_id, XrayError **error);
+/* Sets the Zero Trust team token used by later team calls. */
+XrayStatus xray_aether_team_token_set(const char *token, XrayError **error);
+/* Clears the Zero Trust team token. */
+XrayStatus xray_aether_team_token_clear(XrayError **error);
 
 #ifdef __cplusplus
 }
