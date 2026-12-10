@@ -149,6 +149,17 @@ export_android_toolchain_env() {
   export CXX_i686_linux_android="$bin_dir/clang++"
   export CXX_x86_64_linux_android="$bin_dir/clang++"
 
+  # armv7: plain clang + the cc crate's bare --target=arm-none-linux-android
+  # defaults to an ARM arch older than armv5te, so ring's x25519 asm
+  # (strd/ldrd) fails to assemble (armv7 run 48632044265, round 18).
+  # The NDK's triple-prefixed armv7a-linux-androideabi24-clang driver
+  # defaults to -march=armv7-a; restore that explicitly for armv7 only
+  # (the other targets need no -march: their bare triples already imply
+  # a new enough arch). CFLAGS/CXXFLAGS_<target> are honoured by the cc
+  # crate (including .S assembly) and by the cmake crate.
+  export CFLAGS_armv7_linux_androideabi="-march=armv7-a"
+  export CXXFLAGS_armv7_linux_androideabi="-march=armv7-a"
+
   export AR_aarch64_linux_android="$llvm_ar"
   export AR_armv7_linux_androideabi="$llvm_ar"
   export AR_i686_linux_android="$llvm_ar"
