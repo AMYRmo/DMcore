@@ -47,7 +47,7 @@ use xray_config::{
 };
 use xray_config::{OutboundProtocol, TrojanOutboundSettings, Shadowsocks2022OutboundSettings};
 use xray_proxy::dns::DnsOutbound as ProxyDnsOutbound;
-use xray_proxy::hysteria::outbound::{
+use xray_proxy::hysteria::{
     DialPlan, Hysteria2Outbound, HysteriaSession, HysteriaStreamLimits as ProxyHysteriaLimits,
     HysteriaUdp, UdpHop,
 };
@@ -284,7 +284,7 @@ impl OutboundHealthFailure {
     pub(crate) fn from_probe_error(err: &crate::StartupProbeError) -> Self {
         use crate::StartupProbeError;
         match err {
-            StartupProbeError::UnsupportedUrl | StartupProbeError::Core { .. } => {
+            StartupProbeError::UnsupportedUrl(_) | StartupProbeError::Core { .. } => {
                 Self::Transport
             }
             StartupProbeError::Timeout { .. } => Self::Timeout,
@@ -1700,7 +1700,23 @@ impl tokio::io::AsyncWrite for TransportStreamBox {
     }
 }
 
-impl xray_transport::TransportStream for TransportStreamBox {}
+impl xray_transport::TransportStream for TransportStreamBox {
+    fn poll_read_direct(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        output: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_read_direct(cx, output)
+    }
+
+    fn poll_write_direct(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        input: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.0).poll_write_direct(cx, input)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Autoselect TCP dial path (hedged, replayable, connection-tracked)
