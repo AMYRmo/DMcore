@@ -1803,6 +1803,11 @@ pub async fn connect(
     let engine_config = config.engine_config().map_err(TransportError::Kcp)?;
     let masks = Masks::new(&config.masks, config.noise.as_ref()).map_err(TransportError::Kcp)?;
     if let (Some(realm), Some(env)) = (&config.realm, realm) {
+        // Deliberately NOT looped over candidates: the peer is not one
+        // of them. `realm::establish` introduces the socket to the
+        // server through STUN/rendezvous and returns the address that
+        // answered the punch; `candidates` is only an emptiness guard
+        // here, so a second address would never be tried.
         if candidates.is_empty() {
             return Err(TransportError::Kcp(io::Error::new(
                 io::ErrorKind::AddrNotAvailable,
@@ -1827,25 +1832,42 @@ pub async fn connect(
         ));
     }
     if let Some(xicmp) = &config.xicmp {
-        let peer = candidates.first().copied().ok_or_else(|| {
-            TransportError::Kcp(io::Error::new(
-                io::ErrorKind::AddrNotAvailable,
-                "no mKCP server address",
-            ))
-        })?;
-        let client = crate::xicmp::XicmpClient::connect(xicmp, peer.ip(), protector)
-            .await
-            .map_err(|error| TransportError::Kcp(io::Error::other(error)))?;
-        return Ok(KcpStream::start(
-            KcpSocket::Xicmp(Box::new(client)),
-            crate::canonicalize_socket_addr(peer),
-            masks,
-            next_conversation(),
-            engine_config,
-            None,
+        // `xicmp` takes a destination IP per candidate, so a dead first
+        // address used to end the whole dial. Loop like the plain tail
+        // below, keeping the last error.
+        let mut last_error = None;
+        for &peer in candidates {
+            match crate::xicmp::XicmpClient::connect(xicmp, peer.ip(), protector.clone())
+                .await
+            {
+                Ok(client) => {
+                    return Ok(KcpStream::start(
+                        KcpSocket::Xicmp(Box::new(client)),
+                        crate::canonicalize_socket_addr(peer),
+                        masks,
+                        next_conversation(),
+                        engine_config,
+                        None,
+                    ));
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        return Err(last_error.map_or_else(
+            || {
+                TransportError::Kcp(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "no mKCP server address",
+                ))
+            },
+            |error| TransportError::Kcp(io::Error::other(error)),
         ));
     }
     if let Some(xdns) = &config.xdns {
+        // Deliberately NOT looped over candidates: the xdns client
+        // talks to its configured DNS resolvers, not to the KCP peer,
+        // so a candidate only labels the peer. A second address would
+        // dial the same resolvers and fail the same way.
         let peer = candidates.first().copied().ok_or_else(|| {
             TransportError::Kcp(io::Error::new(
                 io::ErrorKind::AddrNotAvailable,
