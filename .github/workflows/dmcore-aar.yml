@@ -11,7 +11,7 @@ permissions:
   contents: write
 
 env:
-  AAR_VERSION: 0.10.1-dmcore.1
+  AAR_VERSION: 0.11.0
 
 jobs:
   android-aar:
