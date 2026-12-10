@@ -13,9 +13,16 @@ use xray_proxy::outbound::{
     encode_connect_request, encode_http2_connect_request, http_connect, Http2ConnectRequest,
     HttpAccount, HttpClientError, HttpHeaderTemplate,
 };
-use xray_transport::stream::{
-    apply_masquerade, HeaderMap, Http2ConnectClient, Http2ConnectError, PrefixedStream,
-};
+use xray_transport::http_headers::HeaderMap;
+use xray_transport::masquerade::apply_masquerade;
+use xray_transport::websocket::PrefixedStream;
+// NOTE (wave-3a): `Http2ConnectClient` / `Http2ConnectError` from the deleted
+// `stream::` tree have no flat equivalent in `xray-transport` (the HTTP/2
+// CONNECT client now lives behind `xray_proxy::outbound::http_connect`), so
+// their names are dropped from the imports above and their use-sites below
+// dangle. This file is unmounted dead code anyway — it still builds on the
+// deleted `StreamCarrier` — and needs a rewrite-or-delete decision in the
+// CI-fix round; do not mount it as-is.
 use zeroize::Zeroizing;
 
 const ALPN_HTTP11: &[u8] = b"http/1.1";
