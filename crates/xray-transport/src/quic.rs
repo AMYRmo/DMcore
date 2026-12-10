@@ -53,7 +53,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::quic_carrier::{quinn_varint, H3Error};
 use crate::quic_congestion::{
-    bbr_for_profile, BbrProfile, BrutalRate, Installed, STANDARD_RUNS_XRAY_BBR,
+    bbr_for_profile, BbrProfile, BrutalRate, ControllerSwitch, Installed, SwitchedFactory,
+    STANDARD_RUNS_XRAY_BBR,
 };
 use crate::{memory_class, MemoryClass, SocketProtector, TransportError, TransportStream};
 
@@ -112,6 +113,14 @@ pub struct QuicConfig {
     pub version: QuicVersion,
     /// Fails closed before opening a socket when true.
     pub debug: bool,
+    /// The length of the connection IDs this end issues, as quic-go's
+    /// `Transport.ConnectionIDLength`. `None` keeps the endpoint's
+    /// default. Applied to the endpoint config by
+    /// [`endpoint_config_for`].
+    pub connection_id_len: Option<u8>,
+    /// quic-go's `InitialPacketSize`: the first packets' size, never
+    /// lowered by black-hole detection. `None` keeps Quinn's 1200.
+    pub initial_packet_size: Option<u16>,
 }
 
 impl Default for QuicConfig {
@@ -133,6 +142,8 @@ impl Default for QuicConfig {
             disable_chrome_parrot: false,
             version: QuicVersion::V1,
             debug: false,
+            connection_id_len: None,
+            initial_packet_size: None,
         }
     }
 }
@@ -157,6 +168,20 @@ impl QuicConfig {
             return Err(TransportError::TlsConfig(
                 "quic max connection receive window is below the initial window".to_owned(),
             ));
+        }
+        if let Some(len) = self.connection_id_len {
+            if len > 20 {
+                return Err(TransportError::TlsConfig(format!(
+                    "quic connection ID length {len} exceeds the 20-byte maximum"
+                )));
+            }
+        }
+        if let Some(size) = self.initial_packet_size {
+            if size < 1200 {
+                return Err(TransportError::TlsConfig(format!(
+                    "quic initial packet size {size} is below the 1200-byte minimum"
+                )));
+            }
         }
         Ok(())
     }
@@ -251,6 +276,72 @@ fn quinn_transport_config(
     quic: &QuicConfig,
     datagrams: Option<(usize, usize, u16)>,
 ) -> Result<quinn::TransportConfig, TransportError> {
+    let (transport, _) = quinn_transport_config_switched(quic, datagrams, false)?;
+    Ok(transport)
+}
+
+/// The endpoint config for a flat QUIC dial: the default, plus the
+/// configured connection-ID length. A set length makes the endpoint
+/// issue IDs of exactly that length (MASQUE's 4 bytes, WARP's 20),
+/// instead of Quinn's own.
+pub fn endpoint_config_for(quic: &QuicConfig) -> quinn::EndpointConfig {
+    let mut endpoint = quinn::EndpointConfig::default();
+    if let Some(len) = quic.connection_id_len {
+        let len = usize::from(len);
+        endpoint
+            .cid_generator(move || Box::new(quinn_proto::RandomConnectionIdGenerator::new(len)));
+    }
+    endpoint
+}
+
+/// [`quinn_client_config`] that also returns the controller switch when
+/// the configured congestion cannot be expressed by quinn's built-ins:
+/// `ForceBrutal` (a fixed-rate Brutal sender), and the BBR profiles
+/// Xray's own BBR sender implements. The caller installs the controller
+/// once the handshake completes (see
+/// [`H3QuicConfig::installed_controller`]); until then the connection
+/// runs quinn's NewReno startup sender, as Xray's connections do. When
+/// no switch is returned the client config is complete on its own.
+pub fn quinn_client_config_switched(
+    rustls_config: Arc<rustls::ClientConfig>,
+    quic: &QuicConfig,
+) -> Result<(QuinnClientConfig, Option<Arc<ControllerSwitch>>), TransportError> {
+    quic.validate()?;
+    let (transport, switch) = quinn_transport_config_switched(quic, None, true)?;
+    Ok((
+        quinn_client_config_with_transport(rustls_config, transport)?,
+        switch,
+    ))
+}
+
+/// [`quinn_client_config_switched`] with QUIC DATAGRAM buffers, for
+/// MASQUE and other datagram users.
+pub fn quinn_client_config_with_datagrams_switched(
+    rustls_config: Arc<rustls::ClientConfig>,
+    quic: &QuicConfig,
+    datagram_buffers: (usize, usize, u16),
+) -> Result<(QuinnClientConfig, Option<Arc<ControllerSwitch>>), TransportError> {
+    quic.validate()?;
+    let (transport, switch) =
+        quinn_transport_config_switched(quic, Some(datagram_buffers), true)?;
+    Ok((
+        quinn_client_config_with_transport(rustls_config, transport)?,
+        switch,
+    ))
+}
+
+/// Build the transport config, optionally through the switched
+/// controller factory. With `switched` false this is the old flat
+/// behaviour exactly (and `ForceBrutal` still errors, so callers that
+/// cannot install a switch keep failing closed); with it true, a
+/// congestion choice quinn cannot express starts on the switched
+/// factory and the caller installs the real controller after the
+/// handshake.
+fn quinn_transport_config_switched(
+    quic: &QuicConfig,
+    datagrams: Option<(usize, usize, u16)>,
+    switched: bool,
+) -> Result<(quinn::TransportConfig, Option<Arc<ControllerSwitch>>), TransportError> {
     let mut transport = quinn::TransportConfig::default();
     transport.max_idle_timeout(Some(
         quinn::IdleTimeout::try_from(quic.max_idle_timeout)
@@ -259,6 +350,9 @@ fn quinn_transport_config(
     transport.keep_alive_interval(Some(quic.keep_alive_period));
     transport.stream_receive_window(quinn::VarInt::from_u32(quic.stream_receive_window));
     transport.receive_window(quinn::VarInt::from_u32(quic.connection_receive_window));
+    if let Some(size) = quic.initial_packet_size {
+        transport.initial_mtu(size).min_mtu(size);
+    }
     if quic.disable_path_mtu_discovery {
         transport.mtu_discovery_config(None);
     }
@@ -269,31 +363,64 @@ fn quinn_transport_config(
         );
     }
     // Congestion control is a compile-time type in quinn: Reno and BBR
-    // are its built-ins, selected here; Brutal is registered by the
-    // Hysteria module on its own endpoint.
-    match quic.congestion {
+    // are its built-ins, selected here; Brutal and Xray's BBR profiles
+    // are installed post-handshake through a `ControllerSwitch` (as the
+    // masked-QUIC carrier does), never by silently running quinn BBR.
+    let switch = match quic.congestion {
         QuicCongestion::Reno => {
             transport.congestion_controller_factory(Arc::new(
                 quinn::congestion::NewRenoConfig::default(),
             ));
+            None
         }
         QuicCongestion::Bbr => {
-            transport.congestion_controller_factory(Arc::new(
-                quinn::congestion::BbrConfig::default(),
-            ));
+            // Xray's own BBR sender implements the conservative and
+            // aggressive profiles (and the standard profile when the
+            // build runs it); quinn's BBR is only the fallback for a
+            // profile-less BBR choice.
+            let wants_xray_bbr = match quic.bbr_profile.as_deref() {
+                Some("conservative") | Some("aggressive") => true,
+                Some("standard") => STANDARD_RUNS_XRAY_BBR,
+                _ => false,
+            };
+            if switched && wants_xray_bbr {
+                let switch = Arc::new(ControllerSwitch::default());
+                transport.congestion_controller_factory(Arc::new(SwitchedFactory(
+                    Arc::clone(&switch),
+                )));
+                Some(switch)
+            } else {
+                transport.congestion_controller_factory(Arc::new(
+                    quinn::congestion::BbrConfig::default(),
+                ));
+                None
+            }
         }
-        QuicCongestion::ForceBrutal { .. } => {
-            return Err(TransportError::TlsConfig(
-                "force-brutal needs the Hysteria endpoint; use the hysteria module".to_owned(),
-            ));
+        QuicCongestion::ForceBrutal { up_bps } => {
+            if !switched {
+                return Err(TransportError::TlsConfig(
+                    "force-brutal needs the Hysteria endpoint; use the hysteria module"
+                        .to_owned(),
+                ));
+            }
+            if up_bps == 0 {
+                return Err(TransportError::TlsConfig(
+                    "force-brutal needs a positive uplink rate".to_owned(),
+                ));
+            }
+            let switch = Arc::new(ControllerSwitch::default());
+            transport.congestion_controller_factory(Arc::new(SwitchedFactory(Arc::clone(
+                &switch,
+            ))));
+            Some(switch)
         }
-    }
+    };
     if let Some((receive, send, frame_size)) = datagrams {
         transport.datagram_receive_buffer_size(Some(receive));
         transport.datagram_send_buffer_size(send);
         transport.advertised_datagram_frame_size(Some(frame_size));
     }
-    Ok(transport)
+    Ok((transport, switch))
 }
 
 /// Open a QUIC connection to `addr` from a protected UDP socket.
@@ -301,12 +428,14 @@ fn quinn_transport_config(
 /// The socket is bound on a wildcard address, protected through
 /// `socket_protector` before any I/O, and handed to the endpoint. The
 /// caller supplies the quinn client config (built by
-/// [`quinn_client_config`]).
+/// [`quinn_client_config`]); `quic` supplies the endpoint config, so a
+/// configured connection-ID length is honoured on this flat path too.
 pub async fn connect_quic(
     addr: SocketAddr,
     server_name: &str,
     client_config: QuinnClientConfig,
     socket_protector: Option<&dyn SocketProtector>,
+    quic: &QuicConfig,
 ) -> Result<QuicConnection, TransportError> {
     let bind_addr: SocketAddr = if addr.is_ipv4() {
         "0.0.0.0:0".parse().expect("valid bind address")
@@ -318,7 +447,7 @@ pub async fn connect_quic(
         crate::protect_std_udp_socket(&socket, Some(protector))?;
     }
     let mut endpoint = Endpoint::new(
-        quinn::EndpointConfig::default(),
+        endpoint_config_for(quic),
         None,
         socket,
         Arc::new(quinn::TokioRuntime),
@@ -523,11 +652,10 @@ impl H3Congestion {
         }
     }
 
-    /// The flat congestion this choice starts with. Brutal starts as BBR
-    /// with its profile: the post-handshake Brutal install the old H3
-    /// dialer performed (quinn controller swap once the peer's rate is
-    /// known) is not available through the flat QUIC config, so a Brutal
-    /// dial runs BBR and reports it as such.
+    /// The flat congestion this choice starts with. `Brutal` starts as
+    /// BBR with its profile until the post-handshake install runs (see
+    /// [`quinn_client_config_switched`]); `ForceBrutal` runs Brutal at
+    /// its fixed rate once installed the same way.
     pub fn to_quic_congestion(self) -> QuicCongestion {
         match self {
             Self::Reno => QuicCongestion::Reno,
@@ -650,8 +778,8 @@ pub struct H3QuicConfig {
     pub initial_packet_size: Option<u16>,
     /// The length of the connection IDs this end issues, as quic-go's
     /// `Transport.ConnectionIDLength`. `None` keeps the carrier's default.
-    /// Quinn does not expose this knob; a set value is recorded but the
-    /// connection issues Quinn's own IDs.
+    /// Carried into [`QuicConfig`] by [`to_quic_config`] and applied to
+    /// the endpoint by [`endpoint_config_for`].
     pub connection_id_len: Option<u8>,
     /// Xray-core's ChromeParrot: shape the handshake like Chrome's, as
     /// Xray's Hysteria, XHTTP H3 and XDRIVE H3 dialers do unless
@@ -757,6 +885,8 @@ impl H3QuicConfig {
             disable_chrome_parrot: !self.chrome_parrot,
             version: QuicVersion::V1,
             debug: self.debug,
+            connection_id_len: self.connection_id_len,
+            initial_packet_size: self.initial_packet_size,
         };
         Ok(config)
     }
