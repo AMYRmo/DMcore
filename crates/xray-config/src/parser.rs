@@ -1919,8 +1919,11 @@ impl Parser<'_> {
             self.error(format!("{user_path}.id"), "vless user id is not a valid UUID");
             return None;
         }
-        let encryption = parse_vless_encryption(self,
-            self.optional_string_at(&user, "encryption", format!("{user_path}.encryption")),
+        let encryption_value = self
+            .optional_string_at(&user, "encryption", format!("{user_path}.encryption"));
+        let encryption = parse_vless_encryption(
+            self,
+            encryption_value,
             format!("{user_path}.encryption"),
         )?;
         let flow = self
