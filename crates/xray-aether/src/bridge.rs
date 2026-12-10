@@ -166,12 +166,40 @@ pub fn job_free(id: u64) -> Result<(), AetherError> {
     Ok(())
 }
 
+/// Removes every `AETHER_*` environment variable from this process.
+///
+/// The vendored Aether core configures itself through process-global env
+/// vars, and its `cli::parse_args` only ever sets (or appends to) them —
+/// it never clears one. Without a reset here, a previous run's DNS,
+/// ECH, fragment, peer, Psiphon/Tor and TLS-fingerprint settings leak
+/// into the next run, and the two append vars (`AETHER_TOR_BRIDGES`,
+/// `AETHER_TOR_PT`) accumulate across runs. Every job-starting function
+/// in this module calls this first, so each job — session, register,
+/// scan, verify, tunnel, team sign-in — starts from a clean slate, and
+/// the mid-run mutations the vendored core itself makes (e.g.
+/// `AETHER_UPSTREAM` / `AETHER_MASQUE_HTTP2` for reverse carriers) stay
+/// contained to that run. Vars the caller set through
+/// `aetherSetEnvironmentVariable` are re-applied by the argv this job
+/// was started with; nothing outside the argv is meant to survive.
+fn clear_aether_env() {
+    let stale: Vec<String> = std::env::vars_os()
+        .filter_map(|(key, _)| key.into_string().ok())
+        .filter(|key| key.starts_with("AETHER_"))
+        .collect();
+    for key in stale {
+        std::env::remove_var(key);
+    }
+}
+
 /// Runs the whole Aether pipeline from a JSON array of CLI-arg strings —
 /// the exact CLI the app already builds (`AetherArgs.kt`). Returns the job
 /// id; poll it for `{"state": "closed"}` / `{"state": "stopped"}` or an
 /// error. The argv is validated by the core itself (`cli::parse_args`);
-/// a bad flag fails the job, not this call.
+/// a bad flag fails the job, not this call. Every `AETHER_*` env var is
+/// removed first (see [`clear_aether_env`]), so no setting leaks in from
+/// a previous run.
 pub fn core_start(argv: &[String]) -> Result<u64, AetherError> {
+    clear_aether_env();
     let text = serde_json::to_string(argv).map_err(|err| {
         AetherError::InvalidArgument(format!("the argv is not usable json: {err}"))
     })?;
@@ -192,7 +220,9 @@ pub fn core_start(argv: &[String]) -> Result<u64, AetherError> {
 /// "locale"?, "team"?}`. Transport names follow
 /// `aether::api::Transport::parse`: `wg`/`wireguard`/`warp` mean WireGuard,
 /// anything else means MASQUE.
+/// Every `AETHER_*` env var is removed first (see [`clear_aether_env`]).
 pub fn identity_open(payload: &str) -> Result<u64, AetherError> {
+    clear_aether_env();
     let reply = call_json(payload, |arg| unsafe {
         aether::ffi::aether_identity_open(arg)
     })?;
@@ -222,7 +252,9 @@ pub fn identity_free(id: u64) -> Result<(), AetherError> {
 /// Starts an endpoint scan as a job. The done result carries
 /// `{"endpoint": "ip:port"}`. Payload: `{"transport"?, "mode"?, "ip"?,
 /// "profile"?, "ports"?, "excluded"?, "ech"?}`. Cancellable mid-scan.
+/// Every `AETHER_*` env var is removed first (see [`clear_aether_env`]).
 pub fn scan_start(identity: u64, payload: &str) -> Result<u64, AetherError> {
+    clear_aether_env();
     let reply = call_json(payload, |arg| unsafe {
         aether::ffi::aether_scan_start(identity, arg)
     })?;
@@ -237,7 +269,9 @@ pub fn scan_start(identity: u64, payload: &str) -> Result<u64, AetherError> {
 /// Verifies one endpoint as a job. The done result carries
 /// `{"reachable": bool}`. Payload: `{"peer", "transport"?, "socks"?,
 /// "http"?, "profile"?, "keepalive"?, "ech"?}`.
+/// Every `AETHER_*` env var is removed first (see [`clear_aether_env`]).
 pub fn verify_start(identity: u64, payload: &str) -> Result<u64, AetherError> {
+    clear_aether_env();
     let reply = call_json(payload, |arg| unsafe {
         aether::ffi::aether_verify_start(identity, arg)
     })?;
@@ -252,7 +286,9 @@ pub fn verify_start(identity: u64, payload: &str) -> Result<u64, AetherError> {
 /// Opens one tunnel to a pinned peer as a job. The done result carries
 /// `{"state": "closed"}` (the tunnel ended on its own) or
 /// `{"state": "stopped"}` (cancelled). Same payload shape as verify.
+/// Every `AETHER_*` env var is removed first (see [`clear_aether_env`]).
 pub fn tunnel_start(identity: u64, payload: &str) -> Result<u64, AetherError> {
+    clear_aether_env();
     let reply = call_json(payload, |arg| unsafe {
         aether::ffi::aether_tunnel_start(identity, arg)
     })?;
@@ -271,8 +307,10 @@ pub fn tunnel_start(identity: u64, payload: &str) -> Result<u64, AetherError> {
 
 /// Starts a Zero Trust email sign-in as a job; the done result carries
 /// `{"token": "..."}`. Payload: `{"team", "client_id"?, "client_secret"?,
-/// "token"?, "email"?}`.
+/// "token"?, "email"?}`. Every `AETHER_*` env var is removed first
+/// (see [`clear_aether_env`]); the payload carries the team details.
 pub fn team_sign_in(payload: &str) -> Result<u64, AetherError> {
+    clear_aether_env();
     let reply = call_json(payload, |arg| unsafe {
         aether::ffi::aether_team_sign_in(arg)
     })?;
@@ -285,8 +323,10 @@ pub fn team_sign_in(payload: &str) -> Result<u64, AetherError> {
 }
 
 /// Requests a Zero Trust login code by email as a job; the done result
-/// carries `{"session": <id>, "email": "..."}`.
+/// carries `{"session": <id>, "email": "..."}`. Every `AETHER_*` env var
+/// is removed first (see [`clear_aether_env`]).
 pub fn team_code_request(payload: &str) -> Result<u64, AetherError> {
+    clear_aether_env();
     let reply = call_json(payload, |arg| unsafe {
         aether::ffi::aether_team_code_request(arg)
     })?;
