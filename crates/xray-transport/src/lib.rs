@@ -11,16 +11,17 @@
 //! in the flat modules:
 //!
 //! * [`TransportStream`] — a byte stream over `tokio::io::{AsyncRead,
-//!   AsyncWrite}` with the direct-I/O hooks the relay and Vision need.
-//! * [`TransportConnector`] / [`TcpConnector`] — dial one target.
-//! * [`TransportDialer`] (`dialer`) — the full dialer: security +
-//!   transport selection, candidate racing, chaining.
-//! * [`TlsConnector`] (`tls`) — TLS via the vendored shaped-rustls.
-//! * [`RealityTlsEngine`] / [`RealityTlsSessionProvider`]
-//!   (`reality_connector`, `reality_rustls`) — REALITY.
-//! * [`websocket`], [`xhttp`], [`grpc`], [`quic`] — the stream
-//!   transports, as flat modules with the same names the old
-//!   `stream/*` tree used.
+///   AsyncWrite}` with the direct-I/O hooks the relay and Vision need.
+/// * [`TransportConnector`] / [`TcpConnector`] — dial one target.
+/// * [`TransportDialer`] (`dialer`) — the full dialer: security +
+///   transport selection, candidate racing, chaining. It also owns
+///   [`TransportLayer`] and the pooled gRPC/XHTTP handles, which used to
+///   live in the deleted `stream/*` tree.
+/// * [`TlsConnector`] (`tls`) — TLS via the vendored shaped-rustls.
+/// * [`RealityTlsEngine`] / [`RealityTlsSessionProvider`]
+///   (`reality_connector`, `reality_rustls`) — REALITY.
+/// * [`websocket`], [`xhttp`], [`grpc`], [`quic`], [`kcp`], [`masque`],
+///   [`xdrive`] — the stream transports, as flat modules.
 //! * [`mask`] — the unified FinalMask API (TCP fragment, UDP noise,
 //!   ClientHello fragmentation) over the `fragment` / `udp_noise`
 //!   primitives.
@@ -74,7 +75,6 @@ mod reality_rustls;
 mod reality_spider;
 mod route_probe;
 mod socket_options;
-pub mod stream;
 mod system_records;
 pub mod tcp;
 mod tls;
@@ -98,7 +98,10 @@ pub fn validate_tls_server_name(server_name: &str) -> Result<(), TransportError>
     tls::parse_tls_server_name(server_name).map(|_| ())
 }
 
-pub use dialer::TransportDialer;
+pub use dialer::{
+    GrpcTransport, TransportDialer, TransportLayer, XhttpConnectTarget, XhttpHttpVersion,
+    XhttpTransport, XhttpXmuxPolicy,
+};
 pub use dns::{
     dns_response_matches_query, exchange_dns_https_h2, exchange_dns_quic_candidates,
     select_name_server_indices, CachingDnsResolver, CompiledNameServerPolicies,
@@ -106,13 +109,17 @@ pub use dns::{
     DnsQueryTransport, DnsQueryTransportKind, DnsResolver, NameServer, NameServerPolicy,
     NameServerTransport, SystemDnsResolver, SystemRouteDnsResolver,
 };
-pub use grpc::{GrpcConfig, GrpcStream, GrpcTransport};
+pub use grpc::{GrpcConfig, GrpcStream};
 pub use happy_eyeballs::{connect_tcp_dual_stack, connect_tcp_happy_eyeballs, HappyEyeballsConfig};
+pub use kcp::{KcpConfig, KcpHeader, KcpMask, KcpStream};
 pub use mask::{FinalMask, TcpMask, UdpMask};
 pub use memory_class::{memory_class, set_memory_class, MemoryClass};
 pub use network_change::NetworkChanges;
 pub(crate) use penetrating_tls::{CapturedStream, Carrier, PenetratingTlsStream, ServerReadLog};
-pub use quic::{QuicConfig, QuicConnection, QuicStream};
+pub use quic::{
+    H3BbrProfile, H3Congestion, H3QuicConfig, H3QuicVersion, H3UdpHopConfig, QuicConfig,
+    QuicConnection, QuicStream,
+};
 pub use reality_connector::{RealityTlsSession, RealityTlsSessionProvider};
 pub use reality_runtime::{
     RealityHandshakeContextProvider, RealityRuntimeEngine, SystemRealityHandshakeContextProvider,
@@ -131,7 +138,15 @@ pub use tcp::{connect_tcp_stream, connect_tcp_target};
 pub use tls::{plain_tls_client_hello_bytes, TlsConnector, WarpTls};
 pub use utls_profiles::draw_modern_fingerprint;
 pub use websocket::{connect_websocket, encode_early_data, HttpUpgradeConfig, WebSocketConfig};
-pub use xhttp::{XhttpConfig, XhttpMode, XhttpTransport};
+pub use xhttp::{
+    XhttpConfig, XhttpConfigInput, XhttpEndpoint, XhttpMetadataPlacement, XhttpMode,
+    XhttpModeSelection, XhttpPaddingMethod, XhttpPaddingPlacement, XhttpRange, XhttpScheme,
+    XhttpUplinkDataPlacement,
+};
+pub use xdrive::{
+    keep_alive_for, XdriveConfig, XdriveHttpConfig, XdriveS3, XdriveStorageConfig,
+    XdriveTemplate, XdriveTransport, XdriveTuning,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectorConfig {
@@ -272,8 +287,6 @@ pub enum TransportError {
     Kcp(std::io::Error),
     #[error("realm socket failed: {0}")]
     RealmSocket(std::io::Error),
-    #[error(transparent)]
-    Http2Connect(#[from] stream::Http2ConnectError),
     #[error("reality handshake failed: {0}")]
     Reality(#[from] reality::RealityError),
     #[error("REALITY live TLS completion is not implemented")]
