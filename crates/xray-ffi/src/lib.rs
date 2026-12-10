@@ -2,6 +2,8 @@ mod tun_admission;
 pub use tun_admission::*;
 mod profile_import;
 pub use profile_import::xray_profile_import_json;
+mod aether;
+pub use aether::*;
 
 use bytes::Bytes;
 use libc::{c_char, c_int, c_void};
@@ -30,7 +32,7 @@ use xray_tun::TunTcpSlowFlowKind;
 use zeroize::Zeroize;
 
 pub const XRAY_FFI_ABI_MAJOR: u32 = 1;
-pub const XRAY_FFI_ABI_MINOR: u32 = 18;
+pub const XRAY_FFI_ABI_MINOR: u32 = 19;
 
 pub const XRAY_FFI_CAPABILITY_CONFIG_WARNINGS: u64 = 1 << 0;
 pub const XRAY_FFI_CAPABILITY_GEODATA_SEARCH: u64 = 1 << 1;
@@ -66,6 +68,12 @@ pub const XRAY_FFI_CAPABILITY_TUN_MTU: u64 = 1 << 29;
 pub const XRAY_FFI_CAPABILITY_VLESS_PROFILE_IMPORT: u64 = 1 << 30;
 pub const XRAY_FFI_CAPABILITY_AUTOSELECT: u64 = 1 << 31;
 
+/// Aether (WARP/MASQUE) in-process support (ABI 1.19). Bit 32: the 32
+/// bits of `xray_ffi_capabilities()` were all used, so Aether is the
+/// first bit beyond them; see `xray_ffi_capabilities_ex()` in
+/// `aether.rs` for the forward-compatible query.
+pub const XRAY_FFI_CAPABILITY_AETHER: u64 = 1 << 32;
+
 pub const XRAY_FFI_CAPABILITIES: u64 = XRAY_FFI_CAPABILITY_CONFIG_WARNINGS
     | XRAY_FFI_CAPABILITY_GEODATA_SEARCH
     | XRAY_FFI_CAPABILITY_SOCKET_PROTECTION
@@ -97,7 +105,8 @@ pub const XRAY_FFI_CAPABILITIES: u64 = XRAY_FFI_CAPABILITY_CONFIG_WARNINGS
     | XRAY_FFI_CAPABILITY_OUTBOUND_PROBE_CANCEL
     | XRAY_FFI_CAPABILITY_TUN_MTU
     | XRAY_FFI_CAPABILITY_VLESS_PROFILE_IMPORT
-    | XRAY_FFI_CAPABILITY_AUTOSELECT;
+    | XRAY_FFI_CAPABILITY_AUTOSELECT
+    | XRAY_FFI_CAPABILITY_AETHER;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
