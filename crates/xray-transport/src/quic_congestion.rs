@@ -1325,7 +1325,7 @@ mod tests {
 
     #[test]
     fn xrays_dialers_choose_the_controller_they_install() {
-        use crate::stream::{H3BbrProfile, H3Congestion, H3QuicConfig};
+        use crate::quic::{H3BbrProfile, H3Congestion, H3QuicConfig};
         let config = |congestion| H3QuicConfig {
             congestion,
             brutal_disable_loss_compensation: true,
