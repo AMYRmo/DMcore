@@ -36,6 +36,7 @@ use crate::inbound::{
 };
 use crate::{validate_server_address, BoxedStream, Outbound, OutboundError};
 use std::future::Future;
+use std::pin::Pin;
 
 const VERSION: u8 = 5;
 const COMMAND_CONNECT: u8 = 0x01;
