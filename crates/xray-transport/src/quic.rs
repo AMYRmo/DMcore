@@ -402,3 +402,271 @@ impl TransportStream for QuicStream {
         AsyncWrite::poll_write(self, cx, input)
     }
 }
+
+// ---- HTTP/3 QUIC configuration (moved from the old `stream/xhttp` tree) ----
+//!
+//! `H3QuicConfig` is the `finalmask.quicParams` shape the config layer
+//! builds for XHTTP-over-HTTP/3, MASQUE-over-HTTP/3 and XDRIVE-over-HTTP/3
+//! dials. It lives here, beside the flat [`QuicConfig`] it converts into,
+//! so the dialers that used to read it from `stream::` keep one home for
+//! it. The UDP masks it carries (`udp_noise`, `udp_header_custom`,
+//! `udp_sudoku`, `udp_xdns`, `udp_realm`, `udp_xicmp`, `udp_salamander`)
+//! are applied by the H3 dial path that owns the socket, not here: this
+//! struct is configuration only, and [`H3QuicConfig::to_quic_config`]
+//! maps the fields Quinn understands.
+
+/// Xray's `quicParams.bbrProfile`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum H3BbrProfile {
+    Conservative,
+    #[default]
+    Standard,
+    Aggressive,
+}
+
+/// The QUIC version an H3 dial speaks. V2 through the transport API fails
+/// closed before opening a socket, as [`QuicVersion::validate`] does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum H3QuicVersion {
+    #[default]
+    V1,
+    V2,
+}
+
+/// Congestion control for an H3 dial, as Xray's `quicParams.congestion`
+/// reads it. `Brutal` runs BBR with its profile until a Hysteria server
+/// announces a receive rate; only a Hysteria connection can negotiate it,
+/// and XHTTP rejects it at config time. `ForceBrutal` runs Brutal at a
+/// fixed rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum H3Congestion {
+    /// The `standard` profile: quinn's BBR.
+    BbrStandard,
+    Reno,
+    /// Xray's BBR sender with its conservative profile.
+    BbrConservative,
+    /// Xray's BBR sender with its aggressive profile.
+    BbrAggressive,
+    Brutal {
+        up_bytes_per_second: u64,
+        bbr_profile: H3BbrProfile,
+    },
+    ForceBrutal {
+        bytes_per_second: u64,
+    },
+}
+
+impl H3Congestion {
+    /// The BBR this choice runs, if it is one.
+    pub fn from_bbr_profile(profile: H3BbrProfile) -> Self {
+        match profile {
+            H3BbrProfile::Conservative => Self::BbrConservative,
+            H3BbrProfile::Standard => Self::BbrStandard,
+            H3BbrProfile::Aggressive => Self::BbrAggressive,
+        }
+    }
+
+    /// The flat congestion this choice starts with. Brutal starts as BBR
+    /// with its profile: the post-handshake Brutal install the old H3
+    /// dialer performed (quinn controller swap once the peer's rate is
+    /// known) is not available through the flat QUIC config, so a Brutal
+    /// dial runs BBR and reports it as such.
+    pub fn to_quic_congestion(self) -> QuicCongestion {
+        match self {
+            Self::Reno => QuicCongestion::Reno,
+            Self::BbrStandard | Self::BbrConservative | Self::BbrAggressive => {
+                QuicCongestion::Bbr
+            }
+            Self::Brutal { .. } => QuicCongestion::Bbr,
+            Self::ForceBrutal { bytes_per_second } => QuicCongestion::ForceBrutal {
+                up_bps: bytes_per_second,
+            },
+        }
+    }
+
+    /// The BBR profile name the flat config carries for this choice, if any.
+    pub fn bbr_profile_name(self) -> Option<&'static str> {
+        match self {
+            Self::BbrConservative => Some("conservative"),
+            Self::BbrStandard => Some("standard"),
+            Self::BbrAggressive => Some("aggressive"),
+            Self::Brutal { bbr_profile, .. } => Some(match bbr_profile {
+                H3BbrProfile::Conservative => "conservative",
+                H3BbrProfile::Standard => "standard",
+                H3BbrProfile::Aggressive => "aggressive",
+            }),
+            Self::Reno | Self::ForceBrutal { .. } => None,
+        }
+    }
+}
+
+/// UDP-hop policy for the QUIC carrier, Xray's `udphop` finalmask.
+///
+/// Its modes are Xray's. With `remote` or `remote_once` the first packet
+/// already goes to a random remote address: a port among `ports` and an IP
+/// in `remote_ips`. With `local` or `remote`, each interval moves the
+/// connection to a fresh protected socket, aimed with `remote` at a new
+/// remote address. Zero intervals default to 30 seconds; bounds below five
+/// seconds are rejected by the config layer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct H3UdpHopConfig {
+    pub ports: Vec<u16>,
+    pub interval_min: Duration,
+    pub interval_max: Duration,
+    /// Xray's `intervalLocal`: a new local socket at every interval.
+    pub local: bool,
+    /// Xray's `intervalRemote`: a new remote address at every interval.
+    pub remote: bool,
+    /// Xray's `perConnRemote`: a random remote address once per connection.
+    pub remote_once: bool,
+    /// Xray's `remoteIPs` as networks and prefix lengths. A new remote
+    /// address takes a random IP in one of those of the server's family;
+    /// without one it keeps the server's IP.
+    pub remote_ips: Vec<(std::net::IpAddr, u8)>,
+}
+
+impl H3UdpHopConfig {
+    /// Whether the hop changes anything at all.
+    pub fn is_active(&self) -> bool {
+        self.local || self.remote || self.remote_once
+    }
+}
+
+/// The `finalmask.quicParams` of an H3 dial, as Xray-core's H3 dialer
+/// reads it. Only the fields the flat QUIC config understands reach
+/// [`QuicConfig`]; the UDP masks and the hop policy are read by the dial
+/// path that owns the socket.
+#[derive(Debug, Clone)]
+pub struct H3QuicConfig {
+    pub version: H3QuicVersion,
+    pub initial_stream_receive_window: u64,
+    pub max_stream_receive_window: Option<u64>,
+    pub initial_connection_receive_window: u64,
+    pub max_connection_receive_window: Option<u64>,
+    pub max_idle_timeout: Duration,
+    pub keep_alive_interval: Option<Duration>,
+    pub max_incoming_bidirectional_streams: u64,
+    pub disable_path_mtu_discovery: bool,
+    /// `disableGSO`: send every datagram with its own system call.
+    pub disable_gso: bool,
+    pub congestion: H3Congestion,
+    /// `brutalDisableLossCompensation`: Brutal keeps its exact rate under loss.
+    pub brutal_disable_loss_compensation: bool,
+    pub udp_hop: H3UdpHopConfig,
+    pub udp_noise: Option<crate::udp_noise::UdpNoiseConfig>,
+    /// A `header-custom` UDP mask, at its place among the noise mask.
+    pub udp_header_custom: Option<crate::hysteria::HeaderCustomCarrier>,
+    /// A `sudoku` UDP mask, at its place among the other masks.
+    pub udp_sudoku: Option<crate::hysteria::SudokuCarrier>,
+    /// The `xdns` UDP mask, outside the others, carrying every datagram.
+    pub udp_xdns: Option<std::sync::Arc<crate::xdns::XdnsConfig>>,
+    /// The `realm` UDP mask, outside the others: each connection's socket is
+    /// introduced to the server first.
+    pub udp_realm: Option<std::sync::Arc<crate::realm::RealmConfig>>,
+    /// The `xicmp` UDP mask, outside the others, carrying every datagram in
+    /// ICMP echoes.
+    pub udp_xicmp: Option<std::sync::Arc<crate::xicmp::XicmpConfig>>,
+    /// The `salamander` UDP mask, Gecko's fragments with it, at its place
+    /// among the noise, `header-custom` and `sudoku` masks.
+    pub udp_salamander: Option<crate::hysteria::SalamanderCarrier>,
+    pub debug: bool,
+    /// quic-go's `InitialPacketSize`: the first packets' size, never
+    /// lowered by black-hole detection. `None` keeps Quinn's 1200.
+    pub initial_packet_size: Option<u16>,
+    /// The length of the connection IDs this end issues, as quic-go's
+    /// `Transport.ConnectionIDLength`. `None` keeps the carrier's default.
+    /// Quinn does not expose this knob; a set value is recorded but the
+    /// connection issues Quinn's own IDs.
+    pub connection_id_len: Option<u8>,
+    /// Xray-core's ChromeParrot: shape the handshake like Chrome's, as
+    /// Xray's Hysteria, XHTTP H3 and XDRIVE H3 dialers do unless
+    /// `quicParams.disableChromeParrot` is true. MASQUE never parrots.
+    pub chrome_parrot: bool,
+}
+
+impl Default for H3QuicConfig {
+    fn default() -> Self {
+        Self {
+            version: H3QuicVersion::V1,
+            initial_stream_receive_window: DEFAULT_QUIC_STREAM_RECEIVE_WINDOW as u64,
+            max_stream_receive_window: None,
+            initial_connection_receive_window: DEFAULT_QUIC_CONNECTION_RECEIVE_WINDOW as u64,
+            max_connection_receive_window: None,
+            max_idle_timeout: Duration::from_secs(DEFAULT_QUIC_IDLE_TIMEOUT_SECS),
+            keep_alive_interval: None,
+            max_incoming_bidirectional_streams: 0,
+            disable_path_mtu_discovery: !cfg!(any(
+                target_os = "linux",
+                target_os = "windows",
+                target_os = "macos"
+            )),
+            disable_gso: false,
+            congestion: H3Congestion::BbrStandard,
+            brutal_disable_loss_compensation: false,
+            udp_hop: H3UdpHopConfig::default(),
+            udp_noise: None,
+            udp_header_custom: None,
+            udp_sudoku: None,
+            udp_xdns: None,
+            udp_realm: None,
+            udp_xicmp: None,
+            udp_salamander: None,
+            debug: false,
+            initial_packet_size: None,
+            connection_id_len: None,
+            chrome_parrot: false,
+        }
+    }
+}
+
+impl H3QuicConfig {
+    /// The flat QUIC config this H3 dial starts with. Windows are clamped
+    /// to `u32` (quinn's range); a maximum below its initial window fails
+    /// closed in [`QuicConfig::validate`]. The keep-alive defaults to the
+    /// flat ten seconds when unset; the idle timeout keeps Xray's 300 s.
+    /// `debug: true` fails closed in validation; QUIC v2 fails here, as
+    /// the flat config speaks v1 only.
+    pub fn to_quic_config(
+        &self,
+        server_name: &str,
+        alpn: &[u8],
+    ) -> Result<QuicConfig, TransportError> {
+        if self.version == H3QuicVersion::V2 {
+            return Err(TransportError::TlsConfig(
+                "QUIC v2 is not supported by this transport".to_owned(),
+            ));
+        }
+        let config = QuicConfig {
+            server_name: server_name.to_owned(),
+            alpn: alpn.to_vec(),
+            congestion: self.congestion.to_quic_congestion(),
+            bbr_profile: self
+                .congestion
+                .bbr_profile_name()
+                .map(ToOwned::to_owned),
+            stream_receive_window: u32::try_from(self.initial_stream_receive_window)
+                .unwrap_or(u32::MAX),
+            connection_receive_window: u32::try_from(self.initial_connection_receive_window)
+                .unwrap_or(u32::MAX),
+            max_stream_receive_window: self
+                .max_stream_receive_window
+                .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
+                .unwrap_or(DEFAULT_QUIC_MAX_STREAM_RECEIVE_WINDOW),
+            max_connection_receive_window: self
+                .max_connection_receive_window
+                .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
+                .unwrap_or(DEFAULT_QUIC_MAX_CONNECTION_RECEIVE_WINDOW),
+            max_idle_timeout: self.max_idle_timeout,
+            keep_alive_period: self
+                .keep_alive_interval
+                .unwrap_or_else(|| Duration::from_secs(DEFAULT_QUIC_KEEP_ALIVE_SECS)),
+            disable_path_mtu_discovery: self.disable_path_mtu_discovery,
+            max_incoming_streams: self.max_incoming_bidirectional_streams,
+            disable_gso: self.disable_gso,
+            disable_chrome_parrot: !self.chrome_parrot,
+            version: QuicVersion::V1,
+            debug: self.debug,
+        };
+        Ok(config)
+    }
+}
