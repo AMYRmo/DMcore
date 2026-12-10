@@ -30,7 +30,6 @@ use std::{
 };
 
 use prost::Message;
-use thiserror::Error;
 
 #[cfg(unix)]
 use std::os::unix::fs::FileTypeExt;
