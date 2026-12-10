@@ -1,9 +1,9 @@
 mod stream_http_headers_tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use xray_transport::stream::{
-        apply_masquerade, apply_masquerade_with_versions, serialize_request, BrowserVersions,
-        HeaderMap, VersionOffsets,
+    use xray_transport::http_headers::{serialize_request, HeaderMap};
+    use xray_transport::masquerade::{
+        apply_masquerade, apply_masquerade_with_versions, BrowserVersions, VersionOffsets,
     };
 
     /// 2026-08-07 00:00:00 UTC. The instant the version-distribution fixture is
