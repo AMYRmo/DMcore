@@ -20,6 +20,8 @@
 
 pub mod autoselect;
 pub mod dial;
+pub mod mux;
+pub mod protocol_stream;
 pub mod routing;
 
 use std::collections::{HashMap, HashSet};
@@ -61,7 +63,7 @@ use xray_transport::{
         GeckoPacketSize, HysteriaCarrierConfig, HysteriaClient, HysteriaConfig, HysteriaError,
         HysteriaLimits, HysteriaUdpSession,
     },
-    DnsResolver, TlsClientConfig, TransportDialer,
+    DnsResolver, H3UdpHopConfig, TlsClientConfig, TransportDialer,
 };
 use xray_wireguard::{Client as WireguardClient, Config as WireguardConfig, PeerConfig};
 
@@ -1090,13 +1092,11 @@ impl HysteriaHandle {
                 .gecko_packet_size
                 .as_ref()
                 .and_then(|range| GeckoPacketSize::new(range.from as u16, range.to as u16)),
-            // Port-hopping (`udphop`) runs in the transport carrier, but
-            // its config type (`H3UdpHopConfig`) is not nameable from this
-            // crate — it lives behind `xray_transport::stream`, which the
-            // transport wave has not re-exported. The proxy outbound
-            // validates and carries the `UdpHop`; until the transport
-            // crate exposes a constructor, the carrier runs with the
-            // default (inactive) hop config. See the final report.
+            // Port-hopping (`udphop`) runs in the transport carrier: its
+            // config comes from the same QUIC params the proxy's `UdpHop`
+            // reads (`hysteria_udp_hop_config` below). Inactive when
+            // port-hopping is not configured.
+            udp_hop: hysteria_udp_hop_config(&self.stream),
             ..HysteriaCarrierConfig::default()
         };
         config
@@ -1390,6 +1390,11 @@ struct TcpOutboundInner {
     server: Target,
     stream: StreamSettings,
     mux: Option<MuxSettings>,
+    /// The Mux.Cool pool for this leaf, built at factory time from `mux`
+    /// (`mux::Runtime`). The dial path still opens a fresh carrier per flow;
+    /// consuming the pool is the follow-up, and the pool existing here is
+    /// what lets that land without another factory change.
+    mux_runtime: Option<Arc<mux::Runtime>>,
     proxy: Option<OutboundProxySettings>,
     env: DialEnv,
     wireguard: Option<Arc<WireguardHandle>>,
@@ -2622,8 +2627,9 @@ impl OutboundFactory {
             }
         }
 
-        // Mux is validated at factory time; there is no Mux pool yet, so
-        // every flow opens a fresh carrier (correct, less efficient).
+        // Mux is validated at factory time and the pool built below; every
+        // flow still opens a fresh carrier (correct, less efficient) until
+        // the dial path consumes `mux_runtime`.
         if let Some(outbound) = &proxy_outbound {
             if let Some(mux) = &mux {
                 outbound
@@ -2631,6 +2637,14 @@ impl OutboundFactory {
                     .map_err(CoreError::Outbound)?;
             }
         }
+
+        // The Mux.Cool pool for this leaf, built only where a proxy outbound
+        // exists, mirroring the `check_mux` gate above.
+        let mux_runtime = if proxy_outbound.is_some() {
+            crate::outbound::mux::Runtime::new(&mux, &stream.transport)?.map(Arc::new)
+        } else {
+            None
+        };
 
         let tcp = TcpOutbound {
             tag: tag.to_owned(),
@@ -2640,6 +2654,7 @@ impl OutboundFactory {
                 server: server.clone(),
                 stream: stream.clone(),
                 mux,
+                mux_runtime,
                 proxy,
                 env: env.clone(),
                 wireguard: wireguard.clone(),
@@ -2838,6 +2853,35 @@ fn hy_settings_udp_hop_remote_once(stream: &StreamSettings) -> bool {
         .as_ref()
         .map(|params| params.udp_hop.remote_once)
         .unwrap_or(false)
+}
+
+/// The transport carrier's UDP-hop config for a Hysteria stream, from the
+/// same QUIC params the proxy's `UdpHop` reads (see `hy_settings_udp_hop_*`
+/// above). Inactive — empty ports, all flags false — when port-hopping is
+/// not configured, which is exactly the `Default` the carrier used to run
+/// with (wave-3a: the transport wave's `H3UdpHopConfig` root export makes
+/// the fill possible now).
+fn hysteria_udp_hop_config(stream: &StreamSettings) -> H3UdpHopConfig {
+    H3UdpHopConfig {
+        ports: hy_settings_udp_hop_ports(stream),
+        interval_min: Duration::from_secs(hy_settings_udp_hop_from(stream)),
+        interval_max: Duration::from_secs(hy_settings_udp_hop_to(stream)),
+        local: hy_settings_udp_hop_local(stream),
+        remote: hy_settings_udp_hop_remote(stream),
+        remote_once: hy_settings_udp_hop_remote_once(stream),
+        remote_ips: stream
+            .quic_params
+            .as_ref()
+            .map(|params| {
+                params
+                    .udp_hop
+                    .remote_ips
+                    .iter()
+                    .map(|cidr| (cidr.network(), cidr.prefix()))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
 }
 
 // ---------------------------------------------------------------------------
