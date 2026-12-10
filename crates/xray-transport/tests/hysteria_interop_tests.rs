@@ -197,7 +197,7 @@ const BRUTAL_PAYLOAD: usize = 3 * 1024 * 1024;
 #[tokio::test]
 #[ignore = "requires pinned reference; use check-hysteria-interop.sh or check-native-hysteria-interop.sh"]
 async fn pinned_reference_brutal_paces_both_directions_at_the_negotiated_rate() {
-    use xray_transport::stream::H3Congestion;
+    use xray_transport::H3Congestion;
     // The server sends at up to 100 Mbps but takes only 8 Mbps, about 1 MiB/s
     // (Xray counts 2^20 bits per Mbps, native Hysteria 10^6).
     let server = ReferenceServer::start_with_bandwidth("100 mbps", "8 mbps").await;
@@ -229,7 +229,7 @@ async fn pinned_reference_brutal_paces_both_directions_at_the_negotiated_rate() 
     };
     let brutal = H3Congestion::Brutal {
         up_bytes_per_second: 100 << 17,
-        bbr_profile: xray_transport::stream::H3BbrProfile::Standard,
+        bbr_profile: xray_transport::H3BbrProfile::Standard,
     };
 
     // Upload: Brutal at the server's announced 8 Mbps, not our 100 Mbps.
