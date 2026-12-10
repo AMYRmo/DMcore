@@ -82,8 +82,19 @@ pub async fn snapshot_from_registry(
         let stats = tun.stats().await;
         snapshot.tun_packets_in = stats.inbound_packets;
         snapshot.tun_packets_out = stats.outbound_packets;
-        snapshot.tun_bytes_in = stats.tcp_remote_read_bytes;
-        snapshot.tun_bytes_out = stats.tcp_remote_written_bytes;
+        // Direction is defined at the stack (audit-1029 m29):
+        // `tcp_stack_to_remote` is host -> remote (uplink, the same
+        // direction as `inbound_packets`), `tcp_remote_written` is
+        // remote -> host (downlink, as `outbound_packets`). The old code
+        // read `tcp_remote_read_bytes` here, which has no recorder and
+        // is always 0, so `tun in` always printed 0. The UDP terms keep
+        // their existing directions, which were already correct
+        // (`written` = host -> remote, `read` = remote -> host), so the
+        // byte totals stay comparable with the packet totals.
+        snapshot.tun_bytes_in =
+            stats.tcp_stack_to_remote_bytes + stats.udp_remote_written_bytes;
+        snapshot.tun_bytes_out =
+            stats.tcp_remote_written_bytes + stats.udp_remote_read_bytes;
     }
     snapshot
 }
