@@ -56,16 +56,20 @@ mod fragment;
 pub use fragment::{FragmentPackets, TcpFragmentConfig};
 mod dns;
 pub mod grpc;
+mod h1;
 mod happy_eyeballs;
 pub mod header_custom;
+mod http_headers;
 pub mod hysteria;
 pub mod kcp;
 pub mod mask;
+mod masquerade;
 pub mod masque;
 mod memory_class;
 mod network_change;
 mod penetrating_tls;
 pub mod quic;
+mod quic_carrier;
 mod quic_congestion;
 mod quic_receive_batch;
 pub mod reality;
@@ -117,8 +121,8 @@ pub use memory_class::{memory_class, set_memory_class, MemoryClass};
 pub use network_change::NetworkChanges;
 pub(crate) use penetrating_tls::{CapturedStream, Carrier, PenetratingTlsStream, ServerReadLog};
 pub use quic::{
-    H3BbrProfile, H3Congestion, H3QuicConfig, H3QuicVersion, H3UdpHopConfig, QuicConfig,
-    QuicConnection, QuicStream,
+    H3BbrProfile, H3Congestion, H3Diagnostics, H3QuicConfig, H3QuicVersion, H3UdpHopConfig,
+    QuicConfig, QuicConnection, QuicStream,
 };
 pub use reality_connector::{RealityTlsSession, RealityTlsSessionProvider};
 pub use reality_runtime::{
