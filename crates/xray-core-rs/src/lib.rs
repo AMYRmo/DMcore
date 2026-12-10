@@ -3,7 +3,7 @@
 //! The core owns dialing, transports, routing, observability and the
 //! inbounds, and hands already-connected carriers to the proxy
 //! outbounds' `wrap`. The public API names are the ones `xray-ffi`
-//! (ABI 1.18) and `xray-cli` call — see [`Core`].
+//! (ABI 1.19) and `xray-cli` call — see [`Core`].
 //!
 //! TUN types moved to the `xray-tun` crate in this version and are
 //! re-exported here so the CLI/FFI keep importing them from
@@ -123,6 +123,8 @@ pub enum CoreError {
     LoopbackOutbound,
     #[error("loopback chain too long ({0} hops)")]
     LoopbackChainTooLong(usize),
+    #[error("routing DNS lookup returned more than {limit} addresses")]
+    RoutingDnsAddressLimitExceeded { limit: usize },
     #[error("no supported outbound is configured")]
     NoSupportedOutbound,
     #[error("outbound selector group not found: {0}")]
@@ -328,19 +330,33 @@ impl Core {
         tun_runtime_options: TunOptions,
     ) -> Result<Self, CoreError> {
         let rules = Arc::new(crate::dns::DnsRules::new(config.dns.hosts.clone()));
+        // The destination resolver's fallback is the platform resolver in
+        // System mode (hosts + configured servers first, platform last),
+        // and a fail-closed resolver in StaticOnly mode (hosts +
+        // configured servers only; the platform resolver is deliberately
+        // not a fallback there, it is not silently dropped). In both
+        // modes the dialer's socket protector, when one exists, is
+        // threaded into the configured-server queries so destination DNS
+        // bypasses the tunnel exactly like transport sockets do.
+        let protector = transport_dialer.socket_protector_arc();
         let destination: Arc<dyn DnsResolver> = match tun_runtime_options.dns_bootstrap {
             xray_tun::DnsBootstrapMode::System => {
-                CoreDnsResolver::from_config(Some(&config.dns)).as_resolver()
+                CoreDnsResolver::from_config_with(
+                    Some(&config.dns),
+                    Arc::clone(&platform_dns_resolver),
+                    protector,
+                )
+                .as_resolver()
             }
             xray_tun::DnsBootstrapMode::StaticOnly => {
-                // Static-only bootstrap: hosts + configured servers,
-                // fail closed otherwise. The configured resolver
-                // already consults hosts first; the system resolver is
-                // never used as a fallback here.
-                CoreDnsResolver::from_config(Some(&config.dns)).as_resolver()
+                CoreDnsResolver::from_config_with(
+                    Some(&config.dns),
+                    Arc::new(crate::dns::FailClosedResolver),
+                    protector,
+                )
+                .as_resolver()
             }
         };
-        let _ = platform_dns_resolver;
         let bootstrap: Arc<dyn DnsResolver> = match tun_runtime_options.dns_bootstrap {
             xray_tun::DnsBootstrapMode::System => {
                 Arc::new(xray_transport::SystemDnsResolver)
@@ -593,6 +609,12 @@ impl Core {
         self.outbound_router.factory().rebind_hysteria()
     }
 
+    /// Rebinds the live QUIC sessions after a network change.
+    ///
+    /// Returns 1 as a boolean-ish acknowledgement that the network-change
+    /// notification was fanned out — not a rebound-session count: the
+    /// transport dialer owns the QUIC sessions and exposes no count of
+    /// rebound sessions, so there is no real number to return here.
     pub fn rebind_quic(&self) -> u64 {
         // QUIC sessions are owned by the transport dialer; a network
         // change is fanned out through its network-change notifier.
@@ -762,13 +784,9 @@ impl Core {
                 run_autoselect_monitor(group, router, shutdown).await;
             }));
         }
-        // Reverse bridges.
-        let bridge_handles = crate::reverse::spawn_bridges(
-            &self.config,
-            Arc::clone(&self.outbound_router),
-            self.shutdown.subscribe(),
-        );
-        self.runtime_handles.extend(bridge_handles);
+        // Reverse bridges are unsupported: `crate::reverse` documents
+        // that no control connection is dialled (audit-1029 m17), so
+        // nothing is spawned here.
         // Periodic runtime stats log.
         {
             let registry = Arc::clone(&self.connection_registry);
@@ -953,52 +971,86 @@ async fn serve_tproxy_connection(
     Ok(())
 }
 
-/// One autoselect monitor: probes due members on the group's interval
-/// (active when the group has traffic, standby otherwise) and records
-/// the results. A monitor never dials flows — it only measures.
+/// One autoselect monitor: probes due members and records the results.
+/// A monitor never dials flows — it only measures.
+///
+/// The first round runs immediately (the old code slept the full active
+/// interval first, so nothing was measured for 30 s after start). Between
+/// rounds the monitor ticks every [`MONITOR_TICK`] and wakes early on the
+/// group's notification (traffic, selection change) or shutdown; whether
+/// a member is actually due is the group's own `due_probes` decision
+/// (next-probe time, idle state). Due members are probed concurrently,
+/// up to `settings.concurrency` at once, and a failed primary probe is
+/// retried once against `settings.fallback_probe_url` before the failure
+/// is recorded.
 async fn run_autoselect_monitor(
     group: Arc<crate::outbound::AutoselectGroup>,
     router: Arc<OutboundRouter>,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    // The group is live from core start.
+    group
+        .started
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut first_round = true;
     loop {
-        let interval = if group.is_idle() {
-            group.settings.standby_interval
-        } else {
-            group.settings.active_interval
-        };
-        let interval = if interval.is_zero() {
-            Duration::from_secs(30)
-        } else {
-            interval
-        };
-        tokio::select! {
-            _ = tokio::time::sleep(interval) => {}
-            changed = shutdown.changed() => {
-                let _ = changed;
-                if *shutdown.borrow() {
-                    return;
+        if !first_round {
+            tokio::select! {
+                _ = tokio::time::sleep(crate::outbound::autoselect::MONITOR_TICK) => {}
+                _ = group.notified() => {}
+                changed = shutdown.changed() => {
+                    let _ = changed;
+                    if *shutdown.borrow() {
+                        return;
+                    }
                 }
             }
         }
-        if group.is_idle() && group.started.load(std::sync::atomic::Ordering::Relaxed) {
-            // Standby: only sweep on the sweep interval (the group
-            // tracks its own last sweep; due_probes stays empty
-            // between sweeps).
+        first_round = false;
+        if *shutdown.borrow() {
+            return;
         }
-        for index in group.due_probes() {
-            let Some(tag) = group.member_tags().get(index).cloned() else {
-                group.release_probe(index);
-                continue;
-            };
-            let probe_url = group.settings.probe_url.clone();
-            let timeout = group.settings.probe_timeout;
-            let result = router
-                .probe_outbound(&tag, &probe_url, timeout)
-                .await
-                .map_err(|err| err.to_string());
-            group.record_probe(index, result);
-            group.release_probe(index);
+        let due = group.due_probes();
+        if due.is_empty() {
+            continue;
+        }
+        let concurrency = group.settings.concurrency.max(1) as usize;
+        for batch in due.chunks(concurrency) {
+            let mut handles = Vec::with_capacity(batch.len());
+            for &index in batch {
+                let Some(tag) = group.member_tags().get(index).cloned() else {
+                    // Marked probing by `due_probes` but gone: unmark it
+                    // so a later tick can launch it again.
+                    group.release_probe(index);
+                    continue;
+                };
+                let group = Arc::clone(&group);
+                let router = Arc::clone(&router);
+                let probe_url = group.settings.probe_url.clone();
+                let fallback_url = group.settings.fallback_probe_url.clone();
+                let timeout = group.settings.probe_timeout;
+                handles.push(tokio::spawn(async move {
+                    let result = router
+                        .probe_outbound(&tag, &probe_url, timeout)
+                        .await
+                        .map_err(|err| err.to_string());
+                    let result = match result {
+                        Ok(delay) => Ok(delay),
+                        Err(_) => {
+                            router
+                                .probe_outbound(&tag, &fallback_url, timeout)
+                                .await
+                                .map_err(|err| err.to_string())
+                        }
+                    };
+                    // `record_probe` clears the probing mark, so there
+                    // is no `release_probe` afterwards.
+                    group.record_probe(index, result);
+                }));
+            }
+            for handle in handles {
+                let _ = handle.await;
+            }
             if *shutdown.borrow() {
                 return;
             }
