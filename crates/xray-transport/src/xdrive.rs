@@ -42,11 +42,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{ready, Context, Poll};
 use std::time::{Duration, SystemTime};
+use std::pin::Pin;
 
 use async_compression::tokio::bufread::GzipDecoder;
 use bytes::{Buf, Bytes};
 use http::{HeaderName, HeaderValue, Method, Request};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{mpsc, Semaphore};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::Instant;
@@ -56,7 +57,7 @@ use zeroize::Zeroizing;
 
 use crate::quic::H3QuicConfig;
 use crate::XhttpXmuxPolicy;
-use crate::{BoxedTransportStream, TlsClientConfig, TransportDialer, TransportError};
+use crate::{BoxedTransportStream, TlsClientConfig, TransportDialer, TransportError, TransportStream};
 
 /// How an XDRIVE outbound reaches an HTTP storage, as Xray-core's
 /// `newServiceClient` reads the stream.
@@ -173,7 +174,6 @@ pub fn keep_alive_for(h_keep_alive_period_secs: i64) -> Option<Duration> {
 }
 
 // ---- The tuning of a session -------------------------------------
-use std::time::Duration;
 
 const DEFAULT_SEGMENT_BYTES: usize = 512 * 1024;
 const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_millis(20);
@@ -289,7 +289,7 @@ pub(crate) fn for_slot_store(tuning: &XdriveTuning) -> Params {
 }
 
 // ---- Where a session's objects live ------------------------------
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{ UNIX_EPOCH };
 
 use rand::{rngs::OsRng, RngCore};
 
@@ -394,10 +394,8 @@ fn go_parse_int(s: &str) -> Option<i64> {
 }
 
 // ---- The storage interface ---------------------------------------
-use std::fmt;
 
 use async_trait::async_trait;
-use bytes::Bytes;
 
 /// Why a storage request failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -452,11 +450,9 @@ pub(crate) trait Storage: Send + Sync + fmt::Debug {
 
 // ---- The local storage -------------------------------------------
 use std::fs;
-use std::io::{self, Write as _};
+use std::io::{ Write as _ };
 use std::path::{Path, PathBuf};
 
-use async_trait::async_trait;
-use bytes::Bytes;
 
 
 /// Files this prefix starts are being written; nobody lists or reads them.
@@ -668,17 +664,12 @@ where
 }
 
 // ---- The segment engine ------------------------------------------
-use std::collections::HashMap;
-use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
-use std::time::Duration;
+use std::sync::atomic::{ AtomicBool };
+use std::task::{ Waker };
 
-use bytes::Bytes;
 use futures_util::future::join_all;
-use tokio::sync::{mpsc, Notify, Semaphore};
-use tokio::time::{sleep, Instant, MissedTickBehavior};
+use tokio::sync::{ Notify };
+use tokio::time::{ sleep, MissedTickBehavior };
 
 
 /// A writer holds back a growing buffer for at most this many flush ticks,
@@ -1330,10 +1321,10 @@ async fn discard_loop(
 }
 
 // ---- One session as a byte stream -------------------------------------------
-//!
-//! Xray-core v26.10.31's `Conn` in segments only: what is written goes to
-//! the storage under one prefix, what is read comes from the other. (The
-//! slots path of the old tree is deferred; see the module docs.)
+//
+// Xray-core v26.10.31's `Conn` in segments only: what is written goes to
+// the storage under one prefix, what is read comes from the other. (The
+// slots path of the old tree is deferred; see the module docs.)
 
 /// How long a stream dropped without a shutdown keeps storing what it had
 /// buffered and its end mark. Xray-core's `Close` blocks for as long as
@@ -2815,9 +2806,6 @@ pub(crate) fn error_code(payload: &[u8]) -> String {
 use std::future::Future;
 
 use base64::Engine as _;
-use bytes::Bytes;
-use http::Method;
-use xray_proxy::go_url;
 
 
 /// `defaultCheckRedirect`: the most requests one call sends.
@@ -3038,18 +3026,18 @@ where
 }
 
 // ---- The HTTP client of the HTTP storages -------------------------------
-//!
-//! As Xray-core v26.10.31's `client.go` reaches a storage through Go's
-//! `net/http` transport: one connection per host until it answers over
-//! HTTP/1.1 (then up to the storage's concurrency), a shared HTTP/2
-//! connection, one HTTP/3 connection per host when `alpn` is exactly
-//! `["h3"]`, Chrome's `fetch` headers, transparent gzip, and a request
-//! that made no progress for 60 seconds failing as stalled.
-//!
-//! The HTTP/1.1 framing and response parsing are hand-rolled here: the old
-//! tree's `stream::http_headers` and `stream::xhttp::h1::PendingResponse`
-//! went away with `stream/`. The HTTP/2 connection mirrors Go's transport
-//! settings; HTTP/3 is a plain `h3` client on a Quinn connection.
+//
+// As Xray-core v26.10.31's `client.go` reaches a storage through Go's
+// `net/http` transport: one connection per host until it answers over
+// HTTP/1.1 (then up to the storage's concurrency), a shared HTTP/2
+// connection, one HTTP/3 connection per host when `alpn` is exactly
+// `["h3"]`, Chrome's `fetch` headers, transparent gzip, and a request
+// that made no progress for 60 seconds failing as stalled.
+//
+// The HTTP/1.1 framing and response parsing are hand-rolled here: the old
+// tree's `stream::http_headers` and `stream::xhttp::h1::PendingResponse`
+// went away with `stream/`. The HTTP/2 connection mirrors Go's transport
+// settings; HTTP/3 is a plain `h3` client on a Quinn connection.
 
 /// A request that made no progress for this long fails.
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -3652,7 +3640,8 @@ async fn read_h1_body(
                 .await
                 .map_err(net_error)?;
             progress.alive();
-            Ok((raw, length as usize <= limit && raw.len() as u64 == length))
+            let raw_len = raw.len() as u64;
+            Ok((raw, length as usize <= limit && raw_len == length))
         }
         H1Framing::Close => {
             let mut raw = Vec::new();
@@ -4071,7 +4060,7 @@ fn build_request(prepared: &Prepared<'_>) -> Result<Request<()>, ServiceError> {
 /// One HTTP/3 connection: a request sender and the driver that pumps it.
 /// Dropping the last clone aborts the driver, closing the connection.
 pub(crate) struct H3Client {
-    send_request: tokio::sync::Mutex<h3::client::SendRequest<h3_quinn::Connection, Bytes>>,
+    send_request: tokio::sync::Mutex<h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>>,
     driver: JoinHandle<()>,
 }
 
@@ -4095,7 +4084,7 @@ impl H3Client {
             .await
             .map_err(|error| ServiceError::Network(format!("http3: {error}")))?;
         let driver = tokio::spawn(async move {
-            let _ = driver.await;
+            let _ = driver.wait_idle().await;
         });
         Ok(Self {
             send_request: tokio::sync::Mutex::new(send_request),
@@ -4551,13 +4540,13 @@ fn take_idle(host: &HostConnections) -> Option<ProgressStream> {
 }
 
 // ---- What the HTTP storages of one outbound share --------------------------
-//!
-//! The connections every session's requests go over, and a client apart
-//! for tokens, which no session's connection carries. Unlike the old tree
-//! there is no per-session XMUX lease rotation here: sessions share one
-//! client, and a connection is retired only when it stops answering. The
-//! `xmux` numbers are still read (and a zero `hKeepAlivePeriod` still
-//! means Chrome's 45 seconds, through [`keep_alive_for`]).
+//
+// The connections every session's requests go over, and a client apart
+// for tokens, which no session's connection carries. Unlike the old tree
+// there is no per-session XMUX lease rotation here: sessions share one
+// client, and a connection is retired only when it stops answering. The
+// `xmux` numbers are still read (and a zero `hKeepAlivePeriod` still
+// means Chrome's 45 seconds, through [`keep_alive_for`]).
 
 /// The connections of one outbound's storage.
 pub(crate) struct HttpShared {
@@ -4650,18 +4639,10 @@ pub(crate) fn token_expiry(now: Instant, lifetime: i64) -> Instant {
 }
 
 // ---- The s3 service ----------------------------------------------
-use std::collections::HashSet;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime};
 
-use async_trait::async_trait;
-use bytes::Bytes;
 use hmac::{Hmac, KeyInit, Mac};
-use http::Method;
 use sha2::{Digest, Sha256};
-use tokio::sync::Semaphore;
-use xray_proxy::go_url::{self, Encoding};
-use zeroize::Zeroizing;
+use xray_proxy::go_url::{ Encoding };
 
 
 /// Xray-core's `driveMaxAttempts`.
@@ -5588,18 +5569,8 @@ impl Storage for S3Storage {
 }
 
 // ---- The google-drive service ------------------------------------
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use async_trait::async_trait;
 use base64::Engine as _;
-use bytes::Bytes;
-use http::Method;
-use tokio::sync::Semaphore;
-use tokio::time::Instant;
-use xray_proxy::go_url::{self, Encoding};
-use zeroize::Zeroizing;
 
 
 pub(crate) const DRIVE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
@@ -6521,18 +6492,8 @@ impl DriveStorage {
 }
 
 // ---- The template service ----------------------------------------
-use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use async_trait::async_trait;
 use base64::Engine as _;
-use bytes::Bytes;
-use http::Method;
-use serde_json::Value;
-use tokio::sync::Semaphore;
-use tokio::time::Instant;
-use zeroize::Zeroizing;
 
 
 /// Xray-core's `flatSeparator`.
