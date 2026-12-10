@@ -5,6 +5,13 @@
 //! goes away, instead of resetting the child. Like Xray-core, a stalled child
 //! therefore delays its siblings' downlink frames (head-of-line blocking).
 use super::*;
+use super::protocol_stream;
+use std::io;
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use xray_config::StreamTransport;
+use xray_routing::{Network as RoutingNetwork, TargetAddr as RoutingTargetAddr};
+use xray_transport::{BoxedTransportStream, TransportStream};
 use bytes::Bytes;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -787,6 +794,18 @@ async fn idle_loop(shared: Arc<Shared>) {
     }
 }
 
+/// One received Mux datagram: the child it arrived on and its payload.
+///
+/// The old shared `datagram::Datagram` lives in the unmounted `datagram.rs`;
+/// the pool's UDP session carries its own copy until the dial path wires it
+/// (wave-3a: `datagram.rs` still references the deleted `StreamCarrier` and
+/// the dead `trojan`/`socks`/`vmess`/`shadowsocks`/`masque` UDP sessions).
+#[derive(Debug, Clone)]
+pub(crate) struct Datagram {
+    pub(crate) source: Target,
+    pub(crate) payload: Vec<u8>,
+}
+
 pub(crate) struct UdpSession {
     target: Target,
     reader: AsyncMutex<Child>,
@@ -809,7 +828,7 @@ impl UdpSession {
         writer.flush().await?;
         Ok(())
     }
-    pub(super) async fn recv(&self) -> Result<datagram::Datagram, CoreError> {
+    pub(super) async fn recv(&self) -> Result<Datagram, CoreError> {
         let mut reader = self.reader.lock().await;
         let mut bytes = vec![0; wire::MAX_PAYLOAD];
         let n = reader.read(&mut bytes).await?;
@@ -817,7 +836,7 @@ impl UdpSession {
             return Err(closed().into());
         }
         bytes.truncate(n);
-        Ok(datagram::Datagram {
+        Ok(Datagram {
             source: reader.source.clone().unwrap_or_else(|| self.target.clone()),
             payload: bytes,
         })
