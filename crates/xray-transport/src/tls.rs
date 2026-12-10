@@ -1081,11 +1081,13 @@ impl ClientHelloCustomizer for CapturingCustomizer {
             Some(inner) => inner.build_client_hello_plan(context)?,
             None => None,
         };
-        let capture: Arc<dyn rustls::client::CapturesClientHello> =
-            Arc::clone(&self.capture);
+        // Clone the concrete Arc first, then coerce at the binding:
+        // `Arc::clone` infers its type from the annotation and rejects
+        // the concrete argument. `with_capture` takes the Arc by value.
+        let capture: Arc<dyn rustls::client::CapturesClientHello> = self.capture.clone();
         let plan = match plan.take() {
-            Some(plan) => plan.with_capture(&capture),
-            None => rustls::client::ClientHelloPlan::new().with_capture(&capture),
+            Some(plan) => plan.with_capture(capture),
+            None => rustls::client::ClientHelloPlan::new().with_capture(capture),
         };
         Ok(Some(plan))
     }
@@ -1120,7 +1122,6 @@ pub fn plain_tls_client_hello_bytes(config: &TlsClientConfig) -> Result<Vec<u8>,
     let mut connection = rustls::client::ClientConnection::new(Arc::new(client_config), server_name)
         .map_err(|error| TransportError::TlsConfig(error.to_string()))?;
     let mut flight = Vec::new();
-    use rustls::Connection;
     let _ = connection.write_tls(&mut flight);
     if let Some(hello) = capture.take() {
         return Ok(hello);
