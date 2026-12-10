@@ -79,7 +79,7 @@ pub use xray_tun::{
 };
 /// Hysteria2 stream limits (the proxy type, re-exported for the FFI
 /// `xray_core_set_hysteria_stream_limits` path).
-pub use xray_proxy::hysteria::outbound::HysteriaStreamLimits;
+pub use xray_proxy::hysteria::HysteriaStreamLimits;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -90,14 +90,11 @@ use xray_config::{CoreConfig, InboundConfig, InboundProtocol, RoutingConfig};
 use xray_runtime::Shutdown;
 use xray_transport::{DnsResolver, TransportDialer, TransportError};
 
-use crate::connection::ConnectionRegistry;
 use crate::dns::CoreDnsResolver;
 use crate::fake_dns::FakeDns;
 use crate::health::{run_observatory, ObservatoryRuntime};
-use crate::outbound::{OutboundFactory, OutboundGraph, OutboundRouter};
 use crate::policy::PolicyStore;
-use crate::runtime_log::RuntimeLogger;
-use crate::startup_probe::{OutboundProbeOutcome, ProbeRunner, StartupProbeOptions};
+use crate::startup_probe::ProbeRunner;
 use crate::tun::{TunDriver, TunRuntimeOptions as TunOptions};
 use crate::udp_ingress::UdpRelayTable;
 
