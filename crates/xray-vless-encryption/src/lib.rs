@@ -17,7 +17,7 @@ pub use session::Client;
 pub use stream::EncryptedStream;
 
 #[cfg(feature = "fuzzing")]
-pub use stream::fuzzing;
+pub mod fuzzing;
 
 use std::io;
 
