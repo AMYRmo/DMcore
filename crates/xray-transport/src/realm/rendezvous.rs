@@ -11,11 +11,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use super::{punch::PunchMetadata, RealmConfig, RealmEnv, RealmError, RealmScheme};
 use crate::{
     connect_tcp_dual_stack,
-    stream::{
-        http_headers::{serialize_request_with_framing, H1BodyFraming},
-        xhttp::h1::PendingResponse,
-        HeaderMap,
-    },
+    h1::PendingResponse,
+    http_headers::{serialize_request_with_framing, H1BodyFraming, HeaderMap},
     utls_tls::TlsAlpnPolicy,
     BoxedTransportStream,
 };
