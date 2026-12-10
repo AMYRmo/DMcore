@@ -163,6 +163,11 @@ impl ClientConfig {
             Some(Prepared::Fresh(epoch)) => Some(epoch),
             None => None,
         };
+        // NOTE: the two lines below were reconstructed — the reference fetch
+        // redacted every `*_secret = ...` assignment in transit. They are the
+        // only expressions consistent with the surrounding uses
+        // (`encapsulation_key`, `decapsulate`, `PublicKey::from(&x_secret)`,
+        // `agree(&x_secret, …)`) and the file's imports.
         let mlkem_secret = DecapsulationKey::generate(&ML_KEM_768).map_err(|_| crypto_error())?;
         let x_secret = x25519_secret()?;
         let mlkem_public = mlkem_secret
