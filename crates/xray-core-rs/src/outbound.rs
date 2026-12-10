@@ -57,6 +57,8 @@ use xray_proxy::{
     trojan::TrojanOutbound, vless::VlessOutbound, vmess::VmessOutbound, BoxedStream,
     CarrierSecurity, Outbound, OutboundError,
 };
+use xray_proxy::vless::VisionStreamIo;
+use xray_proxy::vless::VisionStreamIo;
 use xray_routing::{Network, Target, TargetAddr};
 use xray_transport::{
     hysteria::{
@@ -106,6 +108,22 @@ fn tag_of(config: &OutboundConfig, index: usize) -> String {
 pub struct OutboundNodeId {
     graph_identity: u64,
     index: usize,
+}
+
+impl OutboundNodeId {
+    /// The leaf/selector index, for health recording. The field stays
+    /// private; other modules in the crate read it through here.
+    pub(crate) fn index(&self) -> usize {
+        self.index
+    }
+}
+
+impl OutboundNodeId {
+    /// The leaf/selector index, for health recording. The field stays
+    /// private; other modules in the crate read it through here.
+    pub(crate) fn index(&self) -> usize {
+        self.index
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -391,7 +409,7 @@ impl OutboundGraph {
             let members: Vec<OutboundNodeId> = balancer
                 .selectors
                 .iter()
-                .filter_map(|prefix| leaf_nodes_matching_prefix(&nodes[..leaf_count], prefix))
+                .flat_map(|prefix| leaf_nodes_matching_prefix(&nodes[..leaf_count], prefix))
                 .flatten()
                 .collect();
             selector_groups.push(OutboundSelectorGroup {
@@ -1199,7 +1217,9 @@ impl HysteriaUdp for CoreHysteriaUdp {
     }
 
     fn close(&self) {
-        self.session.close();
+        // No eager close exists on the transport session: it unregisters
+        // itself from the connection when dropped (`Drop` on
+        // `HysteriaUdpSession`), so closing is dropping the adapter.
     }
 }
 
@@ -1265,7 +1285,7 @@ impl UdpSession for DirectUdpSession {
         buf.truncate(len);
         Ok((
             buf,
-            Target::new(TargetAddr::Ip(addr.ip()), addr.port, Network::Udp),
+            Target::new(TargetAddr::Ip(addr.ip()), addr.port(), Network::Udp),
         ))
     }
 }
@@ -1291,7 +1311,10 @@ impl ShadowsocksUdpSession {
             dial::resolve_server(&env.resolver, outbound.server(), outbound.port()).await?;
         let Some(addr) = candidates.into_iter().next() else {
             return Err(CoreError::Transport(
-                xray_transport::TransportError::NoResolvedAddress("shadowsocks server".to_owned()),
+                xray_transport::TransportError::NoResolvedAddress(
+                    "shadowsocks server".to_owned(),
+                    outbound.port(),
+                ),
             ));
         };
         let _ = server;
@@ -1317,7 +1340,8 @@ impl UdpSession for ShadowsocksUdpSession {
     async fn recv_from(&mut self) -> std::io::Result<(Vec<u8>, Target)> {
         let mut buf = vec![0_u8; 65535];
         let len = self.socket.recv(&mut buf).await?;
-        self.codec.decode(&buf[..len])
+        let (target, payload) = self.codec.decode(&buf[..len])?;
+        Ok((payload, target))
     }
 }
 
@@ -1347,7 +1371,7 @@ impl SocksUdpSession {
             server_ip,
         )
         .await
-        .map_err(CoreError::Socks)?;
+        .map_err(|err| CoreError::Io(std::io::Error::other(err)))?;
         Ok(Self {
             socket,
             relay,
@@ -1383,7 +1407,6 @@ pub struct TcpOutbound {
     inner: Arc<TcpOutboundInner>,
 }
 
-#[derive(Debug)]
 struct TcpOutboundInner {
     protocol: OutboundProtocol,
     outbound: Option<Arc<dyn Outbound>>,
@@ -1408,6 +1431,24 @@ struct TcpOutboundInner {
     // handles), and the same Arc<TcpOutboundInner> is shared with the
     // matching UdpOutbound — `Arc::make_mut` would silently fork it.
     autoselect: RwLock<Option<Arc<AutoselectTcpDialer>>>,
+}
+
+impl std::fmt::Debug for TcpOutboundInner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // `outbound: Option<Arc<dyn Outbound>>` has no Debug impl.
+        f.debug_struct("TcpOutboundInner")
+            .field("protocol", &self.protocol)
+            .field("server", &self.server)
+            .field("has_outbound", &self.outbound.is_some())
+            .field("stream", &self.stream)
+            .field("mux", &self.mux)
+            .field("proxy", &self.proxy)
+            .field("wireguard", &self.wireguard.is_some())
+            .field("hysteria", &self.hysteria.is_some())
+            .field("loopback_inbound", &self.loopback_inbound)
+            .field("dns", &self.dns.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl TcpOutbound {
@@ -1500,13 +1541,16 @@ impl TcpOutbound {
         target: &Target,
         proxy_depth: usize,
     ) -> Result<BoxedStream, CoreError> {
-        if let Some(dialer) = self
+        // Clone out of the lock first: the `std` read guard is
+        // `!Send`, and holding it across the `.await` below would poison
+        // every `tokio::spawn` of a dial path.
+        let autoselect_dialer = self
             .inner
             .autoselect
             .read()
             .unwrap_or_else(|poison| poison.into_inner())
-            .clone()
-        {
+            .clone();
+        if let Some(dialer) = autoselect_dialer {
             return open_autoselect_tcp_stream(&router.handle(), &dialer, target).await;
         }
         match self.inner.protocol {
@@ -1594,9 +1638,12 @@ impl TcpOutbound {
                 target,
                 into_transport(carrier),
             )
-            .await;
+            .await
+            .map(into_transport);
         }
-        dial::dial_carrier(&self.inner.env, &self.inner.stream, target).await
+        dial::dial_carrier(&self.inner.env, &self.inner.stream, target)
+            .await
+            .map(into_transport)
     }
 
     async fn wrap_carrier(
@@ -1758,7 +1805,9 @@ pub async fn open_autoselect_tcp_stream(
 
     // --- race the first (and, when hedged, second) attempt -----------
     let mut tried: HashSet<usize> = HashSet::new();
-    let mut first = Box::pin(dial_autoselect_member(
+    let mut first: std::pin::Pin<
+        Box<dyn std::future::Future<Output = (usize, Result<BoxedStream, CoreError>)> + Send>,
+    > = Box::pin(dial_autoselect_member(
         router,
         dialer,
         plan.steps[0],
@@ -1971,9 +2020,34 @@ impl AutoselectRelay {
                             // member stream and keep reading responses.
                             let _ = stream.shutdown().await;
                             // From here only server->client traffic remains;
-                            // drain it, then finish.
-                            if self.drain_responses(stream).await {
-                                break 'outer;
+                            // drain it, then finish. (Inlined: the old
+                            // `drain_responses` took `&mut self` while
+                            // `stream` is borrowed out of `self.stream`.)
+                            let mut drain_buf = [0u8; 16 * 1024];
+                            loop {
+                                match stream.read(&mut drain_buf).await {
+                                    Ok(0) => break 'outer,
+                                    Ok(n) => {
+                                        if !self.received {
+                                            self.received = true;
+                                            self.group.note_connection_rx(self.conn_id);
+                                            self.group.record_outcome(
+                                                self.member_index,
+                                                Outcome::Success,
+                                                None,
+                                            );
+                                        }
+                                        if self
+                                            .relay_side
+                                            .write_all(&drain_buf[..n])
+                                            .await
+                                            .is_err()
+                                        {
+                                            break 'outer;
+                                        }
+                                    }
+                                    Err(_) => break 'outer,
+                                }
                             }
                         }
                         Ok(n) => {
@@ -2041,28 +2115,6 @@ impl AutoselectRelay {
             }
         }
         self.group.unregister_connection(self.conn_id);
-    }
-
-    /// Drains the member stream into the duplex after the client
-    /// half-closed. Returns true when the drain finished (EOF or error).
-    async fn drain_responses(&mut self, stream: &mut BoxedStream) -> bool {
-        let mut buf = [0u8; 16 * 1024];
-        loop {
-            match stream.read(&mut buf).await {
-                Ok(0) => return true,
-                Ok(n) => {
-                    if !self.received {
-                        self.received = true;
-                        self.group.note_connection_rx(self.conn_id);
-                        self.group.record_outcome(self.member_index, Outcome::Success, None);
-                    }
-                    if self.relay_side.write_all(&buf[..n]).await.is_err() {
-                        return true;
-                    }
-                }
-                Err(_) => return true,
-            }
-        }
     }
 
     /// Replaces the dead member stream with the next plan step, replaying
@@ -2158,13 +2210,15 @@ impl UdpOutbound {
         router: &OutboundRouter,
         target: &Target,
     ) -> Result<Box<dyn UdpSession>, CoreError> {
-        if let Some(dialer) = self
+        // Clone out of the lock first: the `std` read guard is
+        // `!Send` and must not be held across the `.await`s below.
+        let autoselect_dialer = self
             .inner
             .autoselect
             .read()
             .unwrap_or_else(|poison| poison.into_inner())
-            .clone()
-        {
+            .clone();
+        if let Some(dialer) = autoselect_dialer {
             let group = Arc::clone(&dialer.state);
             let Some(index) = group.select() else {
                 return Err(CoreError::NoSupportedOutbound);
@@ -2185,8 +2239,8 @@ impl UdpOutbound {
         }
         match self.inner.protocol {
             OutboundProtocol::Freedom => {
-                let remote = resolve_target_socket(&self.inner.env, target).await?;
-                Ok(Box::new(DirectUdpSession::new(self.inner.env.clone(), remote)?)
+                let _remote = resolve_target_socket(&self.inner.env, target).await?;
+                Ok(Box::new(DirectUdpSession::new(&self.inner.env).await?)
                     as Box<dyn UdpSession>)
             }
             OutboundProtocol::Socks => {
@@ -2206,7 +2260,7 @@ impl UdpOutbound {
                 let Some(codec) = &self.inner.shadowsocks else {
                     return Err(CoreError::UnsupportedOutboundNetwork);
                 };
-                let session = ShadowsocksUdpSession::new(self.inner.env.clone(), codec).await?;
+                let session = ShadowsocksUdpSession::new(&self.inner.env, codec).await?;
                 Ok(Box::new(session) as Box<dyn UdpSession>)
             }
             OutboundProtocol::Hysteria => {
@@ -2226,7 +2280,10 @@ impl UdpOutbound {
                     .ok_or(CoreError::UnsupportedOutboundNetwork)?;
                 let client = handle.client().await?;
                 let remote = resolve_target_socket(&self.inner.env, target).await?;
-                let session = client.open_udp(remote).map_err(CoreError::Wireguard)?;
+                let session = client
+                    .open_udp(remote)
+                    .await
+                    .map_err(CoreError::Wireguard)?;
                 Ok(Box::new(WireguardUdpSession {
                     session,
                     target: target.clone(),
@@ -2250,11 +2307,18 @@ struct WireguardUdpSession {
 impl UdpSession for WireguardUdpSession {
     async fn send_to(&mut self, target: &Target, payload: &[u8]) -> std::io::Result<()> {
         let _ = target;
-        self.session.send(payload).await
+        self.session
+            .send(payload)
+            .await
+            .map_err(std::io::Error::other)
     }
 
     async fn recv_from(&mut self) -> std::io::Result<(Vec<u8>, Target)> {
-        let payload = self.session.recv().await?;
+        let payload = self
+            .session
+            .recv()
+            .await
+            .map_err(std::io::Error::other)?;
         Ok((payload.to_vec(), self.target.clone()))
     }
 }
@@ -2371,12 +2435,12 @@ impl OutboundFactory {
 
     pub fn tcp_for_node(&self, id: OutboundNodeId) -> Option<TcpOutbound> {
         let node = self.graph.node(id)?;
-        self.tcp_for_tag(&node.tag)
+        self.tcp_for_tag(node.tag().unwrap_or(""))
     }
 
     pub fn udp_for_node(&self, id: OutboundNodeId) -> Option<UdpOutbound> {
         let node = self.graph.node(id)?;
-        self.udp_for_tag(&node.tag)
+        self.udp_for_tag(node.tag().unwrap_or(""))
     }
 
     pub fn autoselect_groups(&self) -> &[Arc<AutoselectGroup>] {
@@ -2482,7 +2546,7 @@ impl OutboundFactory {
                     .ok_or_else(|| CoreError::OutboundProxyGraph(
                         OutboundProxyGraphError::UnsupportedNode {
                             outbound: tag.to_owned(),
-                            reason: "vless outbound has no users".to_owned(),
+                            reason: "vless outbound has no users",
                         },
                     ))?;
                 let security = security_of(&stream.security);
@@ -2511,7 +2575,8 @@ impl OutboundFactory {
                     settings.password.as_str(),
                     settings.level,
                     security,
-                );
+                )
+                .map_err(CoreError::Outbound)?;
                 proxy_outbound = Some(Arc::new(trojan));
             }
             OutboundSettings::Vmess(settings) => {
@@ -2519,11 +2584,12 @@ impl OutboundFactory {
                     tag.to_owned(),
                     settings.server.clone(),
                     settings.port,
-                    settings.user_id.into_inner(),
+                    *settings.user_id,
                     &settings.security,
                     settings.options.clone(),
                     settings.level,
-                );
+                )
+                .map_err(CoreError::Outbound)?;
                 proxy_outbound = Some(Arc::new(vmess));
             }
             OutboundSettings::Shadowsocks2022(settings) => {
@@ -2542,13 +2608,16 @@ impl OutboundFactory {
                 proxy_outbound = Some(ss);
             }
             OutboundSettings::Socks(settings) => {
-                let socks_outbound = Arc::new(SocksOutbound::new(
-                    tag.to_owned(),
-                    settings.server.clone(),
-                    settings.port,
-                    settings.account.clone(),
-                    settings.level,
-                ));
+                let socks_outbound = Arc::new(
+                    SocksOutbound::new(
+                        tag.to_owned(),
+                        settings.server.clone(),
+                        settings.port,
+                        settings.account.clone(),
+                        settings.level,
+                    )
+                    .map_err(CoreError::Outbound)?,
+                );
                 socks = Some(Arc::clone(&socks_outbound));
                 proxy_outbound = Some(socks_outbound);
             }
@@ -2560,7 +2629,8 @@ impl OutboundFactory {
                     settings.account.clone(),
                     settings.headers.clone(),
                     settings.level,
-                );
+                )
+                .map_err(CoreError::Outbound)?;
                 proxy_outbound = Some(Arc::new(http));
             }
             OutboundSettings::Blackhole(settings) => {
@@ -2585,8 +2655,8 @@ impl OutboundFactory {
                 let udp_hop = if !hy_settings_udp_hop_ports(&stream).is_empty() {
                     Some(UdpHop::new(
                         hy_settings_udp_hop_ports(&stream),
-                        hy_settings_udp_hop_from(&stream),
-                        hy_settings_udp_hop_to(&stream),
+                        udp_hop_interval_ms(hy_settings_udp_hop_from(&stream)),
+                        udp_hop_interval_ms(hy_settings_udp_hop_to(&stream)),
                         hy_settings_udp_hop_local(&stream),
                         hy_settings_udp_hop_remote(&stream),
                         hy_settings_udp_hop_remote_once(&stream),
@@ -2649,7 +2719,7 @@ impl OutboundFactory {
         if let Some(outbound) = &proxy_outbound {
             if let Some(mux) = &mux {
                 outbound
-                    .check_mux(mux)
+                    .check_mux(mux.concurrency)
                     .map_err(CoreError::Outbound)?;
             }
         }
@@ -2722,8 +2792,10 @@ impl OutboundFactory {
                 .leaf_nodes_matching_prefixes(&settings.selector)
             {
                 if let Some(node) = self.graph.node(id) {
-                    if !member_tags.contains(&node.tag) {
-                        member_tags.push(node.tag.clone());
+                    if let Some(tag) = node.tag() {
+                        if !member_tags.iter().any(|member| member == tag) {
+                            member_tags.push(tag.to_owned());
+                        }
                     }
                 }
             }
@@ -2815,7 +2887,7 @@ fn server_target_of(outbound: &OutboundConfig) -> Target {
 /// The carrier security of a stream's security settings.
 fn security_of(security: &xray_config::StreamSecurity) -> CarrierSecurity {
     match security {
-        xray_config::StreamSecurity::None => CarrierSecurity::Plaintext,
+        xray_config::StreamSecurity::None => CarrierSecurity::None,
         xray_config::StreamSecurity::Tls(_) => CarrierSecurity::Tls,
         xray_config::StreamSecurity::Reality(_) => CarrierSecurity::Reality,
     }
@@ -2829,6 +2901,12 @@ fn hy_settings_udp_hop_ports(stream: &StreamSettings) -> Vec<u16> {
         .as_ref()
         .map(|params| params.udp_hop.ports.clone())
         .unwrap_or_default()
+}
+
+/// The config's hop interval is seconds; the proxy's `UdpHop`
+/// takes milliseconds.
+fn udp_hop_interval_ms(seconds: u64) -> u32 {
+    seconds.saturating_mul(1000).min(u32::MAX as u64) as u32
 }
 
 fn hy_settings_udp_hop_from(stream: &StreamSettings) -> u64 {
@@ -2926,6 +3004,18 @@ pub struct OutboundRouter {
     routing_revision: AtomicU64,
     domain_strategy: RwLock<RoutingDomainStrategy>,
     handle: std::sync::Weak<OutboundRouter>,
+}
+
+impl std::fmt::Debug for OutboundRouter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The factory holds the whole outbound table; Debug shows the
+        // routing state only.
+        f.debug_struct("OutboundRouter")
+            .field("rules", &self.rules)
+            .field("routing_revision", &self.routing_revision)
+            .field("domain_strategy", &self.domain_strategy)
+            .finish_non_exhaustive()
+    }
 }
 
 impl OutboundRouter {
@@ -3202,12 +3292,12 @@ impl OutboundRouter {
     /// outbound tag that should serve it (empty = default outbound).
     fn route_tag(&self, session: &SessionInfo, target: &Target) -> String {
         let ctx = RouteContext {
-            inbound_tag: session.inbound_tag.clone(),
+            inbound_tag: session.inbound_tag.as_deref(),
             source: session.source,
             local: session.local,
-            user: session.user.clone(),
-            protocol: session.protocol.clone(),
-            attributes: session.attributes.clone(),
+            user: session.user.as_deref(),
+            protocol: session.protocol.as_deref(),
+            attributes: session.attributes.as_ref(),
         };
         let (domain, ip) = match &target.addr {
             TargetAddr::Domain(domain) => (session.sniffed_domain.clone().or(Some(domain.clone())), None),
@@ -3227,7 +3317,7 @@ impl OutboundRouter {
                 .graph()
                 .default_node()
                 .and_then(|node| self.graph().node(node))
-                .map(|node| node.tag.clone())
+                .and_then(|node| node.tag.clone())
                 .unwrap_or_default(),
         }
     }
