@@ -681,6 +681,22 @@ class XrayCore private constructor(handle: Long) : Closeable {
         }
 
         /**
+         * The extended capability mask from `xray_ffi_capabilities_ex()`
+         * (ABI 1.19), the forward-compatible query for capability bits
+         * >= 32 — today the same value `ffiInfo().capabilityMask`
+         * carries, including the `Aether` bit (1L shl 32), which lives
+         * outside the 32-bit capability enum. Requires ABI minor >= 19.
+         */
+        @JvmStatic
+        fun ffiCapabilitiesEx(): Long {
+            val info = ffiInfo()
+            check(info.version.minor >= 19) {
+                "xray_ffi_capabilities_ex requires xray FFI ABI minor 19, got ${info.version.minor}"
+            }
+            return nativeFfiCapabilitiesEx()
+        }
+
+        /**
          * The MTU to give both the interface and [create]: [requested] when the library supports
          * [XrayFfiCapability.TunMtu], otherwise [XrayTunInterface.MTU], which every library runs at.
          */
@@ -710,6 +726,9 @@ class XrayCore private constructor(handle: Long) : Closeable {
 
         @JvmStatic
         private external fun nativeFfiCapabilities(): Long
+
+        @JvmStatic
+        private external fun nativeFfiCapabilitiesEx(): Long
 
         @JvmStatic
         private external fun nativeNew(): Long
