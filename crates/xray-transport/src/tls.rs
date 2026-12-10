@@ -135,6 +135,17 @@ pub(crate) struct PreparedTlsStream {
     server_name: ServerName<'static>,
 }
 
+impl PreparedTlsStream {
+    /// A second handshake attempt reuses the same client config and
+    /// server name: both fields are cheap clones.
+    fn cloned(&self) -> Self {
+        Self {
+            client_config: Arc::clone(&self.client_config),
+            server_name: self.server_name.clone(),
+        }
+    }
+}
+
 impl std::fmt::Debug for TlsConnector {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -400,6 +411,30 @@ impl TlsConnector {
         Ok(Box::new(stream))
     }
 
+    /// [`connect_prepared_stream`](Self::connect_prepared_stream) /
+    /// [`connect_prepared_penetrating_stream`](Self::connect_prepared_penetrating_stream),
+    /// chosen by the ALPN policy, over a borrowed prepared handshake so
+    /// a caller can retry the same handshake on another candidate: the
+    /// raw policy hands the session to VLESS (Vision-unwrappable), the
+    /// HTTP policies take the plain TLS stream.
+    pub(crate) async fn connect_prepared_with_policy(
+        &self,
+        stream: BoxedTransportStream,
+        prepared: &PreparedTlsStream,
+        alpn_policy: TlsAlpnPolicy,
+    ) -> Result<BoxedTransportStream, TransportError> {
+        match alpn_policy {
+            TlsAlpnPolicy::Raw => {
+                self.connect_prepared_penetrating_stream(stream, prepared.cloned())
+                    .await
+            }
+            TlsAlpnPolicy::HttpClient | TlsAlpnPolicy::Http1Upgrade | TlsAlpnPolicy::Http2 => {
+                self.connect_prepared_stream(stream, prepared.cloned())
+                    .await
+            }
+        }
+    }
+
     /// [`connect_prepared_stream`](Self::connect_prepared_stream), with the
     /// application protocol the server picked, as an HTTP client that
     /// speaks what the server chose needs it.
@@ -576,7 +611,8 @@ fn build_client_config(
 ) -> Result<ClientConfig, TransportError> {
     let shaped = shaping_profile(config.fingerprint.as_deref())?;
     let Some((fingerprint, profile)) = shaped else {
-        // Unshaped: the stack's own ClientHello on ring, resumption kept.
+        // Unshaped: the stack's own ClientHello on ring, resumption kept
+        // unless `enableSessionResumption` says otherwise.
         let mut client_config = client_config_with_provider(
             Arc::new(crypto::ring::default_provider()),
             config.allow_insecure,
@@ -584,6 +620,9 @@ fn build_client_config(
             &config.verify_peer_cert_by_name,
             &[&rustls::version::TLS13, &rustls::version::TLS12],
         )?;
+        if config.enable_session_resumption == Some(false) {
+            client_config.resumption = Resumption::disabled();
+        }
         client_config.alpn_protocols =
             unshaped_alpn_protocols(&config.alpn, alpn_policy).into_iter().collect();
         return Ok(client_config);
@@ -630,7 +669,10 @@ fn build_client_config(
         .map(|protocol| protocol.to_vec())
         .collect();
     // A shaped handshake never resumes a session: a resumed ClientHello
-    // would carry `pre_shared_key` outside the profile's shape.
+    // would carry `pre_shared_key` outside the profile's shape. That
+    // holds even when `enableSessionResumption` is true (see
+    // `TlsClientConfig::enable_session_resumption`); the flag is only
+    // honoured on the unshaped path above.
     client_config.resumption = Resumption::disabled();
     client_config.client_hello_customizer = Some(Arc::new(UtlsClientHelloCustomizer::new(
         profile,
