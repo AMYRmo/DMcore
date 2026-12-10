@@ -1,3 +1,4 @@
+use std::fmt;
 use std::net::IpAddr;
 use thiserror::Error;
 
@@ -16,8 +17,9 @@ pub use ip_range_set::{
     IpRangeSetBuilder, PRIVATE_NETWORKS,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum Network {
+    #[default]
     Tcp,
     Udp,
 }
@@ -26,6 +28,37 @@ pub enum Network {
 pub enum TargetAddr {
     Ip(IpAddr),
     Domain(String),
+}
+
+impl Default for TargetAddr {
+    fn default() -> Self {
+        Self::Domain(String::new())
+    }
+}
+
+impl TargetAddr {
+    pub fn from_str_or_ip(text: &str) -> Self {
+        match text.parse::<IpAddr>() {
+            Ok(ip) => Self::Ip(ip),
+            Err(_) => Self::Domain(text.to_owned()),
+        }
+    }
+
+    pub fn domain(&self) -> Option<&str> {
+        match self {
+            Self::Ip(_) => None,
+            Self::Domain(domain) => Some(domain),
+        }
+    }
+}
+
+impl fmt::Display for TargetAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ip(ip) => write!(f, "{ip}"),
+            Self::Domain(domain) => write!(f, "{domain}"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
