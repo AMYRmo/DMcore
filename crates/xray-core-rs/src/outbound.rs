@@ -43,7 +43,8 @@ use xray_config::{
     LoopbackOutboundSettings, MasqueOutboundSettings, MuxSettings, OutboundConfig,
     OutboundProxySettings, OutboundSettings, RouteContext, RoutingBalancerStrategy,
     RoutingConfig, RoutingDomainStrategy, RoutingRuleTarget, SocksOutboundSettings,
-    StreamSettings, VlessOutboundSettings, VmessOutboundSettings, WireguardOutboundSettings,
+    StreamSettings, StreamTransport, VlessOutboundSettings, VmessOutboundSettings,
+    WireguardOutboundSettings,
 };
 use xray_config::{OutboundProtocol, TrojanOutboundSettings, Shadowsocks2022OutboundSettings};
 use xray_proxy::dns::DnsOutbound as ProxyDnsOutbound;
@@ -84,6 +85,33 @@ pub const MAX_LOOPBACK_CHAIN: usize = 8;
 /// Maximum proxy-chain depth (same cap as loopback: a chain that long is a
 /// misconfiguration, not a route).
 pub const MAX_PROXY_CHAIN: usize = 8;
+/// Maximum addresses an IP-on-demand lookup may return before the flow
+/// is rejected: routing checks every address against the rules, and
+/// an unbounded answer is a DoS vector (audit-1029 C4).
+pub const MAX_IP_ON_DEMAND_ADDRESSES: usize = 256;
+/// Maximum loopback hops in a session selection (same cap as the dial
+/// path's [`MAX_LOOPBACK_CHAIN`]).
+pub const MAX_LOOPBACK_HOPS: usize = MAX_LOOPBACK_CHAIN;
+
+/// What the synchronous (resolver-free) selection returns: the
+/// outbound tag the first routing pass picked, and the leaf itself.
+/// The tag is `Some` whenever a leaf was found; the outbound is the
+/// leaf to dial.
+#[derive(Debug, Clone)]
+pub struct TcpOutboundSelection {
+    pub tag: Option<String>,
+    pub outbound: TcpOutbound,
+}
+
+/// Turns a dialled carrier into a Mux.Cool parent for one protocol:
+/// VLESS/VMess write their mux handshake, Trojan/Shadowsocks just
+/// wrap to the mux target. Built in the factory where the concrete
+/// outbound type is known — the `Outbound` trait itself carries no
+/// mux-parent method, so the core keeps the closure next to the
+/// pool it feeds (audit-1029 M1).
+type MuxParentFn = dyn Fn(BoxedStream) -> Pin<Box<dyn Future<Output = Result<BoxedStream, CoreError>> + Send>>
+    + Send
+    + Sync;
 
 fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -426,8 +454,35 @@ impl OutboundGraph {
                 });
                 break;
             }
+            // A loopback outbound is a routing re-dispatch, not a
+            // transport: it can neither chain through another
+            // outbound nor serve as one's proxy target (audit-1029
+            // m25 oracle: a loopback cannot join a transport chain).
+            if outbound.settings.protocol() == OutboundProtocol::Loopback {
+                proxy_validation_error = Some(OutboundProxyGraphError::UnsupportedNode {
+                    outbound: tag,
+                    reason: "loopback outbound cannot join a proxy chain",
+                });
+                break;
+            }
             match first_tag_node.get(&proxy.tag) {
-                Some(target) => proxy_targets[index] = Some(*target),
+                Some(target) => {
+                    if config
+                        .outbounds
+                        .get(target.index)
+                        .is_some_and(|target_outbound| {
+                            target_outbound.settings.protocol() == OutboundProtocol::Loopback
+                        })
+                    {
+                        proxy_validation_error =
+                            Some(OutboundProxyGraphError::UnsupportedNode {
+                                outbound: proxy.tag.clone(),
+                                reason: "loopback outbound cannot be a proxy target",
+                            });
+                        break;
+                    }
+                    proxy_targets[index] = Some(*target)
+                }
                 None => {
                     proxy_validation_error = Some(OutboundProxyGraphError::TargetNotFound {
                         outbound: tag,
@@ -1405,10 +1460,15 @@ struct TcpOutboundInner {
     stream: StreamSettings,
     mux: Option<MuxSettings>,
     /// The Mux.Cool pool for this leaf, built at factory time from `mux`
-    /// (`mux::Runtime`). The dial path still opens a fresh carrier per flow;
-    /// consuming the pool is the follow-up, and the pool existing here is
-    /// what lets that land without another factory change.
+    /// (`mux::Runtime`). The dial path consumes it in `try_mux_tcp` /
+    /// `try_mux_udp` (audit-1029 M1/M16); a leaf without a pool dials a
+    /// fresh carrier per flow exactly as before.
     mux_runtime: Option<Arc<mux::Runtime>>,
+    /// How to turn a dialled carrier into a Mux.Cool parent for this
+    /// leaf's protocol, built in the factory where the concrete
+    /// outbound type is known. `None` when the protocol has no mux
+    /// parent (or the leaf has no pool).
+    mux_parent: Option<Arc<MuxParentFn>>,
     proxy: Option<OutboundProxySettings>,
     env: DialEnv,
     wireguard: Option<Arc<WireguardHandle>>,
@@ -1580,12 +1640,84 @@ impl TcpOutbound {
                 self.wrap_carrier(carrier, &target).await
             }
             _ => {
+                // Mux first: when the leaf has a pool for a protocol
+                // that supports it, the flow rides a pooled parent
+                // instead of a fresh carrier (audit-1029 M1).
+                if let Some(stream) = self.try_mux_tcp(router, target, proxy_depth).await? {
+                    return Ok(stream);
+                }
                 let carrier = self
                     .dial_carrier_to_server(router, proxy_depth)
                     .await?;
                 self.wrap_carrier(carrier, target).await
             }
         }
+    }
+
+    /// Dials TCP using addresses the async routing selection already
+    /// resolved, so a Freedom flow does not resolve its domain a
+    /// second time. The `Target` (and its domain) is kept for
+    /// SNI/Host — only the socket addresses come from the lookup.
+    /// Non-Freedom leaves, and Freedom leaves behind a proxy (whose
+    /// carrier dial resolves the proxy server, not the flow target),
+    /// fall through to [`TcpOutbound::dial_tcp`].
+    pub async fn dial_tcp_with_resolved(
+        &self,
+        router: &OutboundRouter,
+        target: &Target,
+        resolved: &[SocketAddr],
+    ) -> Result<BoxedStream, CoreError> {
+        if self.inner.protocol == OutboundProtocol::Freedom
+            && self.inner.proxy.is_none()
+            && !resolved.is_empty()
+        {
+            let target = self.apply_freedom_redirect(target);
+            let carrier = dial::dial_carrier_with_candidates(
+                &self.inner.env,
+                &self.inner.stream,
+                &target,
+                resolved,
+            )
+            .await?;
+            return self.wrap_carrier(into_transport(carrier), &target).await;
+        }
+        self.dial_tcp(router, target).await
+    }
+
+    /// Opens one flow over this leaf's Mux.Cool pool, when the leaf
+    /// has one and the protocol supports mux. Returns `None` when no
+    /// pool applies (no `mux` settings, `concurrency <= 0`, or the
+    /// protocol has no mux parent) so the caller dials a fresh
+    /// carrier. A pool error is a dial failure, not a silent
+    /// fallback: falling back would hide a broken pool behind fresh
+    /// carriers and defeat the point of configuring mux.
+    async fn try_mux_tcp(
+        &self,
+        router: &OutboundRouter,
+        target: &Target,
+        proxy_depth: usize,
+    ) -> Result<Option<BoxedStream>, CoreError> {
+        let Some(runtime) = self.inner.mux_runtime.as_ref().filter(|r| r.pools_tcp()) else {
+            return Ok(None);
+        };
+        if !self.supports_mux() {
+            return Ok(None);
+        }
+        let Some(parent_fn) = self.inner.mux_parent.as_ref() else {
+            return Ok(None);
+        };
+        let Some(pool) = runtime.pool(target)? else {
+            return Ok(None);
+        };
+        let parent_fn = Arc::clone(parent_fn);
+        let child = pool
+            .open(target, async {
+                let carrier = self.dial_carrier_to_server(router, proxy_depth).await?;
+                let parent = parent_fn(Box::pin(carrier) as BoxedStream).await?;
+                Ok(into_transport(parent))
+            })
+            .await?;
+        Ok(Some(Box::pin(child) as BoxedStream))
     }
 
     /// Dials the carrier to this outbound's server (or, for Freedom, to
@@ -1826,7 +1958,7 @@ pub async fn open_autoselect_tcp_stream(
     if plan.steps.is_empty() {
         return Err(CoreError::NoSupportedOutbound);
     }
-    let hedge = plan.steps.len() > 1 && group.try_take_hedge_token();
+    let hedge = plan.steps.len() > 1;
 
     // --- race the first (and, when hedged, second) attempt -----------
     let mut tried: HashSet<usize> = HashSet::new();
@@ -1863,7 +1995,11 @@ pub async fn open_autoselect_tcp_stream(
             match tokio::time::timeout(plan.hedge_delay, &mut first).await {
                 Ok(result) => break (plan.steps[0], result.1),
                 Err(_) => {
-                    if hedge {
+                    // The token is taken here, where the second
+                    // attempt is actually spawned — not at dial start
+                    // (audit-1029 m13): a flow that never hedges must
+                    // not spend the group's hedge budget.
+                    if hedge && group.try_take_hedge_token() {
                         tried.insert(plan.steps[1]);
                         second = Some(Box::pin(dial_autoselect_member(
                             Arc::clone(&router),
@@ -1945,6 +2081,7 @@ pub async fn open_autoselect_tcp_stream(
         relay_side,
         replay: ReplayBuffer::new(64 * 1024),
         received: false,
+        bytes_down: 0,
     };
     tokio::spawn(relay.run());
     Ok(Box::pin(client_side) as BoxedStream)
@@ -2011,12 +2148,20 @@ struct AutoselectRelay {
     relay_side: tokio::io::DuplexStream,
     replay: ReplayBuffer,
     received: bool,
+    /// Downlink bytes served on the current member, cumulative: the
+    /// traffic-as-evidence feed (`note_bytes`) needs a counter that
+    /// only grows, not one read's worth (audit-1029 M12). Reset on
+    /// retry, when the relay moves to another member.
+    bytes_down: u64,
 }
 
 impl AutoselectRelay {
     async fn run(mut self) {
         let (stall_tx, mut stall_rx) = tokio::sync::watch::channel(false);
-        {
+        // The watcher is tied to this relay's lifetime: it is aborted
+        // when the relay ends, so a finished connection leaves no
+        // task behind (audit-1029 m14).
+        let stall_watcher = {
             let group = Arc::clone(&self.group);
             let conn_id = self.conn_id;
             tokio::spawn(async move {
@@ -2027,8 +2172,8 @@ impl AutoselectRelay {
                         return;
                     }
                 }
-            });
-        }
+            })
+        };
         let mut client_buf = [0u8; 16 * 1024];
         let mut server_buf = [0u8; 16 * 1024];
         let mut next_step = 1usize;
@@ -2125,7 +2270,8 @@ impl AutoselectRelay {
                                 self.group.note_traffic();
                             }
                             if let Some(tag) = self.group.member_tags().get(self.member_index) {
-                                self.group.note_bytes(tag, n as u64);
+                                self.bytes_down += n as u64;
+                                self.group.note_bytes(tag, self.bytes_down);
                             }
                             if self.relay_side.write_all(&server_buf[..n]).await.is_err() {
                                 break 'outer;
@@ -2144,6 +2290,7 @@ impl AutoselectRelay {
             }
         }
         self.group.unregister_connection(self.conn_id);
+        stall_watcher.abort();
     }
 
     /// Replaces the dead member stream with the next plan step, replaying
@@ -2182,6 +2329,7 @@ impl AutoselectRelay {
                     }
                     self.member_index = index;
                     self.conn_id = self.group.register_connection(index);
+                    self.bytes_down = 0;
                     self.stream = Some(stream);
                     return true;
                 }
@@ -2246,9 +2394,9 @@ impl UdpOutbound {
 
     /// Opens one UDP session to `target` through this outbound.
     ///
-    /// VLESS / VMess / Trojan UDP is deferred: it needs the Mux/XUDP
-    /// pool (`xray_proxy::mux` is frame encode/decode only, no session
-    /// pool yet) and returns `UnsupportedOutboundNetwork`.
+    /// VLESS / VMess / Trojan UDP rides the Mux/XUDP pool when the
+    /// leaf has one (audit-1029 M16); without a pool there is no UDP
+    /// path for these protocols and the open fails as unsupported.
     pub async fn open_udp_session(
         &self,
         router: &OutboundRouter,
@@ -2264,22 +2412,37 @@ impl UdpOutbound {
             .clone();
         if let Some(dialer) = autoselect_dialer {
             let group = Arc::clone(&dialer.state);
-            let Some(index) = group.select() else {
+            group.note_traffic();
+            // Walk the plan, not just the selected member: each step is
+            // tried in turn and its outcome recorded, so one dead
+            // member does not sink the flow (audit-1029 M16; the
+            // shape of the dead `outbound/datagram.rs` Autoselect arm,
+            // reimplemented against the live struct).
+            let steps = group.plan();
+            if steps.is_empty() {
                 return Err(CoreError::NoSupportedOutbound);
-            };
-            let Some(member) = dialer.member_udp(index) else {
-                return Err(CoreError::NoSupportedOutbound);
-            };
-            return match open_udp_session_boxed(member, router, target).await {
-                Ok(session) => {
-                    group.record_outcome(index, Outcome::Success, None);
-                    Ok(session)
+            }
+            let mut last_err: Option<CoreError> = None;
+            for index in steps {
+                let Some(member) = dialer.member_udp(index) else {
+                    continue;
+                };
+                match open_udp_session_boxed(member, router, target).await {
+                    Ok(session) => {
+                        group.record_outcome(index, Outcome::Success, None);
+                        return Ok(session);
+                    }
+                    Err(err) => {
+                        group.record_outcome(
+                            index,
+                            Outcome::DialFailure,
+                            Some(&short_error(&err)),
+                        );
+                        last_err = Some(err);
+                    }
                 }
-                Err(err) => {
-                    group.record_outcome(index, Outcome::DialFailure, Some(&short_error(&err)));
-                    Err(err)
-                }
-            };
+            }
+            return Err(last_err.unwrap_or(CoreError::NoSupportedOutbound));
         }
         match self.inner.protocol {
             OutboundProtocol::Freedom => {
@@ -2334,10 +2497,77 @@ impl UdpOutbound {
                 }) as Box<dyn UdpSession>)
             }
             OutboundProtocol::Vless | OutboundProtocol::Vmess | OutboundProtocol::Trojan => {
+                // UDP rides the Mux/XUDP pool when the leaf has one
+                // (audit-1029 M16); without a pool there is no UDP
+                // path for these protocols.
+                if let Some(session) = self.try_mux_udp(router, target).await? {
+                    return Ok(session);
+                }
                 Err(CoreError::UnsupportedOutboundNetwork)
             }
             _ => Err(CoreError::UnsupportedOutboundNetwork),
         }
+    }
+
+    /// Opens one UDP session over this leaf's Mux/XUDP pool, when the
+    /// leaf has one and the protocol supports mux. Returns `None`
+    /// when no pool applies so the caller reports the protocol as
+    /// unsupported; a pool error is a dial failure, not a silent
+    /// fallback (same rule as [`TcpOutbound::try_mux_tcp`]).
+    async fn try_mux_udp(
+        &self,
+        router: &OutboundRouter,
+        target: &Target,
+    ) -> Result<Option<Box<dyn UdpSession>>, CoreError> {
+        let Some(tcp) = &self.inner.tcp else {
+            return Ok(None);
+        };
+        let Some(runtime) = tcp.inner.mux_runtime.as_ref() else {
+            return Ok(None);
+        };
+        if !tcp.supports_mux() {
+            return Ok(None);
+        }
+        let Some(parent_fn) = tcp.inner.mux_parent.as_ref() else {
+            return Ok(None);
+        };
+        let Some(pool) = runtime.pool(target)? else {
+            return Ok(None);
+        };
+        let parent_fn = Arc::clone(parent_fn);
+        let tcp = tcp.clone();
+        let flow: [u8; 8] = rand::random();
+        let child = pool
+            .open_datagram(target, flow, async move {
+                let carrier = tcp.dial_carrier_to_server(router, 0).await?;
+                let parent = parent_fn(Box::pin(carrier) as BoxedStream).await?;
+                Ok(into_transport(parent))
+            })
+            .await?;
+        Ok(Some(Box::new(MuxUdpSessionAdapter {
+            session: mux::UdpSession::new(child, target.clone()),
+        }) as Box<dyn UdpSession>))
+    }
+}
+
+/// A UDP session through a Mux.Cool child: datagrams ride the pooled
+/// parent like any other mux child.
+struct MuxUdpSessionAdapter {
+    session: mux::UdpSession,
+}
+
+#[async_trait]
+impl UdpSession for MuxUdpSessionAdapter {
+    async fn send_to(&mut self, target: &Target, payload: &[u8]) -> std::io::Result<()> {
+        self.session
+            .send(target, payload)
+            .await
+            .map_err(std::io::Error::other)
+    }
+
+    async fn recv_from(&mut self) -> std::io::Result<(Vec<u8>, Target)> {
+        let datagram = self.session.recv().await.map_err(std::io::Error::other)?;
+        Ok((datagram.payload, datagram.source))
     }
 }
 
@@ -2552,6 +2782,7 @@ impl OutboundFactory {
         let env = self.env.clone();
 
         let mut proxy_outbound: Option<Arc<dyn Outbound>> = None;
+        let mut mux_parent: Option<Arc<MuxParentFn>> = None;
         let mut wireguard: Option<Arc<WireguardHandle>> = None;
         let mut hysteria: Option<Arc<HysteriaHandle>> = None;
         let mut blackhole_response: Vec<u8> = Vec::new();
@@ -2608,7 +2839,20 @@ impl OutboundFactory {
                     encrypted,
                 )
                 .map_err(CoreError::Outbound)?;
-                proxy_outbound = Some(Arc::new(vless));
+                let vless = Arc::new(vless);
+                // The mux parent for this leaf: command Mux over the
+                // carrier the pool dials (audit-1029 M1).
+                mux_parent = Some(Arc::new({
+                    let vless = Arc::clone(&vless);
+                    move |carrier: BoxedStream| {
+                        let vless = Arc::clone(&vless);
+                        Box::pin(async move {
+                            vless.wrap_mux(carrier).await.map_err(CoreError::Io)
+                        })
+                            as Pin<Box<dyn Future<Output = Result<BoxedStream, CoreError>> + Send>>
+                    }
+                }));
+                proxy_outbound = Some(vless);
             }
             OutboundSettings::Trojan(settings) => {
                 let security = security_of(&stream.security);
@@ -2621,7 +2865,23 @@ impl OutboundFactory {
                     security,
                 )
                 .map_err(CoreError::Outbound)?;
-                proxy_outbound = Some(Arc::new(trojan));
+                let trojan = Arc::new(trojan);
+                // Trojan has no mux handshake of its own: the parent is
+                // just the wrapped carrier to the mux target (M1).
+                mux_parent = Some(Arc::new({
+                    let trojan = Arc::clone(&trojan);
+                    move |carrier: BoxedStream| {
+                        let trojan = Arc::clone(&trojan);
+                        Box::pin(async move {
+                            trojan
+                                .wrap(carrier, &mux::target())
+                                .await
+                                .map_err(CoreError::Io)
+                        })
+                            as Pin<Box<dyn Future<Output = Result<BoxedStream, CoreError>> + Send>>
+                    }
+                }));
+                proxy_outbound = Some(trojan);
             }
             OutboundSettings::Vmess(settings) => {
                 let vmess = VmessOutbound::new(
@@ -2634,7 +2894,19 @@ impl OutboundFactory {
                     settings.level,
                 )
                 .map_err(CoreError::Outbound)?;
-                proxy_outbound = Some(Arc::new(vmess));
+                let vmess = Arc::new(vmess);
+                // VMess's own mux parent (command 3, no destination);
+                // the call is synchronous, so it runs inside the
+                // future the pool awaits (M1).
+                mux_parent = Some(Arc::new({
+                    let vmess = Arc::clone(&vmess);
+                    move |carrier: BoxedStream| {
+                        let vmess = Arc::clone(&vmess);
+                        Box::pin(async move { vmess.wrap_mux(carrier).map_err(CoreError::Io) })
+                            as Pin<Box<dyn Future<Output = Result<BoxedStream, CoreError>> + Send>>
+                    }
+                }));
+                proxy_outbound = Some(vmess);
             }
             OutboundSettings::Shadowsocks2022(settings) => {
                 let ss = Arc::new(
@@ -2649,6 +2921,20 @@ impl OutboundFactory {
                     .map_err(CoreError::Outbound)?,
                 );
                 shadowsocks = Some(Arc::clone(&ss));
+                // Like Trojan: the parent is the wrapped carrier to the
+                // mux target (M1).
+                mux_parent = Some(Arc::new({
+                    let ss = Arc::clone(&ss);
+                    move |carrier: BoxedStream| {
+                        let ss = Arc::clone(&ss);
+                        Box::pin(async move {
+                            ss.wrap(carrier, &mux::target())
+                                .await
+                                .map_err(CoreError::Io)
+                        })
+                            as Pin<Box<dyn Future<Output = Result<BoxedStream, CoreError>> + Send>>
+                    }
+                }));
                 proxy_outbound = Some(ss);
             }
             OutboundSettings::Socks(settings) => {
@@ -2785,6 +3071,7 @@ impl OutboundFactory {
                 stream: stream.clone(),
                 mux,
                 mux_runtime,
+                mux_parent,
                 proxy,
                 env: env.clone(),
                 wireguard: wireguard.clone(),
@@ -2843,6 +3130,34 @@ impl OutboundFactory {
                     }
                 }
             }
+            // Members whose transport the core cannot dial (KCP,
+            // MASQUE, XDRIVE, Hysteria — `dial.rs` reports them
+            // unsupported) are skipped here, with a note, so they do
+            // not consume dial attempts (audit-1029 m15). Implementing
+            // the transports themselves is out of scope.
+            member_tags.retain(|member_tag| {
+                let unsupported = self
+                    .config
+                    .outbounds
+                    .iter()
+                    .enumerate()
+                    .find(|(index, outbound)| tag_of(outbound, *index) == *member_tag)
+                    .is_some_and(|(_, outbound)| {
+                        matches!(
+                            outbound.stream.transport,
+                            StreamTransport::Hysteria(_)
+                                | StreamTransport::Kcp(_)
+                                | StreamTransport::Masque(_)
+                                | StreamTransport::Xdrive(_)
+                        )
+                    });
+                if unsupported {
+                    eprintln!(
+                        "autoselect group {tag}: skipping member {member_tag}: transport is not dialled by the core"
+                    );
+                }
+                !unsupported
+            });
             let group = AutoselectGroup::new(tag.clone(), group_settings, member_tags);
             let tcp_members = group
                 .member_tags()
@@ -3191,9 +3506,340 @@ impl OutboundRouter {
             .ok_or(CoreError::NoSupportedOutbound)
     }
 
-    /// Dials one TCP stream for a session: route, then dial, following
-    /// loopback chains up to [`MAX_LOOPBACK_CHAIN`]. Returns the stream
-    /// and the outbound tag that served it.
+    /// Selects the configured node for a connection, resolving the
+    /// (sniffed) domain when the domain strategy says the rules need
+    /// an IP, and re-running the decision with the resolved addresses
+    /// (audit-1029 C4). The first match wins across both passes, as
+    /// the oracle fixture requires. A lookup failure or an empty
+    /// answer falls back to the original IP (when one is known) or to
+    /// domain-only rules; more than `MAX_IP_ON_DEMAND_ADDRESSES`
+    /// addresses is an error.
+    pub async fn select_configured_node_with_resolver(
+        &self,
+        ctx: &RouteContext<'_>,
+        target: &Target,
+        resolver: &dyn DnsResolver,
+    ) -> Result<OutboundNodeId, CoreError> {
+        let (domain, ip) = match &target.addr {
+            TargetAddr::Domain(domain) => (Some(domain.as_str()), None),
+            TargetAddr::Ip(ip) => (None, Some(*ip)),
+        };
+        Ok(self
+            .select_node_async(ctx, target, domain, ip, resolver, true)
+            .await?
+            .node)
+    }
+
+    /// Selects the node for a session, where `target` carries the
+    /// route-only (sniffed) domain and `dial_target` the address
+    /// actually dialled. Loopback hops re-route from the loopback's
+    /// inbound with the dial target, the sniffed domain preserved,
+    /// protocol and attributes cleared (a loopback starts new
+    /// content), and no further lookups; more than
+    /// [`MAX_LOOPBACK_HOPS`] hops is an error (audit-1029 C4).
+    pub async fn select_session_node_with_resolver(
+        &self,
+        route: &RouteContext<'_>,
+        target: &Target,
+        dial_target: &Target,
+        resolver: &dyn DnsResolver,
+    ) -> Result<OutboundNodeId, CoreError> {
+        let mut inbound_tag: Option<String> = route.inbound_tag.map(str::to_owned);
+        let mut protocol = route.protocol;
+        let mut attributes = route.attributes;
+        let route_domain = match &target.addr {
+            TargetAddr::Domain(domain) => Some(domain.clone()),
+            TargetAddr::Ip(_) => None,
+        };
+        let mut route_target = target.clone();
+        let mut route_ip = match &dial_target.addr {
+            TargetAddr::Ip(ip) => Some(*ip),
+            TargetAddr::Domain(_) => None,
+        };
+        let mut hops = 0usize;
+        loop {
+            let ctx = RouteContext {
+                inbound_tag: inbound_tag.as_deref(),
+                source: route.source,
+                local: route.local,
+                user: route.user,
+                protocol,
+                attributes,
+            };
+            let selection = self
+                .select_node_async(
+                    &ctx,
+                    &route_target,
+                    route_domain.as_deref(),
+                    route_ip,
+                    resolver,
+                    hops == 0,
+                )
+                .await?;
+            let Some(tcp) = self.factory().tcp_for_node(selection.node) else {
+                return Ok(selection.node);
+            };
+            let Some(inbound) = tcp.loopback_inbound_tag() else {
+                return Ok(selection.node);
+            };
+            hops += 1;
+            if hops > MAX_LOOPBACK_HOPS {
+                return Err(CoreError::LoopbackChainTooLong(MAX_LOOPBACK_HOPS));
+            }
+            inbound_tag = Some(inbound.to_owned());
+            protocol = None;
+            attributes = None;
+            route_target = dial_target.clone();
+            route_ip = match &dial_target.addr {
+                TargetAddr::Ip(ip) => Some(*ip),
+                TargetAddr::Domain(_) => None,
+            };
+        }
+    }
+
+    /// Synchronously selects the TCP outbound for a session: the
+    /// first routing pass only, with no DNS lookup. This is the
+    /// resolver-free bootstrap path (and the oracle's `skipDNSResolve`
+    /// cases): when the domain strategy would need a lookup, the
+    /// first pass decides without it. `_skip_dns` is accepted for API
+    /// compatibility and has no effect — the synchronous selection
+    /// never resolves.
+    pub fn select_tcp_outbound_for_session_with_tag(
+        &self,
+        ctx: &RouteContext<'_>,
+        target: &Target,
+        _skip_dns: bool,
+    ) -> Result<TcpOutboundSelection, CoreError> {
+        let (domain, ip) = match &target.addr {
+            TargetAddr::Domain(domain) => (Some(domain.as_str()), None),
+            TargetAddr::Ip(ip) => (None, Some(*ip)),
+        };
+        let decision = {
+            let rules = self.rules.read().unwrap_or_else(|poison| poison.into_inner());
+            rules.decide(ctx, target, domain, ip, self.selection())
+        };
+        let tag = match decision {
+            RouteDecision::Outbound(tag) if !tag.is_empty() => tag,
+            _ => self
+                .graph()
+                .default_node()
+                .and_then(|node| self.graph().node(node))
+                .and_then(|node| node.tag.clone())
+                .unwrap_or_default(),
+        };
+        if tag.is_empty() {
+            return Err(CoreError::NoSupportedOutbound);
+        }
+        let outbound = self
+            .factory()
+            .tcp_for_tag(&tag)
+            .ok_or_else(|| CoreError::RoutingPolicyOutboundNotFound(tag.clone()))?;
+        Ok(TcpOutboundSelection {
+            tag: Some(tag),
+            outbound,
+        })
+    }
+
+    /// The outcome of an async routing selection (below): the node
+    /// and the addresses a domain lookup produced. Empty when no
+    /// lookup ran, the target was an IP literal, or the lookup
+    /// failed/returned nothing. The dial feeds `resolved` to the
+    /// outbound so the lookup is not repeated.
+    struct NodeSelection {
+        node: OutboundNodeId,
+        resolved: Vec<SocketAddr>,
+    }
+
+    /// Async routing selection for one hop: `domain` is the (sniffed)
+    /// domain when one is known, `route_ip` the target's own IP when
+    /// one is known. `allow_lookup` is false after a loopback hop
+    /// (a loopback skips DNS resolution) and on the resolver-free
+    /// path. The routing policy (rules, balancers, strategy) is
+    /// snapshotted once up front, so a replacement that lands while
+    /// a lookup is in flight cannot change this flow's revision.
+    async fn select_node_async(
+        &self,
+        ctx: &RouteContext<'_>,
+        target: &Target,
+        domain: Option<&str>,
+        route_ip: Option<IpAddr>,
+        resolver: &dyn DnsResolver,
+        allow_lookup: bool,
+    ) -> Result<NodeSelection, CoreError> {
+        let (snap_rules, snap_balancers, strategy) = {
+            let rules = self.rules.read().unwrap_or_else(|poison| poison.into_inner());
+            let strategy = *self
+                .domain_strategy
+                .read()
+                .unwrap_or_else(|poison| poison.into_inner());
+            (
+                rules.rules().to_vec(),
+                rules.balancers().to_vec(),
+                strategy,
+            )
+        };
+        let health = self.selection();
+        // Decides over the snapshot with the live router (its
+        // round-robin counters are the point of keeping them live).
+        let decide = |domain: Option<&str>, ip: Option<IpAddr>| {
+            let rules = self.rules.read().unwrap_or_else(|poison| poison.into_inner());
+            rules.decide_with_rules(&snap_rules, &snap_balancers, ctx, target, domain, ip, health)
+        };
+        let node_for = |decision: RouteDecision| -> Result<OutboundNodeId, CoreError> {
+            match decision {
+                RouteDecision::Outbound(tag) if !tag.is_empty() => self
+                    .graph()
+                    .node_for_tag(&tag)
+                    .ok_or_else(|| CoreError::RoutingPolicyOutboundNotFound(tag)),
+                _ => self
+                    .graph()
+                    .default_node()
+                    .ok_or(CoreError::NoSupportedOutbound),
+            }
+        };
+        // Second pass, rule-major: for each rule in order, for each
+        // address, the first full match wins. A rule without IP
+        // matchers matches on any address (its domain already
+        // matched); an IP rule needs one of the addresses.
+        let second_pass = |addresses: &[SocketAddr]| -> Option<RouteDecision> {
+            let rules = self.rules.read().unwrap_or_else(|poison| poison.into_inner());
+            for rule in &snap_rules {
+                if !rule.matches(ctx) {
+                    continue;
+                }
+                if !routing::rule_target_without_ip(rule, target, domain) {
+                    continue;
+                }
+                match &rule.ip_matchers {
+                    None => return Some(rules.rule_decision(&snap_balancers, rule, health)),
+                    Some(ip_matchers) => {
+                        if addresses.iter().any(|addr| ip_matchers.matches(addr.ip())) {
+                            return Some(rules.rule_decision(&snap_balancers, rule, health));
+                        }
+                    }
+                }
+            }
+            None
+        };
+        let default_decision = RouteDecision::Outbound(String::new());
+        let Some(domain) = domain else {
+            // No domain to resolve: a single pass with the known IP.
+            let decision = decide(None, route_ip);
+            return Ok(NodeSelection {
+                node: node_for(decision)?,
+                resolved: Vec::new(),
+            });
+        };
+        if !allow_lookup {
+            // Resolver-free hop: the first pass only — an IP rule has
+            // nothing to match against.
+            let decision = decide(Some(domain), route_ip);
+            return Ok(NodeSelection {
+                node: node_for(decision)?,
+                resolved: Vec::new(),
+            });
+        }
+        match strategy {
+            RoutingDomainStrategy::AsIs => {
+                let decision = decide(Some(domain), route_ip);
+                Ok(NodeSelection {
+                    node: node_for(decision)?,
+                    resolved: Vec::new(),
+                })
+            }
+            RoutingDomainStrategy::IpIfNonMatch => {
+                let first = decide(Some(domain), route_ip);
+                if let RouteDecision::Outbound(tag) = &first {
+                    if !tag.is_empty() {
+                        return Ok(NodeSelection {
+                            node: node_for(first)?,
+                            resolved: Vec::new(),
+                        });
+                    }
+                }
+                let lookup =
+                    lookup_domain_for_routing(domain, target.port, resolver).await?;
+                let mut addresses = lookup.clone();
+                if addresses.is_empty() {
+                    if let Some(ip) = route_ip {
+                        addresses.push(SocketAddr::new(ip, target.port));
+                    }
+                }
+                if let Some(decision) = second_pass(&addresses) {
+                    return Ok(NodeSelection {
+                        node: node_for(decision)?,
+                        resolved: lookup,
+                    });
+                }
+                Ok(NodeSelection {
+                    node: node_for(default_decision)?,
+                    resolved: Vec::new(),
+                })
+            }
+            RoutingDomainStrategy::IpOnDemand => {
+                // First pass: scan for a rule that decides on the
+                // domain alone; a rule with IP matchers needs the
+                // lookup, so the scan stops there (a later domain
+                // rule must not decide without it).
+                let mut need_lookup = false;
+                let mut decided: Option<RouteDecision> = None;
+                for rule in &snap_rules {
+                    if !routing::rule_pre_lookup(rule, ctx, target) {
+                        continue;
+                    }
+                    if rule.ip_matchers.is_some() {
+                        need_lookup = true;
+                        break;
+                    }
+                    if rule.matches(ctx)
+                        && routing::rule_target_without_ip(rule, target, Some(domain))
+                    {
+                        let rules =
+                            self.rules.read().unwrap_or_else(|poison| poison.into_inner());
+                        decided = Some(rules.rule_decision(&snap_balancers, rule, health));
+                        break;
+                    }
+                }
+                if let Some(decision) = decided {
+                    return Ok(NodeSelection {
+                        node: node_for(decision)?,
+                        resolved: Vec::new(),
+                    });
+                }
+                if !need_lookup {
+                    return Ok(NodeSelection {
+                        node: node_for(default_decision)?,
+                        resolved: Vec::new(),
+                    });
+                }
+                let lookup =
+                    lookup_domain_for_routing(domain, target.port, resolver).await?;
+                let mut addresses = lookup.clone();
+                if addresses.is_empty() {
+                    if let Some(ip) = route_ip {
+                        addresses.push(SocketAddr::new(ip, target.port));
+                    }
+                }
+                if let Some(decision) = second_pass(&addresses) {
+                    return Ok(NodeSelection {
+                        node: node_for(decision)?,
+                        resolved: lookup,
+                    });
+                }
+                Ok(NodeSelection {
+                    node: node_for(default_decision)?,
+                    resolved: Vec::new(),
+                })
+            }
+        }
+    }
+
+    /// Dials one TCP stream for a session: route (async, so the
+    /// domain strategy may resolve), then dial, following loopback
+    /// chains up to [`MAX_LOOPBACK_CHAIN`]. Returns the stream and
+    /// the outbound tag that served it. The resolved addresses from
+    /// the selection are fed to the outbound so the lookup is not
+    /// repeated.
     pub async fn dial_tcp_for_session(
         &self,
         session: &SessionInfo,
@@ -3203,16 +3849,20 @@ impl OutboundRouter {
         let mut target = target.clone();
         let mut depth = 0usize;
         loop {
-            let tag = self.route_tag(&session, &target);
-            let node = self
+            let selection = self.select_node_for_dial(&session, &target, depth == 0).await?;
+            let tag = self
                 .graph()
-                .node_for_tag(&tag)
-                .ok_or_else(|| CoreError::RoutingPolicyOutboundNotFound(tag.clone()))?;
+                .node(selection.node)
+                .and_then(|node| node.tag.clone())
+                .unwrap_or_default();
             let tcp = self
                 .factory()
-                .tcp_for_node(node)
+                .tcp_for_node(selection.node)
                 .ok_or_else(|| CoreError::RoutingPolicyOutboundNotFound(tag.clone()))?;
-            match tcp.dial_tcp(self, &target).await {
+            match tcp
+                .dial_tcp_with_resolved(self, &target, &selection.resolved)
+                .await
+            {
                 Ok(stream) => return Ok((stream, tag)),
                 Err(CoreError::LoopbackOutbound) => {
                     depth += 1;
@@ -3223,9 +3873,13 @@ impl OutboundRouter {
                         return Err(CoreError::LoopbackOutbound);
                     };
                     // The loopback outbound hands the flow to another
-                    // inbound: re-route as if it arrived there.
+                    // inbound: re-route as if it arrived there. The
+                    // sniffed domain rides along (Xray keeps the
+                    // RouteTarget across a loopback); protocol and
+                    // attributes are new content and start over.
                     session.inbound_tag = Some(inbound_tag.to_owned());
-                    session.sniffed_domain = None;
+                    session.protocol = None;
+                    session.attributes = None;
                     target = self.loopback_target(&tcp, &target);
                     continue;
                 }
@@ -3234,19 +3888,81 @@ impl OutboundRouter {
         }
     }
 
-    /// Opens one UDP session for a session (route, then delegate to the
-    /// outbound's UDP path).
+    /// Async selection for one dial hop: the (sniffed) domain and the
+    /// target IP drive the domain strategy; the first hop may
+    /// resolve, later (loopback) hops use the first pass only.
+    async fn select_node_for_dial(
+        &self,
+        session: &SessionInfo,
+        target: &Target,
+        allow_lookup: bool,
+    ) -> Result<NodeSelection, CoreError> {
+        let ctx = RouteContext {
+            inbound_tag: session.inbound_tag.as_deref(),
+            source: session.source,
+            local: session.local,
+            user: session.user.as_deref(),
+            protocol: session.protocol.as_deref(),
+            attributes: session.attributes.as_ref(),
+        };
+        let (domain, ip) = match &target.addr {
+            TargetAddr::Domain(domain) => (
+                session.sniffed_domain.as_deref().or(Some(domain.as_str())),
+                None,
+            ),
+            TargetAddr::Ip(ip) => (session.sniffed_domain.as_deref(), Some(*ip)),
+        };
+        self.select_node_async(
+            &ctx,
+            target,
+            domain,
+            ip,
+            self.dial_env().resolver.as_ref(),
+            allow_lookup,
+        )
+        .await
+    }
+
+    /// Opens one UDP session for a session (route, then delegate to
+    /// the outbound's UDP path). The open is bounded by the level-0
+    /// handshake policy (audit-1029 M11): a silent upstream must not
+    /// hold the flow open forever; a zero timeout means unbounded,
+    /// as in the dead `datagram.rs` `within_handshake`.
     pub async fn select_udp_outbound_for_session(
         &self,
         session: &SessionInfo,
         target: &Target,
     ) -> Result<Box<dyn UdpSession>, CoreError> {
-        let tag = self.route_tag(session, target);
+        let selection = self.select_node_for_dial(session, target, true).await?;
+        let tag = self
+            .graph()
+            .node(selection.node)
+            .and_then(|node| node.tag.clone())
+            .unwrap_or_default();
         let udp = self
             .factory()
-            .udp_for_tag(&tag)
+            .udp_for_node(selection.node)
             .ok_or_else(|| CoreError::RoutingPolicyOutboundNotFound(tag))?;
-        udp.open_udp_session(self, target).await
+        let handshake_timeout = crate::policy::effective_policy_for_level(
+            &self.factory.config().policy,
+            0,
+        )
+        .handshake_timeout;
+        if handshake_timeout.is_zero() {
+            return udp.open_udp_session(self, target).await;
+        }
+        match tokio::time::timeout(
+            handshake_timeout,
+            udp.open_udp_session(self, target),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(CoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "outbound udp open timed out",
+            ))),
+        }
     }
 
     /// Picks the DNS outbound for a session, if the routing decision
@@ -3370,6 +4086,32 @@ impl OutboundRouter {
     /// sees the flow as if it arrived for the original target.
     fn loopback_target(&self, _tcp: &TcpOutbound, target: &Target) -> Target {
         target.clone()
+    }
+}
+
+/// Resolves a flow domain through the destination resolver for
+/// IP-on-demand / IP-if-non-match selection. A failure or an empty
+/// answer is not an error — the caller falls back to the original IP
+/// (when one is known) or to domain-only rules. More than
+/// `MAX_IP_ON_DEMAND_ADDRESSES` addresses is an error: routing
+/// checks every address against the rules, and an unbounded answer
+/// is a DoS vector (audit-1029 C4).
+async fn lookup_domain_for_routing(
+    domain: &str,
+    port: u16,
+    resolver: &dyn DnsResolver,
+) -> Result<Vec<SocketAddr>, CoreError> {
+    match resolver.resolve_all(domain, port).await {
+        Ok(lookup) => {
+            let addresses = lookup.socket_addrs().to_vec();
+            if addresses.len() > MAX_IP_ON_DEMAND_ADDRESSES {
+                return Err(CoreError::RoutingDnsAddressLimitExceeded {
+                    limit: MAX_IP_ON_DEMAND_ADDRESSES,
+                });
+            }
+            Ok(addresses)
+        }
+        Err(_) => Ok(Vec::new()),
     }
 }
 
