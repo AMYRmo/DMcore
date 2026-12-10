@@ -1,7 +1,21 @@
+//! Host-controlled TUN flow admission (ABI 1.11, `TUN_ADMISSION`).
+//!
+//! Before config load the host may register a callback that admits or
+//! denies each TUN flow. The callback runs concurrently on a bounded
+//! worker pool; a timeout bounds the decision, not the execution of
+//! host code. On successful registration ownership of the callback
+//! context transfers to the library: the release callback runs exactly
+//! once after all in-flight callbacks retire, possibly after
+//! `xray_core_free` and on any thread. On failure ownership stays with
+//! the caller. To clear, pass null for callback, release and user data.
+
 use super::*;
 use std::net::IpAddr;
 use xray_core_rs::{TunAdmissionPolicy, TunFlow, TunFlowAdmission};
 
+/// One flow the host is asked about: the original application tuple
+/// before FakeDNS restoration. Ports are host-endian, addresses
+/// network byte order. IPv4 uses the first 4 bytes.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct XrayTunFlow {
@@ -15,8 +29,12 @@ pub struct XrayTunFlow {
     pub destination_address: [u8; 16],
 }
 
+/// Returns 1 to allow a flow, any other value to deny it. The flow
+/// pointer is borrowed only for the duration of the call.
 pub type XrayTunAdmissionCallback =
     Option<unsafe extern "C" fn(*const XrayTunFlow, *mut c_void) -> c_int>;
+/// Runs exactly once for a successfully registered context, after all
+/// in-flight callbacks retire.
 pub type XrayTunAdmissionRelease = Option<unsafe extern "C" fn(*mut c_void)>;
 
 struct FfiAdmission {
@@ -27,8 +45,9 @@ struct FfiAdmission {
 
 impl Drop for FfiAdmission {
     fn drop(&mut self) {
-        // The host transfers ownership only after successful registration. An
-        // in-flight callback owns an Arc and can outlive xray_core_free safely.
+        // The host transfers ownership only after successful
+        // registration. An in-flight callback owns an Arc and can
+        // outlive xray_core_free safely.
         unsafe {
             (self.release)(self.user_data as *mut c_void);
         }
@@ -60,17 +79,21 @@ impl TunFlowAdmission for FfiAdmission {
     }
 }
 
-/// Registers an owned host callback before configuration load (ABI 1.11).
-/// A null callback clears the policy and requires null release/user_data.
-/// On success, release is called once after the last callback has returned,
-/// possibly after core_free, on an arbitrary thread. Failure retains ownership
-/// with the caller. The flow pointer is valid only within the callback.
+/// Registers (or clears) the TUN admission callback. Register before
+/// config load. `timeout_ms` must be 1..=5000 and `fail_open` 0 or 1;
+/// `fail_open` decides what a timeout, a full queue or an unavailable
+/// host worker means. A release callback is mandatory for a non-null
+/// callback. Both callbacks must return promptly, never unwind, and
+/// never call core lifecycle methods. Callback code and context must
+/// remain valid until release. Admission is disabled by default;
+/// opting in drops unsupported IP protocols/fragments. TCP denials
+/// reset the local flow; UDP denials drop until 60 seconds idle.
 ///
 /// # Safety
-/// Handle/error must be valid, lifecycle calls externally serialized. Both
-/// callbacks must be thread-safe, return promptly, never unwind across FFI,
-/// and must not invoke core lifecycle operations. Code and user_data must
-/// remain valid until release. A timeout does not interrupt host execution.
+///
+/// `handle` must be null or a live handle. The callbacks must be null
+/// or valid function pointers, and `user_data` must stay valid until
+/// release runs.
 #[no_mangle]
 pub unsafe extern "C" fn xray_core_set_tun_admission(
     handle: *mut XrayCoreHandle,
