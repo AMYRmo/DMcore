@@ -18,7 +18,8 @@ use crate::happy_eyeballs::{
     connect_tcp_dual_stack_with_peer, connect_tcp_happy_eyeballs_with_peer,
 };
 use crate::kcp::KcpConfig;
-use crate::quic::{connect_quic, quinn_client_config, H3Congestion, H3QuicConfig};
+use crate::quic::{H3Congestion, H3QuicConfig};
+use crate::quic_carrier::{connect_quic_transport_candidates, H3ConnectConfig};
 use crate::utls_tls::TlsAlpnPolicy;
 use crate::websocket::{connect_httpupgrade, connect_websocket, HttpUpgradeConfig, WebSocketConfig};
 use crate::xdrive::{keep_alive_for, XdriveTransport};
@@ -1394,7 +1395,7 @@ impl XhttpTransport {
     ) -> Result<FlatXhttpTransport, TransportError> {
         if self.http_version == XhttpHttpVersion::Http3 {
             return self
-                .open_h3_session(dialer, connector, candidates, session_id)
+                .open_h3_session(dialer, connector, candidates, happy_eyeballs, session_id)
                 .await;
         }
         let alpn_policy = match self.http_version {
@@ -1441,87 +1442,54 @@ impl XhttpTransport {
     }
 
     /// One flat H3 session over a QUIC connection to the first candidate
-    /// that answers. UDP masks and port-hopping fail closed here: the flat
-    /// QUIC dial binds its own socket, and the masked carrier that would
-    /// wrap it is deferred in this wave. `realm` is the exception — its
-    /// introduced socket is built the way MASQUE builds its own.
+    /// that answers, dialed through the masked-QUIC carrier: UDP masks,
+    /// port-hopping and `realm` are applied at dial time, and the
+    /// connection's congestion controller is installed once the handshake
+    /// completes. In-flight hops (a fresh socket mid-connection) are not
+    /// started here: the flat H3 session owns no hop-task handle, so a
+    /// connection keeps the carrier it dialed with until it closes.
     async fn open_h3_session(
         &self,
         dialer: &TransportDialer,
         connector: &ConnectorConfig,
         candidates: &[SocketAddr],
+        happy_eyeballs: Option<&HappyEyeballsConfig>,
         session_id: Option<&str>,
     ) -> Result<FlatXhttpTransport, TransportError> {
-        let quic = &self.h3_quic;
-        let material = dialer.h3_dial_material(connector, quic.chrome_parrot)?;
-        if quic.udp_hop.is_active()
-            || quic.udp_noise.is_some()
-            || quic.udp_header_custom.is_some()
-            || quic.udp_sudoku.is_some()
-            || quic.udp_xdns.is_some()
-            || quic.udp_xicmp.is_some()
-            || quic.udp_salamander.is_some()
-        {
+        if candidates.is_empty() {
             return Err(TransportError::Xhttp(
-                "XHTTP H3 with a UDP mask or port-hopping needs the masked QUIC carrier, deferred in DMcore 0.11".to_owned(),
+                "no resolved candidates for XHTTP H3".to_owned(),
             ));
         }
-        let quic_config = quic.to_quic_config(&material.server_name, b"h3")?;
-        let client_config = quinn_client_config(material.tls_config.clone(), &quic_config)?;
-        let host = self.endpoint.authority.clone();
-        let config = self.config.clone();
-        if let Some(realm) = &quic.udp_realm {
-            let env = dialer.realm_env();
-            let udp = crate::realm::RealmUdp::open(realm.family, material.socket_protector.as_deref())
-                .map_err(|error| TransportError::Xhttp(error.to_string()))?;
-            let peer = crate::realm::establish(&udp, realm, &env)
-                .await
-                .map_err(|error| TransportError::Xhttp(error.to_string()))?;
-            let socket = udp
-                .into_std()
-                .map_err(|error| TransportError::Xhttp(error.to_string()))?;
-            let endpoint = quinn::Endpoint::new(
-                quinn::EndpointConfig::default(),
-                None,
-                socket,
-                Arc::new(quinn::TokioRuntime),
-            )
-            .map_err(|error| TransportError::Xhttp(error.to_string()))?;
-            endpoint.set_default_client_config(client_config);
-            let connection = endpoint
-                .connect(peer, &material.server_name)
-                .map_err(|error| TransportError::Xhttp(error.to_string()))?
-                .await
-                .map_err(|error| TransportError::Xhttp(error.to_string()))?;
-            keep_quic_endpoint_alive(endpoint, &connection);
-            return self
-                .connect_h3_session(config, host, connection, session_id)
-                .await;
-        }
-        let mut last_error = None;
-        for candidate in candidates {
-            match connect_quic(
-                *candidate,
-                &material.server_name,
-                client_config.clone(),
-                material.socket_protector.as_deref(),
-            )
-            .await
-            {
-                Ok(quic_conn) => {
-                    let endpoint = quic_conn.endpoint().clone();
-                    let connection = quic_conn.inner().clone();
-                    keep_quic_endpoint_alive(endpoint, &connection);
-                    return self
-                        .connect_h3_session(config, host, connection, session_id)
-                        .await;
-                }
-                Err(error) => last_error = Some(error),
-            }
-        }
-        Err(last_error.unwrap_or_else(|| {
-            TransportError::Xhttp("no resolved candidates for XHTTP H3".to_owned())
-        }))
+        let quic = &self.h3_quic;
+        let material = dialer.h3_dial_material(connector, quic.chrome_parrot)?;
+        let connect_config = H3ConnectConfig {
+            // The race overwrites this per candidate; the first is the
+            // placeholder for the single-candidate path.
+            remote_addr: candidates[0],
+            server_name: material.server_name,
+            tls_config: material.tls_config,
+            socket_protector: material.socket_protector,
+            quic: quic.clone(),
+            realm: quic.udp_realm.as_ref().map(|_| dialer.realm_env()),
+            network_changes: Some(dialer.network_changes().clone()),
+        };
+        let (endpoint, connection, _, _) = connect_quic_transport_candidates(
+            connect_config,
+            b"h3",
+            candidates,
+            happy_eyeballs,
+        )
+        .await
+        .map_err(|error| TransportError::Xhttp(error.to_string()))?;
+        keep_quic_endpoint_alive(endpoint, &connection);
+        self.connect_h3_session(
+            self.config.clone(),
+            self.endpoint.authority.clone(),
+            connection,
+            session_id,
+        )
+        .await
     }
 
     async fn connect_h3_session(
