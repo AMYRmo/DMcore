@@ -211,10 +211,15 @@ impl ConnectionRegistry {
     /// to close.
     pub fn mark_active(&self, id: ConnectionId) -> Option<watch::Receiver<bool>> {
         let mut state = self.lock();
-        let entry = state.active.get_mut(&id)?;
-        entry.info.state = ConnectionState::Active;
+        // Subscribe first, in its own scope: the entry borrow must end
+        // before `state.revision` is touched (E0499/E0502).
+        let close = {
+            let entry = state.active.get_mut(&id)?;
+            entry.info.state = ConnectionState::Active;
+            entry.close.subscribe()
+        };
         state.revision = state.revision.saturating_add(1);
-        Some(entry.close.subscribe())
+        Some(close)
     }
 
     /// Removes a connection from the active inventory, folding its bytes
