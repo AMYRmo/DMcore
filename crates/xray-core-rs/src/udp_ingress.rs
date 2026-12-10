@@ -1,206 +1,169 @@
-//! A UDP flow's datagram channel, with the datagrams that sniffing read
-//! ahead put back in front.
+//! Shared UDP relay table for the UDP-capable inbounds (SOCKS UDP
+//! associate, TUN UDP, TPROXY UDP).
+//!
+//! Each inbound UDP datagram is keyed by (client address, target) and
+//! routed to one outbound UDP session; responses come back through the
+//! same session and are written to the client that sent the first
+//! datagram. Sessions idle out after [`UDP_SESSION_IDLE_TIMEOUT`]; the
+//! table is bounded ([`MAX_UDP_SESSIONS`]) and evicts the oldest idle
+//! session when full, so a UDP flood cannot grow memory without bound.
 
-use std::collections::VecDeque;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use bytes::Bytes;
-use tokio::sync::{mpsc, watch};
-use xray_config::InboundSniffingConfig;
+use tokio::sync::Mutex;
 use xray_routing::Target;
 
-use crate::sniffing::{Sniffed, UdpSniffProgress, UdpSniffer, QUIC_MAX_CRYPTO_STREAM_SIZE};
+use crate::outbound::{OutboundRouter, UdpSession};
+use crate::{CoreError, SessionInfo};
 
-/// Xray-core waits at most 200 ms in total for the rest of a ClientHello.
-const SNIFF_WAIT: Duration = Duration::from_millis(200);
+/// Idle timeout for a relayed UDP session.
+pub const UDP_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Maximum relayed UDP sessions per table.
+pub const MAX_UDP_SESSIONS: usize = 4096;
 
-/// The datagrams of one UDP flow after its first.
-#[derive(Debug)]
-pub(crate) struct UdpIngress {
-    replay: VecDeque<Bytes>,
-    rx: mpsc::Receiver<Bytes>,
+/// One relayed UDP session: the outbound session plus the client that
+/// owns it and its last-activity timestamp.
+struct UdpRelayEntry {
+    session: Box<dyn UdpSession>,
+    client: SocketAddr,
+    last_activity: Instant,
 }
 
-impl From<mpsc::Receiver<Bytes>> for UdpIngress {
-    fn from(rx: mpsc::Receiver<Bytes>) -> Self {
+/// The shared relay table. One table serves all UDP inbounds of a core.
+pub struct UdpRelayTable {
+    router: Arc<OutboundRouter>,
+    sessions: Mutex<HashMap<(SocketAddr, TargetKey), UdpRelayEntry>>,
+}
+
+/// The map key for a relayed session: client + target (domain targets
+/// keep their domain so two domains on one IP stay separate).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TargetKey {
+    addr: String,
+    port: u16,
+    udp: bool,
+}
+
+impl From<&Target> for TargetKey {
+    fn from(target: &Target) -> Self {
         Self {
-            replay: VecDeque::new(),
-            rx,
+            addr: target.addr.to_string(),
+            port: target.port,
+            udp: true,
         }
     }
 }
 
-impl UdpIngress {
-    /// Cancel-safe like [`mpsc::Receiver::recv`]: a replayed datagram is taken
-    /// only when the future completes.
-    pub(crate) async fn recv(&mut self) -> Option<Bytes> {
-        match self.replay.pop_front() {
-            Some(datagram) => Some(datagram),
-            None => self.rx.recv().await,
+impl UdpRelayTable {
+    pub fn new(router: Arc<OutboundRouter>) -> Self {
+        Self {
+            router,
+            sessions: Mutex::new(HashMap::new()),
         }
     }
-}
 
-/// Sniffs a UDP flow from its first datagram, reading later ones while a QUIC
-/// ClientHello continues across datagrams.
-///
-/// Like Xray-core, it waits at most [`SNIFF_WAIT`] in total and buffers at
-/// most as many bytes as a reassembled ClientHello may hold. Shutdown, a
-/// closed channel or either limit ends the wait with nothing named. Every
-/// datagram read here is replayed, in order, by the returned ingress.
-pub(crate) async fn sniff_udp_flow(
-    config: &InboundSniffingConfig,
-    original: &Target,
-    first: &[u8],
-    rx: mpsc::Receiver<Bytes>,
-    shutdown: &mut watch::Receiver<bool>,
-) -> (Option<Sniffed>, UdpIngress) {
-    let mut ingress = UdpIngress::from(rx);
-    let mut sniffer = UdpSniffer::new(config, original);
-    let deadline = tokio::time::Instant::now() + SNIFF_WAIT;
-    let mut buffered = first.len();
-    let mut progress = sniffer.feed(first);
-    while matches!(progress, UdpSniffProgress::NeedMore) && buffered < QUIC_MAX_CRYPTO_STREAM_SIZE {
-        let next = tokio::select! {
-            biased;
-            _ = shutdown.changed() => break,
-            next = tokio::time::timeout_at(deadline, ingress.rx.recv()) => next,
+    /// Relays one datagram from `client` to `target`, returning the
+    /// response datagrams that arrived while this datagram was in flight
+    /// (usually zero or one). The caller writes the responses back to
+    /// `client`.
+    pub async fn relay(
+        &self,
+        session_info: &SessionInfo,
+        client: SocketAddr,
+        target: &Target,
+        payload: &[u8],
+    ) -> Result<Vec<(Vec<u8>, Target)>, CoreError> {
+        self.prune().await;
+        let key = (client, TargetKey::from(target));
+        let mut sessions = self.sessions.lock().await;
+        let entry = match sessions.get_mut(&key) {
+            Some(entry) => entry,
+            None => {
+                if sessions.len() >= MAX_UDP_SESSIONS {
+                    self.evict_oldest(&mut sessions);
+                }
+                let session = self
+                    .router
+                    .select_udp_outbound_for_session(session_info, target)
+                    .await?;
+                sessions.insert(
+                    key.clone(),
+                    UdpRelayEntry {
+                        session,
+                        client,
+                        last_activity: Instant::now(),
+                    },
+                );
+                sessions.get_mut(&key).expect("just inserted")
+            }
         };
-        let Ok(Some(datagram)) = next else {
-            break;
-        };
-        buffered += datagram.len();
-        progress = sniffer.feed(&datagram);
-        ingress.replay.push_back(datagram);
+        entry.last_activity = Instant::now();
+        entry.session.send_to(target, payload).await?;
+        // Drain whatever responses are already queued, without blocking.
+        let mut responses = Vec::new();
+        loop {
+            match tokio::time::timeout(
+                Duration::from_millis(10),
+                entry.session.recv_from(),
+            )
+            .await
+            {
+                Ok(Ok((data, source))) => responses.push((data, source)),
+                _ => break,
+            }
+        }
+        Ok(responses)
     }
-    let sniffed = match progress {
-        UdpSniffProgress::Done(sniffed) => sniffed,
-        UdpSniffProgress::NeedMore => None,
-    };
-    (sniffed, ingress)
-}
 
-#[cfg(test)]
-mod tests {
-    use xray_config::SniffingDestination;
-    use xray_routing::{Network, TargetAddr};
-
-    use super::*;
-
-    fn config() -> InboundSniffingConfig {
-        InboundSniffingConfig {
-            enabled: true,
-            dest_override: vec![SniffingDestination::Quic],
-            metadata_only: false,
-            route_only: true,
-            ..Default::default()
+    /// Receives one response datagram for an existing session, if one is
+    /// waiting. Used by the inbound pump loops that own their socket.
+    pub async fn recv_for(
+        &self,
+        client: SocketAddr,
+        target: &Target,
+    ) -> Result<Option<(Vec<u8>, Target)>, CoreError> {
+        let key = (client, TargetKey::from(target));
+        let mut sessions = self.sessions.lock().await;
+        let Some(entry) = sessions.get_mut(&key) else {
+            return Ok(None);
+        };
+        entry.last_activity = Instant::now();
+        match entry.session.recv_from().await {
+            Ok((data, source)) => Ok(Some((data, source))),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            Err(err) => Err(CoreError::Io(err)),
         }
     }
 
-    fn original() -> Target {
-        Target::new(
-            TargetAddr::Ip("127.0.0.1".parse().unwrap()),
-            443,
-            Network::Udp,
-        )
+    /// Drops the session for one client/target pair (client gone away).
+    pub async fn remove(&self, client: SocketAddr, target: &Target) {
+        let key = (client, TargetKey::from(target));
+        self.sessions.lock().await.remove(&key);
     }
 
-    /// One ClientHello for `chrome-parrot.example` in two datagrams.
-    fn split_client_hello() -> [Bytes; 2] {
-        let mut datagrams =
-            include_str!("../../../tests/fixtures/quic/xray-chrome-parrot-client-initials.hex")
-                .lines()
-                .map(|line| {
-                    (0..line.len())
-                        .step_by(2)
-                        .map(|i| u8::from_str_radix(&line[i..i + 2], 16).unwrap())
-                        .collect::<Bytes>()
-                });
-        [datagrams.next().unwrap(), datagrams.next().unwrap()]
+    /// Number of live relayed sessions.
+    pub async fn session_count(&self) -> usize {
+        self.sessions.lock().await.len()
     }
 
-    fn sniffed_domain(sniffed: Option<Sniffed>) -> Option<String> {
-        sniffed
-            .and_then(|sniffed| sniffed.target)
-            .map(|sniffed| match sniffed.route_target.addr {
-                TargetAddr::Domain(domain) => domain,
-                other => panic!("sniffing produced a non-domain target {other:?}"),
-            })
+    async fn prune(&self) {
+        let now = Instant::now();
+        let mut sessions = self.sessions.lock().await;
+        sessions.retain(|_, entry| {
+            now.duration_since(entry.last_activity) < UDP_SESSION_IDLE_TIMEOUT
+        });
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn reads_ahead_until_the_client_hello_completes_and_replays_in_order() {
-        let [first, second] = split_client_hello();
-        let (tx, rx) = mpsc::channel(4);
-        let (_shutdown_tx, mut shutdown) = watch::channel(false);
-        tx.send(second.clone()).await.unwrap();
-        tx.send(Bytes::from_static(b"later")).await.unwrap();
-
-        let started = tokio::time::Instant::now();
-        let (sniffed, mut ingress) =
-            sniff_udp_flow(&config(), &original(), &first, rx, &mut shutdown).await;
-        assert_eq!(started.elapsed(), Duration::ZERO);
-        assert_eq!(
-            sniffed_domain(sniffed).as_deref(),
-            Some("chrome-parrot.example")
-        );
-        // The datagram read for sniffing comes back first; nothing more was read.
-        assert_eq!(ingress.recv().await, Some(second));
-        assert_eq!(ingress.recv().await, Some(Bytes::from_static(b"later")));
-        drop(tx);
-        assert_eq!(ingress.recv().await, None);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn gives_up_after_the_wait_shutdown_or_a_closed_channel() {
-        let [first, second] = split_client_hello();
-
-        let (tx, rx) = mpsc::channel(4);
-        let (_shutdown_tx, mut shutdown) = watch::channel(false);
-        let started = tokio::time::Instant::now();
-        let (sniffed, mut ingress) =
-            sniff_udp_flow(&config(), &original(), &first, rx, &mut shutdown).await;
-        assert_eq!(started.elapsed(), SNIFF_WAIT);
-        assert!(sniffed.is_none());
-        // A datagram that arrives after the wait is still delivered.
-        tx.send(second.clone()).await.unwrap();
-        assert_eq!(ingress.recv().await, Some(second));
-
-        let (_tx, rx) = mpsc::channel(4);
-        let (shutdown_tx, mut shutdown) = watch::channel(false);
-        let (sniffing, target) = (config(), original());
-        let started = tokio::time::Instant::now();
-        let (sniffed, _) = tokio::join!(
-            sniff_udp_flow(&sniffing, &target, &first, rx, &mut shutdown),
-            async {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                shutdown_tx.send_replace(true);
-            },
-        )
-        .0;
-        assert_eq!(started.elapsed(), Duration::from_millis(20));
-        assert!(sniffed.is_none());
-
-        let (tx, rx) = mpsc::channel::<Bytes>(4);
-        drop(tx);
-        let (_shutdown_tx, mut shutdown) = watch::channel(false);
-        let started = tokio::time::Instant::now();
-        let (sniffed, _) = sniff_udp_flow(&config(), &original(), &first, rx, &mut shutdown).await;
-        assert_eq!(started.elapsed(), Duration::ZERO);
-        assert!(sniffed.is_none());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn does_not_wait_or_read_ahead_for_other_traffic() {
-        let (tx, rx) = mpsc::channel(4);
-        let (_shutdown_tx, mut shutdown) = watch::channel(false);
-        tx.send(Bytes::from_static(b"second")).await.unwrap();
-        let started = tokio::time::Instant::now();
-        let (sniffed, mut ingress) =
-            sniff_udp_flow(&config(), &original(), b"not QUIC", rx, &mut shutdown).await;
-        assert_eq!(started.elapsed(), Duration::ZERO);
-        assert!(sniffed.is_none());
-        assert!(ingress.replay.is_empty());
-        assert_eq!(ingress.recv().await, Some(Bytes::from_static(b"second")));
+    fn evict_oldest(&self, sessions: &mut HashMap<(SocketAddr, TargetKey), UdpRelayEntry>) {
+        let oldest = sessions
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_activity)
+            .map(|(key, _)| key.clone());
+        if let Some(key) = oldest {
+            sessions.remove(&key);
+        }
     }
 }
