@@ -40,12 +40,13 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
-use rustls::client::{ClientHelloCustomizer, Resumption, ServerCertVerifier};
+use rustls::client::{ClientHelloCustomizer, Resumption};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{self, CryptoProvider};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
-    ClientConfig, DigitallySignedStruct, Error as RustlsError, HandshakeSignatureValid,
-    ServerCertVerified, SignatureScheme, SupportedProtocolVersion,
+    ClientConfig, DigitallySignedStruct, Error as RustlsError, SignatureScheme,
+    SupportedProtocolVersion,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -135,7 +136,7 @@ pub(crate) struct PreparedTlsStream {
 }
 
 impl std::fmt::Debug for TlsConnector {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("TlsConnector")
             .field("socket_protector", &self.socket_protector.is_some())
