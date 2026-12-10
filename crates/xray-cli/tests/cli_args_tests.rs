@@ -18,6 +18,7 @@ fn parses_run_dash_config() {
         CliArgs::Run {
             config_path: PathBuf::from("client.json"),
             log_dir: None,
+            mtu: None,
         }
     );
 }
@@ -31,6 +32,7 @@ fn parses_run_double_dash_config() {
         CliArgs::Run {
             config_path: PathBuf::from("client.json"),
             log_dir: None,
+            mtu: None,
         }
     );
 }
@@ -52,8 +54,49 @@ fn parses_run_with_log_dir() {
         CliArgs::Run {
             config_path: PathBuf::from("client.json"),
             log_dir: Some(PathBuf::from("logs")),
+            mtu: None,
         }
     );
+}
+
+#[test]
+fn parses_run_with_mtu() {
+    // Audit-1029 m33: the CLI documents --mtu, so it must exist.
+    let args = parse_cli_args(["dmcore", "run", "-config", "client.json", "--mtu", "1400"])
+        .unwrap();
+
+    assert_eq!(
+        args,
+        CliArgs::Run {
+            config_path: PathBuf::from("client.json"),
+            log_dir: None,
+            mtu: Some(1400),
+        }
+    );
+}
+
+#[test]
+fn rejects_invalid_mtu_value() {
+    let error = parse_cli_args(["dmcore", "run", "-config", "client.json", "--mtu", "abc"])
+        .unwrap_err();
+
+    assert!(matches!(error, CliError::InvalidArguments(_)));
+}
+
+#[test]
+fn tun_runtime_options_env_parses_mtu() {
+    let options =
+        parse_tun_runtime_options_env_from_pairs([("XRAY_TUN_MTU", "1400")]).unwrap();
+
+    assert_eq!(options.mtu.get(), 1400);
+}
+
+#[test]
+fn tun_runtime_options_env_rejects_out_of_range_mtu() {
+    let error =
+        parse_tun_runtime_options_env_from_pairs([("XRAY_TUN_MTU", "1000")]).unwrap_err();
+
+    assert!(error.to_string().contains("outside"));
 }
 
 #[test]
@@ -295,6 +338,7 @@ async fn run_with_shutdown_starts_and_stops_core() {
             shutdown_tx.send(()).unwrap();
             shutdown_rx.await.unwrap();
         },
+        None,
         None,
     )
     .await;
