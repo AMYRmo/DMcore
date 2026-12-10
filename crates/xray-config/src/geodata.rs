@@ -31,6 +31,9 @@ use std::{
 
 use prost::Message;
 use thiserror::Error;
+
+#[cfg(unix)]
+use std::os::unix::fs::FileTypeExt;
 use xray_routing::IpMatcherSetBuilder;
 
 use crate::{ConfigModelError, DomainMatcher, IpCidr, RegexMatcher};
@@ -487,6 +490,7 @@ fn open_file_beneath(root: &Path, requested: &Path) -> io::Result<File> {
             "geodata path is a directory",
         ));
     }
+    #[cfg(unix)]
     if metadata.file_type().is_fifo() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
