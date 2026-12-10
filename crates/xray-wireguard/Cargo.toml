@@ -17,6 +17,7 @@ smoltcp = { workspace = true, features = ["socket-udp", "socket-tcp-reno"] }
 thiserror.workspace = true
 tokio.workspace = true
 x25519-dalek.workspace = true
+xray-config = { path = "../xray-config" }
 xray-proxy = { path = "../xray-proxy" }
 xray-transport = { path = "../xray-transport" }
 
