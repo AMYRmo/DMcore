@@ -75,6 +75,6 @@ jobs:
               --draft \
               --target "$GITHUB_SHA" \
               --title "DMcore ${AAR_VERSION}" \
-              --notes "DMcore Android AAR ${AAR_VERSION} (autoselect in core, ABI 1.18)." \
+              --notes "DMcore Android AAR ${AAR_VERSION} (autoselect in core, ABI 1.19)." \
               "dmcore-mobile-${AAR_VERSION}.aar" SHA256SUMS
           fi
