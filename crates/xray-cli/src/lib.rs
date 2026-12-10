@@ -1,10 +1,12 @@
 //! `dmcore` command line: `run`, `config`, `version`.
 //!
-//! * `dmcore run -config <config.json> [--log-dir <dir>]` — load the
+//! * `dmcore run -config <config.json> [--log-dir <dir>] [--mtu <n>]` — load the
 //!   config, start the core, block until SIGINT/SIGTERM (unix) or Ctrl+C.
 //!   `--log-dir` enables file logging (`xray-access.log` /
 //!   `xray-error.log` in the given directory) via the core's
 //!   `RuntimeLogger`; without it the core logs to stderr only.
+//!   `--mtu` sets the TUN link MTU (1280..=9000, default 1500); the same
+//!   value is read from `XRAY_TUN_MTU` when the flag is absent.
 //! * `dmcore config <check|contract|example>` — offline config tooling
 //!   (see `config.rs`; `check` validates geodata codes only, never the
 //!   200k domain cap).
@@ -13,7 +15,7 @@
 //! TUN fd and runtime-profile tuning come from the environment, exactly as
 //! the old CLI read them (`XRAY_TUN_FD`, `XRAY_TUN_FD_PACKET_FORMAT`,
 //! `XRAY_TUN_FD_CLOSE_POLICY`, `XRAY_TUN_PROFILE`,
-//! `XRAY_TUN_COLLECT_TCP_TIMINGS`), so a supervisor can hand the core a
+//! `XRAY_TUN_COLLECT_TCP_TIMINGS`, `XRAY_TUN_MTU`), so a supervisor can hand the core a
 //! borrowed tunnel fd without changing the config file.
 
 mod config;
@@ -32,10 +34,10 @@ use thiserror::Error;
 use xray_config::{parse_xray_json_with_geodata_dirs, CoreConfig, Diagnostic};
 use xray_core_rs::{
     Core, CoreError, RuntimeLogConfig, RuntimeLogger, TunFdClosePolicy, TunFdConfig,
-    TunFdPacketFormat, TunFdRuntime, TunRuntimeOptions, TunRuntimeProfile,
+    TunFdPacketFormat, TunFdRuntime, TunMtu, TunRuntimeOptions, TunRuntimeProfile,
 };
 
-const USAGE: &str = "usage: dmcore run -config <config.json> [--log-dir <dir>]
+const USAGE: &str = "usage: dmcore run -config <config.json> [--log-dir <dir>] [--mtu <n>]
        dmcore config <check|contract|example> (see config --help)
        dmcore version";
 
@@ -44,6 +46,9 @@ pub enum CliArgs {
     Run {
         config_path: PathBuf,
         log_dir: Option<PathBuf>,
+        /// TUN link MTU from `--mtu` (audit-1029 m33); `None` means the
+        /// default 1500 (or `XRAY_TUN_MTU` when set).
+        mtu: Option<u32>,
     },
     Config {
         command: ConfigCommand,
@@ -111,6 +116,7 @@ where
 fn parse_run_args(args: &[String]) -> Result<CliArgs, CliError> {
     let mut config_path = None;
     let mut log_dir = None;
+    let mut mtu = None;
     let mut flags = args.iter();
     while let Some(flag) = flags.next() {
         match flag.as_str() {
@@ -132,6 +138,18 @@ fn parse_run_args(args: &[String]) -> Result<CliArgs, CliError> {
                     })?;
                 log_dir = Some(PathBuf::from(dir));
             }
+            "--mtu" if mtu.is_none() => {
+                let value = flags
+                    .next()
+                    .filter(|value| !value.is_empty() && !value.starts_with('-'))
+                    .ok_or_else(|| {
+                        CliError::InvalidArguments(format!("missing MTU value\n{USAGE}"))
+                    })?;
+                let value = value.parse::<u32>().map_err(|_| {
+                    CliError::InvalidArguments(format!("invalid MTU value `{value}`"))
+                })?;
+                mtu = Some(value);
+            }
             _ => {
                 return Err(CliError::InvalidArguments(USAGE.to_owned()));
             }
@@ -145,6 +163,7 @@ fn parse_run_args(args: &[String]) -> Result<CliArgs, CliError> {
     Ok(CliArgs::Run {
         config_path,
         log_dir,
+        mtu,
     })
 }
 
@@ -278,11 +297,30 @@ where
             "XRAY_TUN_COLLECT_TCP_TIMINGS" | "xray.tun.collect_tcp_timings" => {
                 options.collect_tcp_timings = parse_bool_env(value.as_ref(), key.as_ref())?;
             }
+            "XRAY_TUN_MTU" | "xray.tun.mtu" => {
+                options.mtu = parse_tun_mtu(value.as_ref(), key.as_ref())?;
+            }
             _ => {}
         }
     }
 
     Ok(options)
+}
+
+/// Parses a TUN MTU value (audit-1029 m33): `TunMtu::new` rejects
+/// anything outside 1280..=9000 instead of clamping, so a host never
+/// runs with an MTU other than the one it gave its interface.
+fn parse_tun_mtu(raw: &str, key: &str) -> Result<TunMtu, CliError> {
+    let value = raw.parse::<u32>().map_err(|_| {
+        CliError::InvalidArguments(format!("invalid MTU value `{raw}` in {key}"))
+    })?;
+    TunMtu::new(value).map_err(|_| {
+        CliError::InvalidArguments(format!(
+            "MTU value `{value}` in {key} is outside {}..={}",
+            TunMtu::MIN,
+            TunMtu::MAX
+        ))
+    })
 }
 
 fn parse_tun_runtime_options_env() -> Result<TunRuntimeOptions, CliError> {
@@ -413,6 +451,7 @@ pub async fn run_with_shutdown<F>(
     config: CoreConfig,
     shutdown: F,
     log_dir: Option<&Path>,
+    cli_mtu: Option<u32>,
 ) -> Result<(), CliError>
 where
     F: Future<Output = ()>,
@@ -421,7 +460,11 @@ where
     let _ = raise_nofile_limit();
     let configured_inbounds = config.inbounds.clone();
     let tun_fd_config = parse_tun_fd_env()?;
-    let tun_runtime_options = parse_tun_runtime_options_env()?;
+    let mut tun_runtime_options = parse_tun_runtime_options_env()?;
+    // The `--mtu` flag wins over `XRAY_TUN_MTU` (audit-1029 m33).
+    if let Some(mtu) = cli_mtu {
+        tun_runtime_options.mtu = parse_tun_mtu(&mtu.to_string(), "--mtu")?;
+    }
     let mut core = Core::with_tun_runtime_options(config, tun_runtime_options)?;
     if let Some(dir) = log_dir {
         let logger = RuntimeLogger::new(RuntimeLogConfig::directory(dir)).map_err(|source| {
@@ -486,12 +529,13 @@ where
         CliArgs::Run {
             config_path,
             log_dir,
+            mtu,
         } => {
             let (config, diagnostics) = load_config_with_diagnostics(&config_path)?;
             if !diagnostics.is_empty() {
                 eprintln!("{}", format_config_warnings(&diagnostics));
             }
-            run_with_shutdown(config, shutdown, log_dir.as_deref()).await
+            run_with_shutdown(config, shutdown, log_dir.as_deref(), mtu).await
         }
     }
 }
