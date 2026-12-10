@@ -6,13 +6,11 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
-use xray_transport::stream::{
-    xhttp_h1_test_only::{
-        send_fixed_request, start_chunked_request, start_fixed_request, H1Error, H1Request,
-        PendingResponse,
-    },
-    HeaderMap,
+use xray_transport::h1::{
+    send_fixed_request, start_chunked_request, start_fixed_request, H1Error, H1Request,
+    PendingResponse,
 };
+use xray_transport::http_headers::HeaderMap;
 
 #[tokio::test]
 async fn fixed_request_error_reports_exact_partial_wire_progress() {
