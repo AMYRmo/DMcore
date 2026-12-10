@@ -184,7 +184,7 @@ fn pick_random(candidates: &[&str], health: &dyn BalancerHealth) -> Option<Strin
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as usize)
         .unwrap_or(0);
-    let index = now.wrapping_mul(0x9E3779B97F4A7C15) % alive.len();
+    let index = ((now as u64).wrapping_mul(0x9E3779B97F4A7C15) % alive.len() as u64) as usize;
     Some(alive[index].to_owned())
 }
 
