@@ -76,8 +76,10 @@ impl ObservatoryRuntime {
             .leaf_nodes_matching_prefixes(&self.config.subject_selectors)
         {
             if let Some(node) = self.router.graph().node(id) {
-                if !tags.contains(&node.tag) {
-                    tags.push(node.tag.clone());
+                if let Some(tag) = node.tag() {
+                    if !tags.iter().any(|existing| existing == tag) {
+                        tags.push(tag.to_owned());
+                    }
                 }
             }
         }
@@ -154,13 +156,13 @@ async fn probe_member(router: &Arc<OutboundRouter>, tag: &str, url: &str) {
     };
     match router.probe_outbound(tag, url, OBSERVATORY_PROBE_TIMEOUT).await {
         Ok(delay) => {
-            router.selection().record_health_success(node.index, delay);
+            router.selection().record_health_success(node.index(), delay);
         }
         Err(err) => {
             let failure = probe_error_to_failure(&err);
             router
                 .selection()
-                .record_health_failure(node.index, failure);
+                .record_health_failure(node.index(), failure);
         }
     }
     let _ = options;
