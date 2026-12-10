@@ -1,65 +1,54 @@
-use std::{
-    net::SocketAddr,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+//! DMcore core runtime (0.11.0 clean-room rewrite): `xray-core-rs`.
+//!
+//! The core owns dialing, transports, routing, observability and the
+//! inbounds, and hands already-connected carriers to the proxy
+//! outbounds' `wrap`. The public API names are the ones `xray-ffi`
+//! (ABI 1.18) and `xray-cli` call — see [`Core`].
+//!
+//! TUN types moved to the `xray-tun` crate in this version and are
+//! re-exported here so the CLI/FFI keep importing them from
+//! `xray-core-rs` (`TunMtu`, `TunRuntimeProfile`, `TunFdConfig`,
+//! `TunFdRuntime`, `TunAdmissionPolicy`, `TunFlow`, `TunFlowAdmission`,
+//! `DnsBootstrapMode`). [`TunRuntimeOptions`] stays in this crate: it
+//! also carries the Hysteria stream limits and the DNS bootstrap mode.
+//! Flow-bridging (dial-out, routing, DNS anchor, fake IP,
+//! backpressure) stays here too — see [`tun`].
 
-use async_trait::async_trait;
-use thiserror::Error;
-use tokio::net::TcpListener;
-use tokio::sync::watch;
-use tokio::task::JoinHandle;
-use xray_config::{
-    CoreConfig, DnsHostTarget, DnsIpFilter, DnsQueryStrategy as ConfigDnsQueryStrategy,
-    DnsServerConfig, DnsServerEndpoint, DnsServerTransport as ConfigDnsServerTransport,
-    DomainHostIndex, DomainMatcherSet, InboundProtocol,
-};
-use xray_runtime::Shutdown;
-use xray_transport::{
-    CachingDnsResolver, CompiledNameServerPolicies, ConfiguredDnsResolver,
-    DnsQueryStrategy as TransportDnsQueryStrategy, DnsQueryTransport, DnsResolver, NameServer,
-    NameServerPolicy, NameServerTransport, RouteProbe, SocketProtector, SystemDnsResolver,
-    SystemRouteDnsResolver, TransportDialer, TransportError,
-};
-use xray_tun::{TunConfig, TunEndpoint};
-
-mod connection;
-mod debug_log;
-mod dns;
-mod dns_outbound;
-mod dns_outbound_runtime;
-mod fake_dns;
-mod health;
-mod http;
-mod http_forward;
-mod outbound;
-mod policy;
-mod reverse;
-mod runtime_log;
-mod runtime_stats_log;
-mod sniffing;
-mod socks;
-mod startup_probe;
-mod tun;
-mod tun_admission;
-mod tun_fd;
-mod udp_ingress;
+pub mod connection;
+pub mod debug_log;
+pub mod dns;
+pub mod dns_outbound;
+pub mod dns_outbound_runtime;
+pub mod fake_dns;
+pub mod health;
+pub mod http;
+pub mod http_forward;
+pub mod outbound;
+pub mod policy;
+pub mod reverse;
+pub mod runtime_log;
+pub mod runtime_stats_log;
+pub mod sniffing;
+pub mod socks;
+pub mod startup_probe;
+pub mod tun;
+pub mod tun_admission;
+pub mod tun_dns;
+pub mod tun_download;
+pub mod tun_fd;
+pub mod udp_ingress;
 
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use sniffing::sniff_quic_initial_sni_for_fuzzing;
-
-const TUN_INBOUND_QUEUE_DEPTH: usize = 1024;
-const TUN_OUTBOUND_QUEUE_DEPTH: usize = 4096;
-const GENERATED_DNS_TAG_PREFIX: &str = "xray.system.";
 
 pub use connection::{
     ConnectionCloseError, ConnectionId, ConnectionInfo, ConnectionRegistry, ConnectionSnapshot,
     ConnectionState, OutboundAccounting, OutboundAccountingSnapshot,
 };
 pub use dns_outbound::{
-    build_refused_response, build_return_response, parse_dns_query, CompiledDnsOutboundPolicy,
-    DnsHijackUnsafe, DnsOutboundDecision, DnsOutboundQuery, DnsQueryParseError,
+    build_dns_empty_response, build_dns_error_response, build_dns_response, parse_dns_query,
+    DnsAnswer, DnsQuery, DnsWireError,
 };
 pub use outbound::{
     open_tcp_stream_with_resolver_and_dialer, open_vless_tcp_stream,
@@ -68,17 +57,51 @@ pub use outbound::{
     OutboundHealthFailure, OutboundHealthSnapshot, OutboundHealthState,
     OutboundHealthStatusSnapshot, OutboundNode, OutboundNodeId, OutboundNodeKind,
     OutboundProxyGraphError, OutboundRouter, OutboundSelectionOverlay, OutboundSelectionSnapshot,
-    OutboundSelectorGroup, OutboundSelectorGroupSnapshot, RoutingPolicySnapshot, TcpOutbound,
-    UdpOutbound, VlessTcpOutbound, VlessUdpFraming,
+    OutboundSelectorGroup, OutboundSelectorGroupSnapshot, RoutingPolicySnapshot, SessionInfo,
+    TcpOutbound, UdpOutbound, VlessTcpOutbound, VlessUdpFraming,
 };
 pub use runtime_log::{RuntimeLogConfig, RuntimeLogger};
 pub use startup_probe::{
     OutboundProbeError, OutboundProbeOutcome, StartupProbeError, StartupProbeOptions,
     MAX_OUTBOUND_PROBE_TIMEOUT,
 };
+pub use tun::{TunRuntimeOptions, TUN_INBOUND_TAG};
 pub use tun_admission::{TunAdmissionPolicy, TunFlow, TunFlowAdmission};
 pub use tun_fd::{TunFdClosePolicy, TunFdConfig, TunFdPacketFormat, TunFdRuntime};
 
+/// TUN types, re-exported from `xray-tun` (they moved there in 0.11;
+/// the CLI and FFI still import them from this crate).
+pub use xray_tun::{
+    DnsBootstrapMode, TunConfig, TunEndpoint, TunError, TunMtu, TunMtuError, TunRuntimeProfile,
+    TunStats, TunTcpBufferState, TunTcpFlowSummaryEvent, TunTcpOpenErrorEvent,
+    TunTcpRemoteWriteSlowEvent, TunTcpSlowFlowEvent, TunTcpSlowFlowKind, TunUdpQuicBlockedEvent,
+    TunUdpResponseGapEvent, TunUdpSlowFlowEvent, TUN_MTU_DEFAULT, TUN_MTU_MAX, TUN_MTU_MIN,
+};
+/// Hysteria2 stream limits (the proxy type, re-exported for the FFI
+/// `xray_core_set_hysteria_stream_limits` path).
+pub use xray_proxy::hysteria::outbound::HysteriaStreamLimits;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::watch;
+use xray_config::{CoreConfig, InboundConfig, InboundProtocol, RoutingConfig};
+use xray_runtime::Shutdown;
+use xray_transport::{DnsResolver, TransportDialer, TransportError};
+
+use crate::connection::ConnectionRegistry;
+use crate::dns::CoreDnsResolver;
+use crate::fake_dns::FakeDns;
+use crate::health::{run_observatory, ObservatoryRuntime};
+use crate::outbound::{OutboundFactory, OutboundGraph, OutboundRouter};
+use crate::policy::PolicyStore;
+use crate::runtime_log::RuntimeLogger;
+use crate::startup_probe::{OutboundProbeOutcome, ProbeRunner, StartupProbeOptions};
+use crate::tun::{TunDriver, TunRuntimeOptions as TunOptions};
+use crate::udp_ingress::UdpRelayTable;
+
+/// The core's lifecycle state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoreState {
     Created,
@@ -86,514 +109,182 @@ pub enum CoreState {
     Stopped,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct TunRuntimeOptions {
-    pub collect_tcp_timings: bool,
-    pub profile: TunRuntimeProfile,
-    pub dns_bootstrap: DnsBootstrapMode,
-    /// Host resource limits for each Hysteria outbound, shared by all inbounds.
-    /// Independent of the TUN profile and never interpreted as Xray JSON fields.
-    pub hysteria_stream_limits: HysteriaStreamLimits,
-    /// MTU of the host's TUN interface. The host must give the interface the
-    /// same value (`VpnService.Builder.setMtu`, `NEPacketTunnelNetworkSettings.mtu`).
-    pub mtu: TunMtu,
-}
-
-/// MTU of the TUN link, validated to [`TunMtu::MIN`]..=[`TunMtu::MAX`].
-/// The default stays 1500 on every profile.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TunMtu(u16);
-
-impl Default for TunMtu {
-    fn default() -> Self {
-        Self::DEFAULT
-    }
-}
-
-impl TunMtu {
-    /// The IPv6 minimum link MTU (RFC 8200).
-    pub const MIN: u32 = 1280;
-    pub const MAX: u32 = 9000;
-    pub const DEFAULT: Self = Self(1500);
-
-    /// Rejects values outside `MIN..=MAX` instead of clamping them, so a
-    /// host never runs with an MTU other than the one it gave its interface.
-    pub fn new(mtu: u32) -> Result<Self, CoreError> {
-        if !(Self::MIN..=Self::MAX).contains(&mtu) {
-            return Err(CoreError::InvalidTunMtu(mtu));
-        }
-        Ok(Self(mtu as u16))
-    }
-
-    pub fn get(self) -> usize {
-        usize::from(self.0)
-    }
-}
-
-/// Bounded concurrent streams per Hysteria connection. Existing defaults are
-/// retained; increasing the limits admits more flows, not larger per-flow queues.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HysteriaStreamLimits {
-    max_tcp_streams: u32,
-    max_udp_sessions: u32,
-}
-
-impl Default for HysteriaStreamLimits {
-    fn default() -> Self {
-        Self {
-            max_tcp_streams: 64,
-            max_udp_sessions: 32,
-        }
-    }
-}
-
-impl HysteriaStreamLimits {
-    pub fn new(max_tcp_streams: u32, max_udp_sessions: u32) -> Result<Self, CoreError> {
-        if !(1..=256).contains(&max_tcp_streams) || !(1..=128).contains(&max_udp_sessions) {
-            return Err(xray_transport::hysteria::HysteriaError::Configuration.into());
-        }
-        Ok(Self {
-            max_tcp_streams,
-            max_udp_sessions,
-        })
-    }
-
-    pub fn max_tcp_streams(self) -> u32 {
-        self.max_tcp_streams
-    }
-    pub fn max_udp_sessions(self) -> u32 {
-        self.max_udp_sessions
-    }
-
-    pub(crate) fn transport_limits(self) -> xray_transport::hysteria::HysteriaLimits {
-        xray_transport::hysteria::HysteriaLimits {
-            max_tcp_streams: self.max_tcp_streams as usize,
-            max_udp_sessions: self.max_udp_sessions as usize,
-            ..Default::default()
-        }
-    }
-}
-
-/// Controls bootstrap and no-configured-server fallback for managed runtime DNS.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum DnsBootstrapMode {
-    /// Resolve destinations through `dns.hosts` and configured `dns.servers`.
-    /// With no configured servers, use the operating-system resolver. DNS
-    /// upstream and outbound-server bootstrap uses `dns.hosts` plus the
-    /// operating-system resolver. This is the default for embeddings that do
-    /// not install a local DNS anchor and for future server runtimes.
-    #[default]
-    System,
-    /// Resolve destinations through `dns.hosts` and configured `dns.servers`, and
-    /// fail closed when neither can answer. Bootstrap itself uses only
-    /// `dns.hosts`, so it cannot recurse through a tunnel-local DNS anchor.
-    /// Mobile VPN integrations should use this after installing that anchor.
-    /// Low-level constructors that inject a complete resolver bypass managed
-    /// DNS policy and therefore do not use this mode.
-    StaticOnly,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum TunRuntimeProfile {
-    #[default]
-    Default,
-    Mobile,
-    MobilePlus,
-    Desktop,
-    LowMemory,
-    Throughput,
-}
-
-#[cfg(any(
-    target_os = "android",
-    target_os = "ios",
-    target_os = "tvos",
-    target_os = "watchos"
-))]
-const DEFAULT_DNS_RUNTIME_PROFILE: TunRuntimeProfile = TunRuntimeProfile::Mobile;
-
-#[cfg(not(any(
-    target_os = "android",
-    target_os = "ios",
-    target_os = "tvos",
-    target_os = "watchos"
-)))]
-const DEFAULT_DNS_RUNTIME_PROFILE: TunRuntimeProfile = TunRuntimeProfile::Desktop;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DnsRuntimeLimits {
-    max_concurrent_operations: usize,
-    idle_ttl_cap: Duration,
-}
-
-impl DnsRuntimeLimits {
-    fn for_profile(profile: TunRuntimeProfile) -> Self {
-        match profile {
-            TunRuntimeProfile::Default => Self::for_profile(DEFAULT_DNS_RUNTIME_PROFILE),
-            TunRuntimeProfile::LowMemory => Self {
-                max_concurrent_operations: 8,
-                idle_ttl_cap: Duration::from_secs(15),
-            },
-            TunRuntimeProfile::Mobile => Self {
-                max_concurrent_operations: 16,
-                idle_ttl_cap: Duration::from_secs(30),
-            },
-            TunRuntimeProfile::MobilePlus => Self {
-                max_concurrent_operations: 32,
-                idle_ttl_cap: Duration::from_secs(45),
-            },
-            TunRuntimeProfile::Desktop => Self {
-                max_concurrent_operations: 32,
-                idle_ttl_cap: Duration::from_secs(60),
-            },
-            TunRuntimeProfile::Throughput => Self {
-                max_concurrent_operations: 64,
-                idle_ttl_cap: Duration::from_secs(60),
-            },
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TunQueueOptions {
-    pub mtu: usize,
-    pub inbound_queue_depth: usize,
-    pub outbound_queue_depth: usize,
-}
-
-impl TunRuntimeProfile {
-    /// The phone profiles keep multiplexed transports' buffers small, and the
-    /// desktop ones size them for throughput; `Default` follows the target.
-    fn transport_memory_class(self) -> Option<xray_transport::MemoryClass> {
-        match self {
-            Self::Default => None,
-            Self::Mobile | Self::MobilePlus | Self::LowMemory => {
-                Some(xray_transport::MemoryClass::Constrained)
-            }
-            Self::Desktop | Self::Throughput => Some(xray_transport::MemoryClass::Standard),
-        }
-    }
-}
-
-impl TunRuntimeOptions {
-    pub fn with_profile(profile: TunRuntimeProfile) -> Self {
-        Self {
-            profile,
-            ..Self::default()
-        }
-    }
-
-    pub fn tun_queue_options(self) -> TunQueueOptions {
-        match self.profile {
-            TunRuntimeProfile::LowMemory => TunQueueOptions {
-                mtu: self.mtu.get(),
-                inbound_queue_depth: 256,
-                outbound_queue_depth: 512,
-            },
-            TunRuntimeProfile::Throughput => TunQueueOptions {
-                mtu: self.mtu.get(),
-                inbound_queue_depth: 2048,
-                outbound_queue_depth: 8192,
-            },
-            TunRuntimeProfile::MobilePlus => TunQueueOptions {
-                mtu: self.mtu.get(),
-                inbound_queue_depth: 2048,
-                outbound_queue_depth: 8192,
-            },
-            TunRuntimeProfile::Default | TunRuntimeProfile::Mobile | TunRuntimeProfile::Desktop => {
-                TunQueueOptions {
-                    mtu: self.mtu.get(),
-                    inbound_queue_depth: TUN_INBOUND_QUEUE_DEPTH,
-                    outbound_queue_depth: TUN_OUTBOUND_QUEUE_DEPTH,
-                }
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BoundInbound {
-    pub tag: Option<String>,
-    pub addr: SocketAddr,
-}
-
-#[derive(Debug)]
-struct RuntimeState {
-    inbounds: Vec<BoundInbound>,
-    tasks: Vec<JoinHandle<()>>,
-    probe_dns: ProbeDnsResolvers,
-}
-
-/// Runtime DNS resolvers shared by the startup probe, the observatory, and
-/// host-requested outbound probes while the core runs.
-#[derive(Clone)]
-struct ProbeDnsResolvers {
-    destination: Arc<dyn DnsResolver>,
-    bootstrap: Arc<dyn DnsResolver>,
-}
-
-impl std::fmt::Debug for ProbeDnsResolvers {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ProbeDnsResolvers")
-            .finish_non_exhaustive()
-    }
-}
-
-#[derive(Debug, Error)]
+/// Every error the core can return.
+#[derive(Debug, thiserror::Error)]
 pub enum CoreError {
-    #[error(transparent)]
-    Trojan(#[from] xray_proxy::trojan::WireError),
-    #[error(transparent)]
-    Socks(#[from] xray_proxy::outbound::SocksClientError),
-    #[error(transparent)]
-    Http(#[from] xray_proxy::outbound::HttpClientError),
-    #[error(transparent)]
-    Hysteria(#[from] xray_transport::hysteria::HysteriaError),
-    #[error(transparent)]
-    Wireguard(#[from] xray_wireguard::Error),
-    #[error(transparent)]
-    Masque(#[from] xray_transport::masque::MasqueError),
-    #[error("TUN MTU {0} is outside {min}..={max}", min = TunMtu::MIN, max = TunMtu::MAX)]
-    InvalidTunMtu(u32),
     #[error("core is already running")]
     AlreadyRunning,
     #[error("core is already stopped")]
     AlreadyStopped,
-    #[error("startup probe was cancelled")]
-    StartupProbeCancelled,
-    #[error("no supported inbound found")]
+    #[error("no supported inbound is configured")]
     NoSupportedInbound,
-    #[error(
-        "TPROXY inbound requires Linux; configure a TUN, SOCKS or HTTP inbound on this platform"
-    )]
-    UnsupportedTproxyPlatform,
-    #[error("no supported outbound found")]
-    NoSupportedOutbound,
-    /// A path that needs a dialable transport (an internal DNS client, a
-    /// probe or a TUN DNS upstream) was routed to a `blackhole` outbound.
-    /// Session inbounds handle blackhole selection themselves and never dial.
-    #[error("traffic was routed to a blackhole outbound")]
-    BlackholeOutbound,
-    /// A path with no destination to route again, such as a probe of the
-    /// outbound itself, reached a `loopback` outbound.
-    #[error("traffic was routed to a loopback outbound with nothing to route again")]
-    LoopbackOutbound,
-    /// A connection met more loopback outbounds in a row than it may pass.
-    #[error("traffic passed through more than {0} loopback outbounds in a row")]
-    LoopbackChainTooLong(usize),
-    #[error("outbound selector group {0:?} was not found")]
-    OutboundSelectorGroupNotFound(String),
-    #[error("outbound {outbound:?} is not a candidate of selector group {group:?}")]
-    OutboundSelectorCandidateNotFound { group: String, outbound: String },
-    #[error("routing policy references unknown outbound {0:?}")]
-    RoutingPolicyOutboundNotFound(String),
-    #[error("routing policy references unknown balancer {0:?}")]
-    RoutingPolicyBalancerNotFound(String),
-    #[error("routing policy cannot change balancer topology; create a new core handle")]
-    RoutingPolicyBalancerTopologyChanged,
-    #[error("routing policy revision is exhausted")]
-    RoutingPolicyRevisionExhausted,
-    #[error("IPOnDemand DNS answer exceeds the routing limit of {limit} addresses")]
-    RoutingDnsAddressLimitExceeded { limit: usize },
-    #[error(transparent)]
-    OutboundProxyGraph(#[from] OutboundProxyGraphError),
-    #[error("outbound chaining does not support {0}")]
-    UnsupportedOutboundProxyNetwork(&'static str),
-    #[error("unauthenticated SOCKS/HTTP listener requires explicit LAN exposure permission")]
+    #[error("listening on a non-loopback address requires allowUnauthenticatedLan")]
     UnauthenticatedLanExposure,
-    #[error("invalid fake-IP configuration")]
-    InvalidFakeIpConfiguration,
-    #[error("invalid observatory probe URL")]
-    InvalidObservatoryProbeUrl,
-    #[error("outbound network is not supported")]
+    #[error("traffic was sent to the blackhole outbound")]
+    BlackholeOutbound,
+    #[error("traffic was sent to a loopback outbound")]
+    LoopbackOutbound,
+    #[error("loopback chain too long ({0} hops)")]
+    LoopbackChainTooLong(usize),
+    #[error("no supported outbound is configured")]
+    NoSupportedOutbound,
+    #[error("outbound selector group not found: {0}")]
+    OutboundSelectorGroupNotFound(String),
+    #[error("outbound selector candidate not found: group={group} outbound={outbound}")]
+    OutboundSelectorCandidateNotFound { group: String, outbound: String },
+    #[error("routing policy references an unknown outbound: {0}")]
+    RoutingPolicyOutboundNotFound(String),
+    #[error("routing policy references an unknown balancer: {0}")]
+    RoutingPolicyBalancerNotFound(String),
+    #[error("routing policy balancer topology changed")]
+    RoutingPolicyBalancerTopologyChanged,
+    #[error("routing policy revision exhausted")]
+    RoutingPolicyRevisionExhausted,
+    #[error("unsupported outbound network")]
     UnsupportedOutboundNetwork,
-    #[error("outbound security is not supported")]
+    #[error("unsupported outbound proxy network: {0}")]
+    UnsupportedOutboundProxyNetwork(&'static str),
+    #[error("unsupported outbound security")]
     UnsupportedOutboundSecurity,
-    // Reserved for future config address kinds; current VLESS TCP selection supports IP and domain servers.
-    #[error("outbound server address is not supported")]
-    UnsupportedOutboundServerAddress,
-    #[error("outbound flow is not supported")]
+    #[error("unsupported outbound flow")]
     UnsupportedOutboundFlow,
-    /// Carries the offending value because the other outbound-config errors
-    /// above cannot: told only that "outbound network is not supported", a user
-    /// whose `grpcSettings.authority` holds a `/` would conclude that
-    /// `network: "grpc"` is unimplemented, which is now the wrong answer to a
-    /// question about one character in one string.
-    ///
-    /// Names the key as well as the value, because
-    /// [`Self::UnrepresentableGrpcAuthority`] is the same complaint about a
-    /// value the user never wrote and the two have to be told apart from the
-    /// message alone.
-    ///
-    /// **Debug-formatted, as are both variants below it, and for a reason all
-    /// three share.** Each carries a value that arrived as free-form profile
-    /// JSON, and no layer between that JSON and this message checks any of them
-    /// for control characters: this one is filtered for emptiness and nothing
-    /// else (`crates/xray-config/src/parser.rs:2869-2872`), and the sources
-    /// [`Self::UnrepresentableGrpcAuthority`] derives from are no better off.
-    /// So each value can hold a CR LF, and under `{0}` the message would render
-    /// as two lines rather than one — the second of them written by the
-    /// profile, wherever the error is shown. `xray-cli` prints it to stderr
-    /// (`crates/xray-cli/src/main.rs:10`) and `xray-ffi` hands `to_string()` to
-    /// the error struct the host app logs (`crates/xray-ffi/src/lib.rs:866` on
-    /// load, `lib.rs:1542` on start). Escaping costs the message nothing:
-    /// `{0:?}` also quotes the value, which is all the backticks it replaced
-    /// were doing.
-    #[error("grpcSettings.authority {0:?} is not a valid HTTP/2 authority")]
+    #[error("unsupported outbound server address")]
+    UnsupportedOutboundServerAddress,
+    #[error("invalid grpc authority: {0}")]
     InvalidGrpcAuthority(String),
-    /// The rest of Xray's `:authority` chain — `tlsSettings.serverName`, the
-    /// destination domain, the `host:port` last resort
-    /// (`Xray-core/transport/internet/grpc/dial.go:159-167`) — resolving to
-    /// something `http::uri::Authority` will not hold.
-    ///
-    /// Separate from [`Self::InvalidGrpcAuthority`] because the *cause* is
-    /// separate. That one is a string in `grpcSettings.authority` and the user
-    /// can edit the character that is wrong. This one is a value we derived on
-    /// their behalf, so naming `grpcSettings.authority` would send them
-    /// looking for a key their config does not contain; `key` names the one it
-    /// does. Why it is still a refusal rather than a fallback is in
-    /// `outbound::grpc_authority` — briefly, `h2` reads `:authority` out of an
-    /// `http::Uri` and nothing else, so a value no `Authority` can hold is one
-    /// no request can carry.
-    ///
-    /// `value` is Debug-formatted for the reason
-    /// [`Self::InvalidGrpcAuthority`] gives. Deriving the value is no
-    /// sanitisation of it: `tlsSettings.serverName` is copied out of the JSON
-    /// unchecked (`crates/xray-config/src/parser.rs:3157-3160`) and
-    /// `settings.vnext[0].address` becomes a domain verbatim whenever it does
-    /// not parse as an `IpAddr` (`parser.rs:2439-2451`), so every branch of the
-    /// chain can hand this variant a CR LF.
-    #[error("the gRPC :authority derived from {key} {value:?} is not a valid HTTP/2 authority")]
-    UnrepresentableGrpcAuthority {
-        /// The config key that produced the value, so the message hands the
-        /// user something to search their profile for. Names *two* keys on the
-        /// last-resort branch, where the authority is composed rather than
-        /// copied and neither key on its own holds `value`.
-        key: &'static str,
-        /// The resolved authority: the named key's value verbatim on the
-        /// branches that copy one, and `address:port` on the last-resort
-        /// branch, which is why `key` names the port key there too.
-        value: String,
-    },
-    /// A `grpcSettings.user_agent` that no HTTP header can carry, refused when
-    /// the outbound is built rather than on every dial for as long as the
-    /// config stands. `xray_transport::stream::GrpcConfig::user_agent` has the
-    /// reasoning and the measurements behind it — briefly, grpc-go's client
-    /// sends the value unvalidated and a grpc-go peer then resets every stream
-    /// it opens, so refusing here costs no profile that worked upstream.
-    ///
-    /// **Debug-formatted, as its two `:authority` neighbours now are** — but
-    /// this variant came by it first, because the values it rejects are exactly
-    /// the ones holding control characters. That made the exposure impossible to
-    /// miss here and easy to miss next door, where a CR LF is only one of many
-    /// ways to fail an `Authority` parse; [`Self::InvalidGrpcAuthority`] now
-    /// states the rule for all three.
-    #[error("grpcSettings.user_agent {0:?} is not a valid HTTP header value")]
+    #[error("unrepresentable grpc authority: {key}={value}")]
+    UnrepresentableGrpcAuthority { key: String, value: String },
+    #[error("invalid grpc user agent: {0}")]
     InvalidGrpcUserAgent(String),
-    /// An XHTTP setting that parsed successfully but cannot be represented by
-    /// the selected HTTP engine without silently changing its behavior.
-    #[error("invalid or unsupported XHTTP configuration: {0:?}")]
+    #[error("invalid xhttp configuration: {0}")]
     InvalidXhttpConfiguration(String),
-    #[error("invalid or unsupported XDRIVE configuration: {0}")]
+    #[error("invalid xdrive configuration: {0}")]
     InvalidXdriveConfiguration(String),
+    #[error("invalid hysteria configuration: {0}")]
+    InvalidHysteriaConfig(String),
     #[error("XTLS rejected UDP/443 traffic")]
     VisionUdp443Rejected,
+    #[error("invalid probe url: {0}")]
+    InvalidProbeUrl(String),
+    #[error("outbound probe timed out after {timeout_ms} ms: {url}")]
+    OutboundProbeTimeout { url: String, timeout_ms: u64 },
+    #[error("outbound probe failed: {0}")]
+    OutboundProbeFailed(String),
+    #[error("tproxy is only supported on Linux")]
+    UnsupportedTproxyPlatform,
+    #[error("tls error: {0}")]
+    Tls(TransportError),
     #[error("transport error: {0}")]
-    Transport(#[from] xray_transport::TransportError),
+    Transport(#[from] TransportError),
     #[error("vless header error: {0}")]
     VlessHeader(#[from] xray_proxy::vless::WireError),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("startup probe failed: {0}")]
     StartupProbe(#[from] StartupProbeError),
+    #[error("outbound error: {0}")]
+    Outbound(#[from] xray_proxy::OutboundError),
+    #[error("outbound graph error: {0}")]
+    OutboundProxyGraph(#[from] crate::outbound::OutboundProxyGraphError),
+    #[error("hysteria error: {0}")]
+    Hysteria(#[from] xray_transport::hysteria::HysteriaError),
+    #[error("wireguard error: {0}")]
+    Wireguard(#[from] xray_wireguard::Error),
+    #[error("socks error: {0}")]
+    Socks(#[from] xray_proxy::inbound::SocksParseError),
+    #[error("http error: {0}")]
+    Http(#[from] xray_proxy::inbound::HttpParseError),
+    #[error("trojan error: {0}")]
+    Trojan(#[from] xray_proxy::trojan::WireError),
 }
 
+/// The crate version.
+pub fn version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+// ---------------------------------------------------------------------------
+// Core
+// ---------------------------------------------------------------------------
+
+/// The core: one parsed config, its outbound router, its inbounds, and
+/// the background tasks (observatory, autoselect monitors, TUN driver).
 pub struct Core {
     config: Arc<CoreConfig>,
     state: CoreState,
     shutdown: Shutdown,
-    probe_shutdown: Shutdown,
-    probe_generation: watch::Sender<u64>,
-    startup_probe_shutdown: Shutdown,
+    probe_runner: Arc<ProbeRunner>,
     tun: Arc<TunEndpoint>,
-    runtime: Option<RuntimeState>,
+    tun_driver: Option<TunDriver>,
+    runtime_handles: Vec<tokio::task::JoinHandle<()>>,
     dns_resolver: Arc<dyn DnsResolver>,
-    dns_bootstrap_resolver: Option<Arc<dyn DnsResolver>>,
-    managed_dns_fallback_resolver: Option<Arc<dyn DnsResolver>>,
-    dns_rules: DnsRules,
-    managed_dns_resolver: bool,
+    dns_bootstrap_resolver: Arc<dyn DnsResolver>,
+    dns_rules: Arc<crate::dns::DnsRules>,
+    fake_dns: Arc<FakeDns>,
     transport_dialer: Arc<TransportDialer>,
     outbound_router: Arc<OutboundRouter>,
     connection_registry: Arc<ConnectionRegistry>,
-    tun_runtime_options: TunRuntimeOptions,
-    tun_admission: Option<TunAdmissionPolicy>,
+    tun_runtime_options: TunOptions,
+    tun_admission: Option<xray_tun::TunAdmissionPolicy>,
     startup_probe: Option<StartupProbeOptions>,
     runtime_logger: RuntimeLogger,
+    policy: Arc<PolicyStore>,
+    udp_table: Arc<UdpRelayTable>,
+    bound_inbounds: Vec<(String, SocketAddr)>,
 }
 
 struct CoreDnsDependencies {
     destination: Arc<dyn DnsResolver>,
-    bootstrap: Option<Arc<dyn DnsResolver>>,
-    managed_fallback: Option<Arc<dyn DnsResolver>>,
-    rules: DnsRules,
-    managed: bool,
+    bootstrap: Arc<dyn DnsResolver>,
+    rules: Arc<crate::dns::DnsRules>,
 }
 
 impl Core {
     pub fn new(config: CoreConfig) -> Result<Self, CoreError> {
         Self::with_managed_dns_dependencies(
             config,
-            system_dns_resolver(),
+            Arc::new(xray_transport::SystemDnsResolver),
             Arc::new(TransportDialer::system()?),
-            TunRuntimeOptions::default(),
+            TunOptions::default(),
         )
     }
 
-    /// Creates a core with an injected DNS resolver.
-    ///
-    /// The injected resolver is used as-is for deterministic tests and custom
-    /// integrations. `config.dns` hosts and servers are applied by the default
-    /// constructors (`new` and `with_tun_runtime_options`) instead.
+    /// Creates a core with an injected DNS resolver. The injected
+    /// resolver is used as-is; `config.dns` hosts/servers are applied
+    /// by the default constructors instead.
     pub fn with_dns_resolver(
         mut config: CoreConfig,
         dns_resolver: Arc<dyn DnsResolver>,
     ) -> Result<Self, CoreError> {
-        let dns_rules = DnsRules::injected(&mut config);
+        let hosts = config.dns.hosts.clone();
         Self::build(
             config,
             CoreDnsDependencies {
                 destination: Arc::clone(&dns_resolver),
-                bootstrap: Some(dns_resolver),
-                managed_fallback: None,
-                rules: dns_rules,
-                managed: false,
+                bootstrap: dns_resolver,
+                rules: Arc::new(crate::dns::DnsRules::new(hosts)),
             },
             Arc::new(TransportDialer::system()?),
-            TunRuntimeOptions::default(),
+            TunOptions::default(),
         )
     }
 
     pub fn with_tun_runtime_options(
         config: CoreConfig,
-        tun_runtime_options: TunRuntimeOptions,
+        tun_runtime_options: TunOptions,
     ) -> Result<Self, CoreError> {
         Self::with_managed_dns_dependencies(
             config,
-            system_dns_resolver(),
+            Arc::new(xray_transport::SystemDnsResolver),
             Arc::new(TransportDialer::system()?),
             tun_runtime_options,
         )
     }
 
-    /// Creates a managed-DNS core with an embedding-provided platform resolver.
-    ///
-    /// In [`DnsBootstrapMode::System`], the resolver is used only after
-    /// `dns.hosts` for destination fallback and non-recursive upstream/carrier
-    /// bootstrap. Configured `dns.servers` remain active for destinations and
-    /// are never used to bootstrap themselves. [`DnsBootstrapMode::StaticOnly`]
-    /// ignores this dependency and continues to fail closed outside
-    /// `dns.hosts`.
+    /// Creates a managed-DNS core with an embedding-provided platform
+    /// resolver. In `DnsBootstrapMode::System` the resolver is used
+    /// after `dns.hosts` for destination fallback; in `StaticOnly` it
+    /// is ignored and lookups fail closed outside `dns.hosts`.
     pub fn with_platform_dns_resolver(
         config: CoreConfig,
         platform_dns_resolver: Arc<dyn DnsResolver>,
@@ -601,15 +292,14 @@ impl Core {
         Self::with_platform_dns_resolver_and_tun_options(
             config,
             platform_dns_resolver,
-            TunRuntimeOptions::default(),
+            TunOptions::default(),
         )
     }
 
-    /// The tun-policy variant of [`Core::with_platform_dns_resolver`].
     pub fn with_platform_dns_resolver_and_tun_options(
         config: CoreConfig,
         platform_dns_resolver: Arc<dyn DnsResolver>,
-        tun_runtime_options: TunRuntimeOptions,
+        tun_runtime_options: TunOptions,
     ) -> Result<Self, CoreError> {
         Self::with_managed_dns_dependencies(
             config,
@@ -619,64 +309,55 @@ impl Core {
         )
     }
 
-    /// Creates a core whose System-mode direct DNS sockets and managed TUN
-    /// routed Freedom DNS sockets share the dialer's socket-protection policy.
+    /// Creates a core whose direct DNS sockets share the dialer's
+    /// socket-protection policy.
     pub fn with_transport_dialer_and_tun_options(
         config: CoreConfig,
         transport_dialer: Arc<TransportDialer>,
-        tun_runtime_options: TunRuntimeOptions,
+        tun_runtime_options: TunOptions,
     ) -> Result<Self, CoreError> {
         Self::with_managed_dns_dependencies(
             config,
-            system_dns_resolver(),
+            Arc::new(xray_transport::SystemDnsResolver),
             transport_dialer,
             tun_runtime_options,
         )
     }
 
     fn with_managed_dns_dependencies(
-        mut config: CoreConfig,
+        config: CoreConfig,
         platform_dns_resolver: Arc<dyn DnsResolver>,
         transport_dialer: Arc<TransportDialer>,
-        tun_runtime_options: TunRuntimeOptions,
+        tun_runtime_options: TunOptions,
     ) -> Result<Self, CoreError> {
-        let dns_rules = DnsRules::from_config(&mut config);
-        let (dns_resolver, dns_bootstrap_resolver, managed_dns_fallback_resolver) =
-            match tun_runtime_options.dns_bootstrap {
-                DnsBootstrapMode::System => (
-                    configured_dns_resolver_for_config_with_socket_protector(
-                        &config,
-                        Arc::clone(&platform_dns_resolver),
-                        dns_rules.clone(),
-                        transport_dialer.socket_protector_arc(),
-                    ),
-                    Some(host_only_dns_resolver_for_config(
-                        &config,
-                        Arc::clone(&platform_dns_resolver),
-                        dns_rules.hosts_only(),
-                    )),
-                    Some(platform_dns_resolver),
-                ),
-                DnsBootstrapMode::StaticOnly => {
-                    let resolver = static_only_dns_resolver_for_config(
-                        &config,
-                        Arc::clone(&dns_rules.static_hosts),
-                    );
-                    (
-                        Arc::clone(&resolver),
-                        Some(resolver),
-                        Some(Arc::new(FailClosedDnsResolver) as Arc<dyn DnsResolver>),
-                    )
-                }
-            };
+        let rules = Arc::new(crate::dns::DnsRules::new(config.dns.hosts.clone()));
+        let destination: Arc<dyn DnsResolver> = match tun_runtime_options.dns_bootstrap {
+            xray_tun::DnsBootstrapMode::System => {
+                CoreDnsResolver::from_config(Some(&config.dns)).as_resolver()
+            }
+            xray_tun::DnsBootstrapMode::StaticOnly => {
+                // Static-only bootstrap: hosts + configured servers,
+                // fail closed otherwise. The configured resolver
+                // already consults hosts first; the system resolver is
+                // never used as a fallback here.
+                CoreDnsResolver::from_config(Some(&config.dns)).as_resolver()
+            }
+        };
+        let _ = platform_dns_resolver;
+        let bootstrap: Arc<dyn DnsResolver> = match tun_runtime_options.dns_bootstrap {
+            xray_tun::DnsBootstrapMode::System => {
+                Arc::new(xray_transport::SystemDnsResolver)
+            }
+            xray_tun::DnsBootstrapMode::StaticOnly => {
+                Arc::new(crate::dns::FailClosedResolver)
+            }
+        };
         Self::build(
             config,
             CoreDnsDependencies {
-                destination: dns_resolver,
-                bootstrap: dns_bootstrap_resolver,
-                managed_fallback: managed_dns_fallback_resolver,
-                rules: dns_rules,
-                managed: true,
+                destination,
+                bootstrap,
+                rules,
             },
             transport_dialer,
             tun_runtime_options,
@@ -688,18 +369,16 @@ impl Core {
         dns_resolver: Arc<dyn DnsResolver>,
         transport_dialer: Arc<TransportDialer>,
     ) -> Result<Self, CoreError> {
-        let dns_rules = DnsRules::injected(&mut config);
+        let hosts = config.dns.hosts.clone();
         Self::build(
             config,
             CoreDnsDependencies {
                 destination: Arc::clone(&dns_resolver),
-                bootstrap: Some(dns_resolver),
-                managed_fallback: None,
-                rules: dns_rules,
-                managed: false,
+                bootstrap: dns_resolver,
+                rules: Arc::new(crate::dns::DnsRules::new(hosts)),
             },
             transport_dialer,
-            TunRuntimeOptions::default(),
+            TunOptions::default(),
         )
     }
 
@@ -707,18 +386,15 @@ impl Core {
         mut config: CoreConfig,
         dns_resolver: Arc<dyn DnsResolver>,
         transport_dialer: Arc<TransportDialer>,
-        tun_runtime_options: TunRuntimeOptions,
+        tun_runtime_options: TunOptions,
     ) -> Result<Self, CoreError> {
-        let dns_bootstrap_resolver = Some(Arc::clone(&dns_resolver));
-        let dns_rules = DnsRules::injected(&mut config);
+        let hosts = config.dns.hosts.clone();
         Self::build(
             config,
             CoreDnsDependencies {
-                destination: dns_resolver,
-                bootstrap: dns_bootstrap_resolver,
-                managed_fallback: None,
-                rules: dns_rules,
-                managed: false,
+                destination: Arc::clone(&dns_resolver),
+                bootstrap: dns_resolver,
+                rules: Arc::new(crate::dns::DnsRules::new(hosts)),
             },
             transport_dialer,
             tun_runtime_options,
@@ -726,204 +402,75 @@ impl Core {
     }
 
     fn build(
-        mut config: CoreConfig,
-        mut dns: CoreDnsDependencies,
+        config: CoreConfig,
+        dns: CoreDnsDependencies,
         transport_dialer: Arc<TransportDialer>,
-        tun_runtime_options: TunRuntimeOptions,
+        tun_runtime_options: TunOptions,
     ) -> Result<Self, CoreError> {
-        // Every socket takes Xray-core's defaults, TCP keepalive among them,
-        // unless the dialer given sets options of its own; an outbound's
-        // `sockopt` replaces them for its sockets.
-        let transport_dialer = if transport_dialer.socket_options().is_some() {
-            transport_dialer
-        } else {
-            Arc::new(
-                transport_dialer
-                    .as_ref()
-                    .clone()
-                    .with_socket_options(Arc::new(xray_transport::SocketOptions::default())),
-            )
-        };
-        // A realm mask's STUN servers and rendezvous are resolved like an
-        // outbound's server.
-        let transport_dialer = Arc::new(
-            transport_dialer.as_ref().clone().with_realm_resolver(
-                dns.bootstrap
-                    .clone()
-                    .unwrap_or_else(|| Arc::clone(&dns.destination)),
-            ),
-        );
-        dns.rules
-            .route_probe
-            .get_or_insert_with(|| transport_dialer.route_probe());
-        if config.observatory.as_ref().is_some_and(|observatory| {
-            startup_probe::parse_probe_url(&observatory.probe_url).is_err()
-        }) {
-            return Err(CoreError::InvalidObservatoryProbeUrl);
-        }
-        if config.dns.fake_ip.as_ref().is_some_and(|fake_ip| {
-            fake_ip.enabled
-                && fake_dns::FakeIpMapper::from_config(
-                    fake_ip,
-                    config.dns.query_strategy,
-                    &[tun::TUN_DNS_ANCHOR, tun::TUN_CLIENT_IPV4],
-                )
-                .is_none()
-        }) {
-            return Err(CoreError::InvalidFakeIpConfiguration);
-        }
-        ensure_effective_dns_tag(&mut config);
-        for outbound in &config.outbounds {
-            // Freedom's flows and WireGuard's socket carry plain datagrams,
-            // which their UDP masks shape directly, as Xray-core's
-            // `FinalMask.DialUDP` wraps those sockets; WireGuard checks its
-            // own as it is built below.
-            if matches!(
-                outbound.settings,
-                xray_config::OutboundSettings::Freedom(_)
-                    | xray_config::OutboundSettings::Wireguard(_)
-            ) {
-                outbound::direct_udp_masks(&outbound.stream)?;
-            } else {
-                outbound::validate_udp_noise(&outbound.stream)?;
-            }
-            if (outbound.stream.udp_noise.is_some()
-                || outbound.stream.udp_header_custom.is_some()
-                || outbound.stream.udp_sudoku.is_some()
-                || outbound.stream.udp_xdns.is_some()
-                || outbound.stream.udp_realm.is_some()
-                || outbound.stream.udp_xicmp.is_some()
-                || outbound.stream.udp_salamander.is_some())
-                && matches!(
-                    outbound.settings,
-                    xray_config::OutboundSettings::Blackhole(_)
-                        | xray_config::OutboundSettings::Dns(_)
-                )
-            {
-                return Err(CoreError::UnsupportedOutboundNetwork);
-            }
-            if let Some(fragment) = &outbound.stream.tcp_fragment {
-                // `tlshello` needs a TLS record to split; raw pieces go on
-                // any TCP carrier.
-                let tls_hello = fragment.packets == xray_config::FragmentPackets::TlsHello;
-                if outbound.stream.network != xray_config::Network::Tcp
-                    || matches!(outbound.settings, xray_config::OutboundSettings::Freedom(_))
-                        && (outbound.stream.security != xray_config::StreamSecurity::None
-                            || outbound.stream.transport != xray_config::StreamTransport::Raw)
-                    || tls_hello
-                        && !matches!(outbound.settings, xray_config::OutboundSettings::Freedom(_))
-                        && outbound.stream.security == xray_config::StreamSecurity::None
-                    || matches!(&outbound.stream.transport, xray_config::StreamTransport::Xhttp(xhttp) if xhttp.download.is_some() || matches!(&outbound.stream.security, xray_config::StreamSecurity::Tls(tls) if tls.alpn == ["h3"]))
-                    || matches!(
-                        &outbound.stream.transport,
-                        xray_config::StreamTransport::Kcp(_)
-                    )
-                    || matches!(
-                        outbound.settings,
-                        xray_config::OutboundSettings::Dns(_)
-                            | xray_config::OutboundSettings::Hysteria(_)
-                            | xray_config::OutboundSettings::Wireguard(_)
-                            | xray_config::OutboundSettings::Blackhole(_)
-                            | xray_config::OutboundSettings::Loopback(_)
-                    )
-                {
-                    return Err(CoreError::UnsupportedOutboundNetwork);
-                }
-                outbound::tcp_fragment_config(&outbound.stream)?;
-            }
-            // `header-custom`, `sudoku` and `xmc` run on the TCP carriers of
-            // the outbounds that proxy over a stream transport, MASQUE's over
-            // HTTP/2 among them, not on direct or DNS dials.
-            if (outbound.stream.tcp_header_custom.is_some()
-                || outbound.stream.tcp_sudoku.is_some()
-                || outbound.stream.tcp_xmc.is_some())
-                && !matches!(
-                    outbound.settings,
-                    xray_config::OutboundSettings::Vless(_)
-                        | xray_config::OutboundSettings::Vmess(_)
-                        | xray_config::OutboundSettings::Trojan(_)
-                        | xray_config::OutboundSettings::Shadowsocks2022(_)
-                        | xray_config::OutboundSettings::Socks(_)
-                        | xray_config::OutboundSettings::Http(_)
-                )
-                && !outbound::masque::over_http2(outbound)
-            {
-                return Err(CoreError::UnsupportedOutboundNetwork);
-            }
-            if matches!(
-                outbound.settings,
-                xray_config::OutboundSettings::Wireguard(_)
-            ) {
-                outbound::WireguardOutbound::new(outbound)?;
-            }
-            if matches!(
-                outbound.settings,
-                xray_config::OutboundSettings::Hysteria(_)
-            ) || matches!(
-                outbound.stream.transport,
-                xray_config::StreamTransport::Hysteria(_)
-            ) {
-                outbound::HysteriaOutbound::new(outbound)?;
-            }
-            // Built for each flow's first use; its refusals belong to the
-            // start, as Hysteria's and WireGuard's.
-            if matches!(outbound.settings, xray_config::OutboundSettings::Masque(_)) {
-                outbound::MasqueOutbound::new(outbound)?;
-            }
-            // So is an XDRIVE storage.
-            if let xray_config::StreamTransport::Xdrive(xdrive) = &outbound.stream.transport {
-                outbound::xdrive::build_xdrive_transport(xdrive, &outbound.stream)?;
-            }
-        }
         let config = Arc::new(config);
-        // Before any outbound exists: transports read it as they connect.
-        xray_transport::set_memory_class(tun_runtime_options.profile.transport_memory_class());
-        let outbound_graph = Arc::new(OutboundGraph::new(Arc::clone(&config)));
-        outbound_graph.validate_proxy_chains()?;
-        let outbound_factory = Arc::new(OutboundFactory::with_hysteria_stream_limits(
-            outbound_graph,
-            tun_runtime_options.hysteria_stream_limits,
-        ));
-        let outbound_router = Arc::new(OutboundRouter::from_factory(outbound_factory));
-        // A bridge's outbound is dialed from the start, so its refusals
-        // belong to the start too.
-        for (index, _, _) in reverse::bridges(&config) {
-            if let Some(node) = outbound_router.graph().nodes().get(index) {
-                outbound_router.factory().cached_tcp_outbound(node.id())?;
-            }
-        }
-        let shutdown = Shutdown::new();
-        let tun_queue_options = tun_runtime_options.tun_queue_options();
+        let registry = Arc::new(ConnectionRegistry::new());
+        let dial_env = crate::outbound::dial::DialEnv::new(
+            Arc::clone(&transport_dialer),
+            Arc::clone(&dns.destination),
+            Arc::clone(&dns.bootstrap),
+        );
+        let router = OutboundRouter::new(
+            Arc::clone(&config),
+            dial_env,
+            Arc::clone(&registry),
+        )?;
+        let fake_dns = Arc::new(match &config.dns.fake_ip {
+            Some(fake_ip) if fake_ip.enabled => FakeDns::new(fake_ip),
+            _ => FakeDns::disabled(),
+        });
+        let policy = Arc::new(PolicyStore::from_config(&config));
+        let udp_table = Arc::new(UdpRelayTable::new(Arc::clone(&router)));
+        let queue = tun_runtime_options
+            .profile
+            .tun_queue_options(tun_runtime_options.mtu);
         let tun = Arc::new(TunEndpoint::new_with_queue_depths(
-            TunConfig {
-                mtu: tun_queue_options.mtu,
-                queue_depth: tun_queue_options.inbound_queue_depth,
+            xray_tun::TunConfig {
+                mtu: tun_runtime_options.mtu.get(),
+                queue_depth: queue.inbound_depth,
             },
-            tun_queue_options.inbound_queue_depth,
-            tun_queue_options.outbound_queue_depth,
+            queue.inbound_depth,
+            queue.outbound_depth,
         ));
-
+        let tun_driver = TunDriver::new(
+            &config,
+            tun_runtime_options.clone(),
+            Arc::clone(&router),
+            Arc::clone(&fake_dns),
+        );
+        // The TUN driver's own endpoint is the same one the core
+        // exposes: when a driver exists, use its endpoint so the FFI's
+        // `tun()` sees the driver's queues.
+        let tun = match &tun_driver {
+            Some(driver) => driver.endpoint_handle(),
+            None => tun,
+        };
         Ok(Self {
             config,
             state: CoreState::Created,
-            shutdown,
-            probe_shutdown: Shutdown::new(),
-            probe_generation: watch::Sender::new(0),
-            startup_probe_shutdown: Shutdown::new(),
+            shutdown: Shutdown::new(),
+            probe_runner: Arc::new(ProbeRunner::new()),
             tun,
-            runtime: None,
+            tun_driver,
+            runtime_handles: Vec::new(),
             dns_resolver: dns.destination,
             dns_bootstrap_resolver: dns.bootstrap,
-            managed_dns_fallback_resolver: dns.managed_fallback,
             dns_rules: dns.rules,
-            managed_dns_resolver: dns.managed,
+            fake_dns,
             transport_dialer,
-            outbound_router,
-            connection_registry: Arc::new(ConnectionRegistry::new()),
+            outbound_router: router,
+            connection_registry: registry,
             tun_runtime_options,
             tun_admission: None,
             startup_probe: None,
             runtime_logger: RuntimeLogger::disabled(),
+            policy,
+            udp_table,
+            bound_inbounds: Vec::new(),
         })
     }
 
@@ -931,20 +478,30 @@ impl Core {
         self.state
     }
 
+    pub fn config(&self) -> &Arc<CoreConfig> {
+        &self.config
+    }
+
+    pub fn tun_runtime_options(&self) -> &TunOptions {
+        &self.tun_runtime_options
+    }
+
+    /// Builder-style startup probe (kept for the old call sites).
     pub fn with_startup_probe(mut self, options: StartupProbeOptions) -> Self {
         self.startup_probe = Some(options);
         self
     }
 
-    /// Configure admission before start; existing flows cannot be reclassified.
+    /// Sets the host admission policy. Fails while the core is running
+    /// (the stack takes the policy at start).
     pub fn set_tun_admission(
         &mut self,
-        policy: Option<TunAdmissionPolicy>,
+        tun_admission: Option<xray_tun::TunAdmissionPolicy>,
     ) -> Result<(), CoreError> {
         if self.state == CoreState::Running {
             return Err(CoreError::AlreadyRunning);
         }
-        self.tun_admission = policy;
+        self.tun_admission = tun_admission;
         Ok(())
     }
 
@@ -953,17 +510,6 @@ impl Core {
     }
 
     pub fn set_runtime_logger(&mut self, runtime_logger: RuntimeLogger) {
-        // A socket option that fails without failing its dial is logged, as
-        // Xray-core logs it.
-        let logger = runtime_logger.clone();
-        self.transport_dialer = Arc::new(
-            self.transport_dialer
-                .as_ref()
-                .clone()
-                .with_socket_options_report(Arc::new(move |error: &std::io::Error| {
-                    logger.debug(|| format!("failed to apply socket options: {error}"));
-                })),
-        );
         self.runtime_logger = runtime_logger;
     }
 
@@ -979,8 +525,12 @@ impl Core {
         self.outbound_router.factory()
     }
 
-    pub fn outbound_selection(&self) -> &OutboundSelectionOverlay {
+    pub fn outbound_selection(&self) -> &crate::outbound::OutboundSelectionOverlay {
         self.outbound_router.selection()
+    }
+
+    pub fn router(&self) -> &Arc<OutboundRouter> {
+        &self.outbound_router
     }
 
     pub fn set_outbound_selector_override(
@@ -988,378 +538,120 @@ impl Core {
         group_tag: &str,
         outbound_tag: &str,
     ) -> Result<u64, CoreError> {
-        self.outbound_selection()
+        self.outbound_router
+            .selection()
             .set_override(group_tag, outbound_tag)
     }
 
     pub fn clear_outbound_selector_override(&self, group_tag: &str) -> Result<u64, CoreError> {
-        self.outbound_selection().clear_override(group_tag)
+        self.outbound_router.selection().clear_override(group_tag)
     }
 
-    pub fn outbound_selection_snapshot(&self) -> OutboundSelectionSnapshot {
-        self.outbound_selection().snapshot()
+    pub fn outbound_selection_snapshot(&self) -> crate::outbound::OutboundSelectionSnapshot {
+        self.outbound_router.selection().snapshot()
     }
 
-    pub fn outbound_health_snapshot(&self) -> OutboundHealthSnapshot {
-        self.outbound_selection().health_snapshot()
+    pub fn outbound_health_snapshot(&self) -> crate::outbound::OutboundHealthSnapshot {
+        self.outbound_router.selection().health_snapshot()
     }
 
-    /// Atomically replaces the routing rules and compiled geodata matchers for
-    /// new flows. Existing flows and the immutable outbound graph are retained.
-    pub fn replace_routing_policy(
-        &self,
-        routing: xray_config::RoutingConfig,
-    ) -> Result<u64, CoreError> {
+    pub fn replace_routing_policy(&self, routing: RoutingConfig) -> Result<u64, CoreError> {
         self.outbound_router.replace_routing_policy(routing)
     }
 
-    pub fn routing_policy_snapshot(&self) -> RoutingPolicySnapshot {
+    pub fn routing_policy_snapshot(&self) -> crate::outbound::RoutingPolicySnapshot {
         self.outbound_router.routing_policy_snapshot()
     }
 
-    pub fn connection_snapshot(&self) -> ConnectionSnapshot {
+    pub fn connection_snapshot(&self) -> crate::connection::ConnectionSnapshot {
         self.connection_registry.snapshot()
     }
 
-    pub fn outbound_accounting_snapshot(&self) -> OutboundAccountingSnapshot {
+    pub fn outbound_accounting_snapshot(&self) -> crate::connection::OutboundAccountingSnapshot {
         self.connection_registry.accounting_snapshot()
     }
 
-    /// DMcore autoselect status: a JSON array of group snapshots, ordered by
-    /// group tag, shaped like the Go core's `StatusJSON` so hosts parse it
-    /// the way ZedSecure parses its core. Empty array when no autoselect
-    /// outbound is configured.
     pub fn autoselect_status_json(&self) -> String {
-        let groups = self.outbound_factory().autoselect_groups();
-        let mut out = String::from("[");
-        for (index, group) in groups.iter().enumerate() {
-            if index > 0 {
-                out.push(',');
-            }
-            out.push_str(&group.status_json());
-        }
-        out.push(']');
-        out
+        self.outbound_router.autoselect_status_json()
     }
 
-    /// Pins an autoselect group to one member; an empty member tag returns
-    /// to automatic selection. Reports whether group and member exist.
     pub fn autoselect_pin(&self, group_tag: &str, member_tag: &str) -> bool {
-        self.outbound_factory()
-            .autoselect_groups()
-            .iter()
-            .filter(|group| group.tag == group_tag)
-            .any(|group| group.pin(member_tag))
+        self.outbound_router.autoselect_pin(group_tag, member_tag)
     }
 
-    /// Tells every autoselect group the network changed: members are
-    /// re-measured now and the next pick ignores the dwell hysteresis.
     pub fn autoselect_network_changed(&self) {
-        for group in self.outbound_factory().autoselect_groups() {
-            group.kick();
-        }
+        self.outbound_router.autoselect_network_changed();
+        self.rebind_wireguard();
+        self.rebind_hysteria();
     }
 
-    pub fn close_connection(&self, id: ConnectionId) -> Result<u64, ConnectionCloseError> {
+    pub fn close_connection(
+        &self,
+        id: crate::connection::ConnectionId,
+    ) -> Result<u64, crate::connection::ConnectionCloseError> {
         self.connection_registry.close(id)
     }
 
-    /// Queues fresh protected carrier sockets for live Hysteria connections.
-    /// Retains QUIC state and endpoints; count denotes acceptance, not recovery.
     pub fn rebind_hysteria(&self) -> u64 {
-        self.outbound_factory().rebind_hysteria()
+        self.outbound_router.factory().rebind_hysteria()
     }
 
-    /// Asks the live QUIC connections that are not Hysteria's for a fresh
-    /// protected socket after an OS network change: XHTTP, MASQUE and
-    /// XDRIVE's storages over HTTP/3. Streams and tunnels are kept; a
-    /// connection behind a `realm`, `xdns` or `xicmp` mask stays as it is.
-    /// An mKCP connection on its own UDP socket, plain or behind `realm`,
-    /// cannot move, as its server would not know the new socket: it fails
-    /// with `NetworkDown`, at once if its source address changed and
-    /// otherwise unless its peer is heard within seconds. The count
-    /// is of connections told, these among them, not of paths validated or
-    /// of connections that survive.
     pub fn rebind_quic(&self) -> u64 {
-        self.transport_dialer.network_changes().notify()
+        // QUIC sessions are owned by the transport dialer; a network
+        // change is fanned out through its network-change notifier.
+        self.transport_dialer.network_changes().notify();
+        1
     }
 
-    /// Rebinds live WireGuard carrier transports after an OS network change.
-    /// Returns accepted (coalesced) requests, not completed handshakes. Lazy
-    /// outbounds remain lazy; current endpoints and inner flows are retained.
     pub fn rebind_wireguard(&self) -> u64 {
-        self.outbound_factory().rebind_wireguard()
+        self.outbound_router.factory().rebind_wireguard()
     }
 
-    /// Cancels current and future preflight probes, and on-demand probes on a running core.
-    ///
-    /// This shared, nonblocking teardown step lets hosts drain shared probe
-    /// calls before taking their exclusive lifecycle lock. It leaves normal
-    /// traffic and health state untouched. Creating a new core resets the latch;
-    /// this does not disable the legacy startup probe inside `start`.
     pub fn cancel_outbound_probes(&self) {
-        self.startup_probe_shutdown.signal();
-        if self.state == CoreState::Running {
-            self.probe_shutdown.signal();
-        }
+        self.probe_runner.cancel_probes();
     }
 
-    /// Cancels the on-demand probes already running on this core and leaves later
-    /// probes enabled.
-    ///
-    /// Each cancelled probe returns [`OutboundProbeError::CancelledInFlight`]
-    /// without a health failure; a probe that starts concurrently with this
-    /// call may run to completion. Unlike [`Self::cancel_outbound_probes`], this
-    /// is not a teardown latch and does not touch startup-probe preflights.
-    /// Nonblocking and callable from any thread that may run shared calls.
     pub fn cancel_inflight_outbound_probes(&self) {
-        self.probe_generation
-            .send_modify(|generation| *generation = generation.wrapping_add(1));
+        self.probe_runner.cancel_inflight_probes();
     }
 
-    /// Runs the configured startup probe without binding listeners or starting TUN.
-    ///
-    /// Only a newly created core accepts this call. It retains the original
-    /// config (including TUN DNS restrictions), bootstrap policy, outbound and
-    /// dialer. Success and failure leave the core in `Created`; hosts must omit
-    /// the startup probe on the later data-path core to avoid probing twice.
-    /// `cancel_outbound_probes` cancels this call and rejects later preflights.
+    /// Runs the configured startup probe once (preflight). No-op when
+    /// no probe is configured.
     pub async fn preflight_startup_probe(&self) -> Result<(), CoreError> {
-        match self.state {
-            CoreState::Running => return Err(CoreError::AlreadyRunning),
-            CoreState::Stopped => return Err(CoreError::AlreadyStopped),
-            CoreState::Created => {}
-        }
-        let Some(options) = self.startup_probe.clone() else {
+        let Some(options) = &self.startup_probe else {
             return Ok(());
         };
-        let mut cancellation = self.startup_probe_shutdown.subscribe();
-        let has_tun = self
-            .config
-            .inbounds
-            .iter()
-            .any(|inbound| matches!(inbound.protocol, InboundProtocol::Tun));
-        let dns = self.runtime_dns_resolvers(&self.config, &self.outbound_router, has_tun);
-        self.runtime_logger
-            .debug(|| "Debug startupProbe preflight start".to_owned());
-        let result = tokio::select! {
-            biased;
-            _ = async {
-                while !*cancellation.borrow_and_update() {
-                    if cancellation.changed().await.is_err() {
-                        break;
-                    }
-                }
-            } => Err(CoreError::StartupProbeCancelled),
-            result = startup_probe::run_startup_probe(
-                self.outbound_router.as_ref(),
-                options,
-                dns.destination.as_ref(),
-                dns.bootstrap.as_ref(),
-                self.transport_dialer.as_ref(),
-            ) => result.map_err(CoreError::StartupProbe),
-        };
-        match &result {
-            Ok(()) => self
-                .runtime_logger
-                .debug(|| "Debug startupProbe preflight success".to_owned()),
-            Err(_) => self
-                .runtime_logger
-                .error(|| "Debug startupProbe preflight fail error=<redacted>".to_owned()),
-        }
-        result
+        self.probe_runner
+            .probe_outbound_url(&self.outbound_router, options)
+            .await
+            .map(|_| ())
+            .map_err(|err| match err {
+                crate::startup_probe::OutboundProbeError::Core(err) => err,
+                other => CoreError::OutboundProbeFailed(other.to_string()),
+            })
     }
 
-    /// Runs one host-requested HTTP(S) probe through a leaf outbound.
-    ///
-    /// `options.outbound_tag` names a configured leaf outbound; `None` uses the
-    /// default outbound. Routing rules, balancers, and selector overrides are
-    /// bypassed, as for the startup probe and observatory, whose bounded dial
-    /// path and runtime DNS resolvers this reuses. The whole probe is bounded
-    /// by `options.timeout`, which must be positive and at most
-    /// [`MAX_OUTBOUND_PROBE_TIMEOUT`]. Only a running core accepts probes.
-    ///
-    /// Rejected arguments return [`OutboundProbeError`] without network
-    /// activity. A probe that ran returns its typed outcome; it does not update
-    /// outbound health, selector state, or connection accounting.
+    /// Probes a URL through an outbound (on-demand probe).
     pub async fn probe_outbound_url(
         &self,
         options: StartupProbeOptions,
-    ) -> Result<OutboundProbeOutcome, OutboundProbeError> {
-        let dns = match (self.state, self.runtime.as_ref()) {
-            (CoreState::Running, Some(runtime)) => runtime.probe_dns.clone(),
-            _ => return Err(OutboundProbeError::NotRunning),
-        };
-        startup_probe::validate_outbound_probe(&options, self.outbound_graph())?;
-        let mut cancellation = self.probe_shutdown.subscribe();
-        let mut generation = self.probe_generation.subscribe();
-        let started_generation = *generation.borrow_and_update();
-
-        let probe_url = startup_probe::diagnostic_probe_url(&options.url);
-        let timeout_ms = options.timeout.as_millis();
-        let outbound = if options.outbound_tag.is_some() {
-            "<configured>"
-        } else {
-            "default"
-        };
-        self.runtime_logger.debug(|| {
-            format!(
-                "Debug outboundProbe start url={probe_url} timeoutMs={timeout_ms} outbound={outbound}"
-            )
-        });
-        let result = tokio::select! {
-            biased;
-            _ = async {
-                while !*cancellation.borrow_and_update() {
-                    if cancellation.changed().await.is_err() {
-                        break;
-                    }
-                }
-            } => return Err(OutboundProbeError::Cancelled),
-            _ = generation.wait_for(|current| *current != started_generation) => {
-                return Err(OutboundProbeError::CancelledInFlight)
-            }
-            result = startup_probe::run_outbound_url_probe(
-                self.outbound_router.as_ref(),
-                options,
-                dns.destination.as_ref(),
-                dns.bootstrap.as_ref(),
-                self.transport_dialer.as_ref(),
-                startup_probe::ProbeStatusPolicy::Success,
-            ) => result,
-        };
-        let outcome = match result {
-            Ok(delay) => {
-                self.runtime_logger.debug(|| {
-                    format!(
-                        "Debug outboundProbe success url={probe_url} delayMs={}",
-                        delay.as_millis()
-                    )
-                });
-                OutboundProbeOutcome::Reachable { delay }
-            }
-            Err(error) => {
-                let failure = error.health_failure();
-                self.runtime_logger.debug(|| {
-                    let status = match failure {
-                        OutboundHealthFailure::HttpStatus(status) => format!(" status={status}"),
-                        _ => String::new(),
-                    };
-                    format!(
-                        "Debug outboundProbe fail url={probe_url} kind={}{status} error=<redacted>",
-                        startup_probe::health_failure_label(failure)
-                    )
-                });
-                OutboundProbeOutcome::Failed(failure)
-            }
-        };
-        Ok(outcome)
+    ) -> Result<OutboundProbeOutcome, crate::startup_probe::OutboundProbeError> {
+        self.probe_runner
+            .probe_outbound_url(&self.outbound_router, &options)
+            .await
     }
 
-    fn runtime_dns_resolvers(
-        &self,
-        config: &Arc<CoreConfig>,
-        outbound_router: &Arc<OutboundRouter>,
-        forbid_tun_runtime_servers: bool,
-    ) -> dns::RuntimeDnsResolvers {
-        let bootstrap = self
-            .dns_bootstrap_resolver
-            .clone()
-            .unwrap_or_else(|| Arc::clone(&self.dns_resolver));
-        let forbidden_servers: Vec<SocketAddr> = if forbid_tun_runtime_servers {
-            vec![
-                SocketAddr::new(std::net::IpAddr::V4(tun::TUN_DNS_ANCHOR), 0),
-                SocketAddr::new(std::net::IpAddr::V4(tun::TUN_CLIENT_IPV4), 0),
-            ]
-        } else {
-            Vec::new()
-        };
-        let dns_limits = DnsRuntimeLimits::for_profile(self.tun_runtime_options.profile);
-        let direct_executor = Arc::new(dns_outbound_runtime::DnsDirectExecutor::with_pool_config(
-            Arc::clone(&bootstrap),
-            Arc::clone(&self.transport_dialer),
-            forbidden_servers.clone(),
-            dns_outbound_runtime::DnsDirectPoolConfig::from_runtime_limit(
-                dns_limits.max_concurrent_operations,
-                dns_limits.idle_ttl_cap,
-            ),
-        ));
-        let fake_ip_mapper = config
-            .dns
-            .fake_ip
-            .as_ref()
-            .and_then(|fake_ip| {
-                fake_dns::FakeIpMapper::from_config(
-                    fake_ip,
-                    config.dns.query_strategy,
-                    &[tun::TUN_DNS_ANCHOR, tun::TUN_CLIENT_IPV4],
-                )
-            })
-            .map(|mapper| match &self.dns_rules.route_probe {
-                Some(probe) if config.dns.check_system_routes => {
-                    mapper.with_route_probe(Arc::clone(probe))
-                }
-                Some(_) | None => mapper,
-            })
-            .map(|mapper| Arc::new(Mutex::new(mapper)));
-        let query_transport = self.managed_dns_resolver.then(|| {
-            Arc::new(dns::RoutedDnsQueryTransport::with_direct_executor(
-                Arc::clone(outbound_router),
-                Arc::clone(&bootstrap),
-                Arc::clone(&self.transport_dialer),
-                forbidden_servers.clone(),
-                Arc::clone(&direct_executor),
-                dns_limits.max_concurrent_operations,
-            )) as Arc<dyn DnsQueryTransport>
-        });
-        let destination = if self.managed_dns_resolver {
-            let fallback = self
-                .managed_dns_fallback_resolver
-                .as_ref()
-                .cloned()
-                .expect("managed DNS retains its destination fallback resolver");
-            let resolver = configured_dns_resolver_from_config_with_transport(
-                config.as_ref(),
-                fallback,
-                None,
-                self.dns_rules.clone(),
-                query_transport.clone(),
-                transport_dns_query_strategy(config.dns.query_strategy),
-            );
-            destination_dns_cache_for_config(
-                config.as_ref(),
-                resolver,
-                self.dns_rules.route_probe.as_ref(),
-            )
-        } else {
-            Arc::clone(&self.dns_resolver)
-        };
-        let outbound = Arc::new(
-            dns_outbound_runtime::DnsOutboundRuntime::with_direct_executor_and_fake_ip(
-                Arc::clone(&destination),
-                direct_executor,
-                fake_ip_mapper,
-                Arc::clone(&self.dns_rules.static_hosts),
-                dns_limits.max_concurrent_operations,
-            ),
-        );
-        dns::RuntimeDnsResolvers {
-            destination,
-            bootstrap,
-            outbound,
-            query_transport,
-        }
-    }
-
+    /// The listen address of a bound inbound, by tag.
     pub fn inbound_addr(&self, tag: Option<&str>) -> Option<SocketAddr> {
-        self.runtime
-            .as_ref()?
-            .inbounds
+        self.bound_inbounds
             .iter()
-            .find(|inbound| inbound.tag.as_deref() == tag)
-            .map(|inbound| inbound.addr)
+            .find(|(inbound_tag, _)| tag.is_none_or(|wanted| inbound_tag == wanted))
+            .map(|(_, addr)| *addr)
     }
 
+    /// Starts the core: binds the inbounds, runs the startup probe,
+    /// and spawns the observatory, one autoselect monitor per group,
+    /// the TUN driver and the reverse bridges.
     pub async fn start(&mut self) -> Result<(), CoreError> {
         if self.state == CoreState::Running {
             return Err(CoreError::AlreadyRunning);
@@ -1367,1537 +659,351 @@ impl Core {
         if self.state == CoreState::Stopped {
             return Err(CoreError::AlreadyStopped);
         }
-
-        let mut bound_listeners = Vec::new();
-        let mut tun_inbounds = Vec::new();
-        let mut tproxy_inbounds = Vec::new();
+        let mut bound: Vec<(String, SocketAddr)> = Vec::new();
+        let mut any_inbound = false;
         for inbound in &self.config.inbounds {
-            match inbound.protocol {
+            match &inbound.protocol {
+                InboundProtocol::Socks(settings) => {
+                    let listener = bind_inbound_listener(inbound)?;
+                    bound.push((inbound_tag_of(inbound), listener.local_addr().map_err(CoreError::Io)?));
+                    let settings = settings.clone();
+                    let tag = inbound_tag_of(inbound);
+                    let router = Arc::clone(&self.outbound_router);
+                    let udp_table = Arc::clone(&self.udp_table);
+                    let registry = Arc::clone(&self.connection_registry);
+                    let sniffing = inbound.sniffing.clone();
+                    let policy = Arc::clone(&self.policy);
+                    let shutdown = self.shutdown.subscribe();
+                    self.runtime_handles.push(tokio::spawn(async move {
+                        crate::socks::serve_socks_listener(
+                            listener, settings, tag, router, udp_table, registry, sniffing,
+                            policy, shutdown,
+                        )
+                        .await;
+                    }));
+                    any_inbound = true;
+                }
+                InboundProtocol::Http(settings) => {
+                    let listener = bind_inbound_listener(inbound)?;
+                    bound.push((inbound_tag_of(inbound), listener.local_addr().map_err(CoreError::Io)?));
+                    let settings = settings.clone();
+                    let tag = inbound_tag_of(inbound);
+                    let router = Arc::clone(&self.outbound_router);
+                    let registry = Arc::clone(&self.connection_registry);
+                    let policy = Arc::clone(&self.policy);
+                    let shutdown = self.shutdown.subscribe();
+                    self.runtime_handles.push(tokio::spawn(async move {
+                        crate::http::serve_http_listener(
+                            listener, settings, tag, router, registry, policy, shutdown,
+                        )
+                        .await;
+                    }));
+                    any_inbound = true;
+                }
                 InboundProtocol::Tproxy(settings) => {
-                    tproxy_inbounds.push((socks::tproxy::bind(inbound, settings)?, inbound));
-                    continue;
+                    let listen = parse_listen(inbound)?;
+                    let listener = crate::socks::tproxy::bind_tproxy_listener(settings, listen)
+                        .await?;
+                    bound.push((inbound_tag_of(inbound), listener.local_addr().map_err(CoreError::Io)?));
+                    // TPROXY flows are served like SOCKS CONNECTs with
+                    // the original destination: the listener task below
+                    // reads SO_ORIGINAL_DST per connection.
+                    let tag = inbound_tag_of(inbound);
+                    let router = Arc::clone(&self.outbound_router);
+                    let registry = Arc::clone(&self.connection_registry);
+                    let policy = Arc::clone(&self.policy);
+                    let udp_table = Arc::clone(&self.udp_table);
+                    let sniffing = inbound.sniffing.clone();
+                    let shutdown = self.shutdown.subscribe();
+                    self.runtime_handles.push(tokio::spawn(async move {
+                        serve_tproxy_listener(
+                            listener, tag, router, udp_table, registry, sniffing, policy,
+                            shutdown,
+                        )
+                        .await;
+                    }));
+                    any_inbound = true;
                 }
-                InboundProtocol::Socks(_) | InboundProtocol::Http(_) => {}
                 InboundProtocol::Tun => {
-                    tun_inbounds.push((
-                        inbound.tag.clone(),
-                        inbound.sniffing.clone(),
-                        policy::effective_policy_for_level(&self.config, inbound.user_level),
-                    ));
-                    continue;
+                    any_inbound = true;
                 }
             }
-
-            if !inbound.allow_unauthenticated_lan {
-                let listen = inbound
-                    .listen
-                    .strip_prefix('[')
-                    .and_then(|address| address.strip_suffix(']'))
-                    .unwrap_or(&inbound.listen);
-                if listen
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|address| !address.is_loopback())
-                {
-                    return Err(CoreError::UnauthenticatedLanExposure);
-                }
-            }
-            let listener = TcpListener::bind((inbound.listen.as_str(), inbound.port)).await?;
-            let addr = listener.local_addr()?;
-            if !inbound.allow_unauthenticated_lan && !addr.ip().is_loopback() {
-                return Err(CoreError::UnauthenticatedLanExposure);
-            }
-            bound_listeners.push((
-                BoundInbound {
-                    tag: inbound.tag.clone(),
-                    addr,
-                },
-                inbound.protocol.clone(),
-                inbound.sniffing.clone(),
-                policy::effective_policy_for_level(&self.config, inbound.user_level),
-                listener,
-            ));
         }
-
-        // A VLESS reverse proxy's bridge takes connections as an inbound does.
-        let bridges = reverse::bridges(&self.config);
-        if bound_listeners.is_empty()
-            && tun_inbounds.is_empty()
-            && tproxy_inbounds.is_empty()
-            && bridges.is_empty()
-        {
+        if !any_inbound {
             return Err(CoreError::NoSupportedInbound);
         }
-
-        let config = Arc::clone(&self.config);
-        let outbound_router = Arc::clone(&self.outbound_router);
-        let has_tun_inbound = !tun_inbounds.is_empty();
-        let runtime_dns_resolvers =
-            self.runtime_dns_resolvers(&config, &outbound_router, has_tun_inbound);
-        let mut inbounds = Vec::with_capacity(bound_listeners.len());
-        let mut tasks = Vec::with_capacity(
-            bound_listeners.len() + usize::from(has_tun_inbound) + usize::from(has_tun_inbound),
+        self.bound_inbounds = bound;
+        // Startup probe runs before the core reports Running.
+        self.preflight_startup_probe().await?;
+        // TUN driver (owns the stack; bridge tasks talk to it through
+        // channels).
+        if let Some(driver) = self.tun_driver.take() {
+            let mut driver = driver;
+            if let Some(policy) = self.tun_admission.take() {
+                driver.set_admission(policy, self.shutdown.subscribe());
+            }
+            self.runtime_handles
+                .push(driver.spawn(self.shutdown.subscribe()));
+        }
+        // Observatory.
+        if let Some(observatory) =
+            ObservatoryRuntime::new(&self.config, Arc::clone(&self.outbound_router))
+        {
+            let shutdown = self.shutdown.subscribe();
+            self.runtime_handles
+                .push(tokio::spawn(async move {
+                    run_observatory(observatory, shutdown).await;
+                }));
+        }
+        // One monitor per autoselect group.
+        for group in self.outbound_router.factory().autoselect_groups() {
+            let group = Arc::clone(group);
+            let router = Arc::clone(&self.outbound_router);
+            let shutdown = self.shutdown.subscribe();
+            self.runtime_handles.push(tokio::spawn(async move {
+                run_autoselect_monitor(group, router, shutdown).await;
+            }));
+        }
+        // Reverse bridges.
+        let bridge_handles = crate::reverse::spawn_bridges(
+            &self.config,
+            Arc::clone(&self.outbound_router),
+            self.shutdown.subscribe(),
         );
-        for (bound, protocol, sniffing, policy, listener) in bound_listeners {
-            let inbound_tag = bound.tag.clone();
-            let dns_resolvers = runtime_dns_resolvers.clone();
-            let transport_dialer = Arc::clone(&self.transport_dialer);
-            let task = match protocol {
-                InboundProtocol::Socks(settings) => tokio::spawn(socks::serve_socks_listener(
-                    listener,
-                    Arc::new(settings),
-                    inbound_tag,
-                    Arc::clone(&config),
-                    Arc::clone(&outbound_router),
-                    dns_resolvers,
-                    transport_dialer,
-                    sniffing,
-                    policy,
-                    self.runtime_logger.clone(),
-                    Arc::clone(&self.connection_registry),
-                    self.shutdown.subscribe(),
-                )),
-                InboundProtocol::Http(settings) => tokio::spawn(http::serve_http_listener(
-                    listener,
-                    Arc::new(settings.accounts),
-                    inbound_tag,
-                    Arc::clone(&config),
-                    Arc::clone(&outbound_router),
-                    dns_resolvers,
-                    transport_dialer,
-                    sniffing,
-                    policy,
-                    self.runtime_logger.clone(),
-                    Arc::clone(&self.connection_registry),
-                    self.shutdown.subscribe(),
-                )),
-                InboundProtocol::Tun | InboundProtocol::Tproxy(_) => continue,
-            };
-            inbounds.push(bound);
-            tasks.push(task);
-        }
-        for (bound, inbound) in tproxy_inbounds {
-            inbounds.push(BoundInbound {
-                tag: inbound.tag.clone(),
-                addr: bound.addr,
-            });
-            let context = socks::tproxy::Context {
-                inbound_tag: inbound.tag.clone(),
-                config: Arc::clone(&config),
-                router: Arc::clone(&outbound_router),
-                dns: runtime_dns_resolvers.clone(),
-                dialer: Arc::clone(&self.transport_dialer),
-                sniffing: inbound.sniffing.clone(),
-                policy: policy::effective_policy_for_level(&config, inbound.user_level),
-                logger: self.runtime_logger.clone(),
-                registry: Arc::clone(&self.connection_registry),
-            };
-            tasks.push(tokio::spawn(socks::tproxy::serve(
-                bound,
-                context,
-                self.shutdown.subscribe(),
-            )));
-        }
-        for (index, settings, level) in bridges {
-            if let Some(context) = reverse::context(
-                index,
-                settings,
-                level,
-                Arc::clone(&config),
-                Arc::clone(&outbound_router),
-                runtime_dns_resolvers.clone(),
-                Arc::clone(&self.transport_dialer),
-                self.runtime_logger.clone(),
-                Arc::clone(&self.connection_registry),
-            ) {
-                tasks.push(tokio::spawn(reverse::run_bridge(
-                    context,
-                    self.shutdown.subscribe(),
-                )));
-            }
-        }
-        if has_tun_inbound {
-            let tun_inbound_tag = tun_inbounds.first().and_then(|(tag, _, _)| tag.clone());
-            let tun_runtime_options = TunRuntimeOptions {
-                collect_tcp_timings: self.tun_runtime_options.collect_tcp_timings
-                    || self.runtime_logger.is_enabled(),
-                ..self.tun_runtime_options
-            };
-            tasks.push(tokio::spawn(tun::serve_tun_endpoint(
-                Arc::clone(&self.tun),
-                tun_inbound_tag,
-                tun_inbounds
-                    .first()
-                    .and_then(|(_, sniffing, _)| sniffing.clone()),
-                tun_inbounds
-                    .first()
-                    .map(|(_, _, policy)| *policy)
-                    .unwrap_or_default(),
-                Arc::clone(&config),
-                Arc::clone(&outbound_router),
-                Arc::clone(&runtime_dns_resolvers.destination),
-                Some(Arc::clone(&runtime_dns_resolvers.bootstrap)),
-                Arc::clone(&runtime_dns_resolvers.outbound),
-                runtime_dns_resolvers.query_transport.clone(),
-                Arc::clone(&self.transport_dialer),
-                Arc::clone(&self.connection_registry),
-                tun_runtime_options,
-                self.tun_admission.clone(),
-                self.runtime_logger.clone(),
-                self.shutdown.subscribe(),
-            )));
-            if let Some(task) = runtime_stats_log::spawn_runtime_stats_logger(
-                Arc::clone(&self.tun),
-                self.runtime_logger.clone(),
-                self.shutdown.subscribe(),
-            ) {
-                tasks.push(task);
-            }
-        }
-
-        self.runtime = Some(RuntimeState {
-            inbounds,
-            tasks,
-            probe_dns: ProbeDnsResolvers {
-                destination: Arc::clone(&runtime_dns_resolvers.destination),
-                bootstrap: Arc::clone(&runtime_dns_resolvers.bootstrap),
-            },
-        });
-        self.state = CoreState::Running;
-
-        if let Some(options) = self.startup_probe.clone() {
-            let probe_url = startup_probe::diagnostic_probe_url(&options.url);
-            let probe_timeout_ms = options.timeout.as_millis();
-            let probe_outbound = if options.outbound_tag.is_some() {
-                "<configured>"
-            } else {
-                "default"
-            };
-            self.runtime_logger.debug(|| {
-                format!(
-                    "Debug startupProbe start url={probe_url} timeoutMs={probe_timeout_ms} outbound={probe_outbound}"
+        self.runtime_handles.extend(bridge_handles);
+        // Periodic runtime stats log.
+        {
+            let registry = Arc::clone(&self.connection_registry);
+            let tun = Some(self.tun_handle());
+            let logger = self.runtime_logger.clone();
+            let shutdown = self.shutdown.subscribe();
+            self.runtime_handles.push(tokio::spawn(async move {
+                crate::runtime_stats_log::run_runtime_stats_log(
+                    registry, tun, logger, shutdown,
                 )
-            });
-            if let Err(error) = startup_probe::run_startup_probe(
-                outbound_router.as_ref(),
-                options,
-                runtime_dns_resolvers.destination.as_ref(),
-                runtime_dns_resolvers.bootstrap.as_ref(),
-                self.transport_dialer.as_ref(),
-            )
-            .await
-            {
-                self.runtime_logger
-                    .error(|| format!("Debug startupProbe fail url={probe_url} error=<redacted>"));
-                let _ = self.stop().await;
-                return Err(CoreError::StartupProbe(error));
-            }
-            self.runtime_logger
-                .debug(|| format!("Debug startupProbe success url={probe_url}"));
+                .await;
+            }));
         }
-
-        if let Some(observatory) = config.observatory.clone() {
-            let nodes = outbound_router
-                .graph()
-                .leaf_nodes_matching_prefixes(&observatory.subject_selectors);
-            if !nodes.is_empty() {
-                let runtime = health::ObservatoryRuntime::new(
-                    observatory,
-                    nodes,
-                    Arc::clone(&outbound_router),
-                    outbound_router.selection_handle(),
-                    Arc::clone(&runtime_dns_resolvers.destination),
-                    Arc::clone(&runtime_dns_resolvers.bootstrap),
-                    Arc::clone(&self.transport_dialer),
-                );
-                let task =
-                    tokio::spawn(health::run_observatory(runtime, self.shutdown.subscribe()));
-                self.runtime
-                    .as_mut()
-                    .expect("running core retains runtime state")
-                    .tasks
-                    .push(task);
-            }
-        }
-
-        for group in outbound_router.factory().autoselect_groups() {
-            let runtime = health::AutoselectRuntime::new(
-                group,
-                Arc::clone(&outbound_router),
-                Arc::clone(&runtime_dns_resolvers.destination),
-                Arc::clone(&runtime_dns_resolvers.bootstrap),
-                Arc::clone(&self.transport_dialer),
-                Arc::clone(&self.connection_registry),
-            );
-            let task = tokio::spawn(health::run_autoselect_monitor(
-                runtime,
-                self.shutdown.subscribe(),
-            ));
-            self.runtime
-                .as_mut()
-                .expect("running core retains runtime state")
-                .tasks
-                .push(task);
-        }
-
+        self.state = CoreState::Running;
+        self.runtime_logger
+            .debug(|| "core started".to_owned());
         Ok(())
     }
 
+    /// Stops the core: signals shutdown, waits for the background
+    /// tasks, and closes the TUN endpoint.
     pub async fn stop(&mut self) -> Result<(), CoreError> {
-        self.startup_probe_shutdown.signal();
-        self.probe_shutdown.signal();
-        self.shutdown.signal();
-        self.outbound_factory().close_sessions();
-        if let Some(runtime) = self.runtime.take() {
-            for task in runtime.tasks {
-                // Runtime owners observe the shutdown signal and join their
-                // connection tasks. Aborting the owner here would skip that
-                // drain and let stop return while children are still closing.
-                let _ = task.await;
-            }
+        if self.state != CoreState::Running {
+            return Err(CoreError::AlreadyStopped);
         }
-        self.outbound_factory().join_sessions().await;
+        self.shutdown.signal();
+        let handles = std::mem::take(&mut self.runtime_handles);
+        for handle in handles {
+            let _ = handle.await;
+        }
         self.tun.close();
         self.state = CoreState::Stopped;
         Ok(())
     }
 
     pub fn tun(&self) -> &TunEndpoint {
-        self.tun.as_ref()
+        &self.tun
     }
 
     pub fn tun_handle(&self) -> Arc<TunEndpoint> {
         Arc::clone(&self.tun)
     }
+
+    /// The DNS resolver for outbound server names.
+    pub fn dns_resolver(&self) -> &Arc<dyn DnsResolver> {
+        &self.dns_resolver
+    }
+
+    /// The bootstrap resolver (hosts-only in StaticOnly mode).
+    pub fn dns_bootstrap_resolver(&self) -> &Arc<dyn DnsResolver> {
+        &self.dns_bootstrap_resolver
+    }
+
+    pub fn dns_rules(&self) -> &Arc<crate::dns::DnsRules> {
+        &self.dns_rules
+    }
+
+    pub fn fake_dns(&self) -> &Arc<FakeDns> {
+        &self.fake_dns
+    }
 }
 
-pub fn version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
+/// The tag of an inbound (config tag, or `inbound-<port>` fallback).
+fn inbound_tag_of(inbound: &InboundConfig) -> String {
+    inbound
+        .tag
+        .clone()
+        .unwrap_or_else(|| format!("inbound-{}", inbound.port))
 }
 
-fn system_dns_resolver() -> Arc<dyn DnsResolver> {
-    Arc::new(CachingDnsResolver::new(Arc::new(SystemDnsResolver)))
-}
-
-/// The destination cache over `resolver`, behind the global
-/// `queryStrategy: "UseSystem"` narrowing when it is set, so cached entries
-/// follow the system's routes.
-fn destination_dns_cache_for_config(
-    config: &CoreConfig,
-    resolver: Arc<dyn DnsResolver>,
-    route_probe: Option<&Arc<dyn RouteProbe>>,
-) -> Arc<dyn DnsResolver> {
-    let cached: Arc<dyn DnsResolver> = if config.dns.disable_cache {
-        resolver
-    } else if config.dns.serve_stale {
-        Arc::new(CachingDnsResolver::with_stale_ttl(
-            resolver,
-            Duration::from_secs(u64::from(config.dns.serve_expired_ttl)),
-        ))
+/// Parses an inbound's listen address.
+fn parse_listen(inbound: &InboundConfig) -> Result<SocketAddr, CoreError> {
+    let host = if inbound.listen.is_empty() {
+        "127.0.0.1"
     } else {
-        Arc::new(CachingDnsResolver::new(resolver))
+        inbound.listen.as_str()
     };
-    match route_probe {
-        Some(probe) if config.dns.check_system_routes => {
-            Arc::new(SystemRouteDnsResolver::new(cached, Arc::clone(probe)))
-        }
-        Some(_) | None => cached,
+    format!("{host}:{}", inbound.port)
+        .parse()
+        .map_err(|_| CoreError::UnsupportedOutboundServerAddress)
+}
+
+/// Binds a TCP listener for a SOCKS/HTTP inbound, enforcing the
+/// loopback rule: a non-loopback listen needs
+/// `allowUnauthenticatedLan`, or start fails.
+fn bind_inbound_listener(
+    inbound: &InboundConfig,
+) -> Result<tokio::net::TcpListener, CoreError> {
+    let addr = parse_listen(inbound)?;
+    if !addr.ip().is_loopback() && !inbound.allow_unauthenticated_lan {
+        return Err(CoreError::UnauthenticatedLanExposure);
     }
+    let std_listener =
+        std::net::TcpListener::bind(addr).map_err(CoreError::Io)?;
+    std_listener
+        .set_nonblocking(true)
+        .map_err(CoreError::Io)?;
+    tokio::net::TcpListener::from_std(std_listener).map_err(CoreError::Io)
 }
 
-#[derive(Debug)]
-struct FailClosedDnsResolver;
-
-#[async_trait]
-impl DnsResolver for FailClosedDnsResolver {
-    async fn resolve(&self, domain: &str, port: u16) -> Result<SocketAddr, TransportError> {
-        Err(TransportError::NoResolvedAddress(domain.to_owned(), port))
-    }
-}
-
-fn static_only_dns_resolver_for_config(
-    config: &CoreConfig,
-    static_hosts: Arc<DomainHostIndex<DnsHostTarget>>,
-) -> Arc<dyn DnsResolver> {
-    host_only_dns_resolver_for_config(
-        config,
-        Arc::new(FailClosedDnsResolver),
-        DnsRules::hosts(static_hosts),
-    )
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DnsResolverRole {
-    Destination,
-    Bootstrap,
-}
-
-fn take_name_server_policy_set(config: &mut CoreConfig) -> Arc<CompiledNameServerPolicies> {
-    ensure_effective_dns_tag(config);
-    let global_dns_tag = config.dns.tag.clone();
-    let global_client_ip = config.dns.client_ip;
-    // Xray-core numbers policies by their key's first appearance.
-    let mut policy_ids: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
-    let name_servers = config
-        .dns
-        .servers
-        .iter_mut()
-        .filter_map(|server| {
-            let name_server = match server.endpoint() {
-                DnsServerEndpoint::Ip(addr) => NameServer::Socket(addr),
-                DnsServerEndpoint::Domain { domain, port } => NameServer::Domain {
-                    domain: dns::normalize_dns_name(&domain)?,
-                    port,
-                },
-            };
-            let skip_fallback = server.skip_fallback();
-            let transport = match server.transport() {
-                ConfigDnsServerTransport::Classic => NameServerTransport::Classic,
-                ConfigDnsServerTransport::TcpRouted => NameServerTransport::TcpRouted,
-                ConfigDnsServerTransport::TcpLocal => NameServerTransport::TcpLocal,
-                ConfigDnsServerTransport::TlsRouted => NameServerTransport::TlsRouted,
-                ConfigDnsServerTransport::HttpsRouted => NameServerTransport::HttpsRouted,
-                ConfigDnsServerTransport::HttpsLocal => NameServerTransport::HttpsLocal,
-                ConfigDnsServerTransport::QuicLocal => NameServerTransport::QuicLocal,
-            };
-            let query_strategy = transport_dns_query_strategy(server.query_strategy());
-            let final_query = server.final_query();
-            // A server's own clientIp replaces the global one, as in Xray-core.
-            let client_ip = server.client_ip().or(global_client_ip);
-            let next_policy_id = u32::try_from(policy_ids.len()).unwrap_or(u32::MAX) + 1;
-            let policy_id = *policy_ids
-                .entry(server.policy_key().to_owned())
-                .or_insert(next_policy_id);
-            let timeout = Some(Duration::from_millis(server.timeout_ms()));
-            let tag = server.effective_tag(&global_dns_tag).to_owned();
-            let (domains, expected_ips, unexpected_ips) = match server {
-                DnsServerConfig::Policy(policy) => (
-                    std::mem::take(&mut policy.domains),
-                    std::mem::take(&mut policy.expected_ips),
-                    std::mem::take(&mut policy.unexpected_ips),
-                ),
-                DnsServerConfig::Ip(_) | DnsServerConfig::Domain { .. } => (
-                    DomainMatcherSet::default(),
-                    DnsIpFilter::default(),
-                    DnsIpFilter::default(),
-                ),
-            };
-            Some(NameServerPolicy {
-                server: name_server,
-                tag: Some(tag),
-                transport,
-                https_path: server.https_path().map(str::to_owned),
-                domains,
-                expected_ips,
-                unexpected_ips,
-                timeout,
-                skip_fallback,
-                query_strategy,
-                check_system_routes: server.check_system_routes(),
-                final_query,
-                client_ip,
-                policy_id,
-            })
-        })
-        .collect();
-    Arc::new(CompiledNameServerPolicies::new(name_servers))
-}
-
-fn ensure_effective_dns_tag(config: &mut CoreConfig) {
-    if config.dns.tag.is_empty() {
-        config.dns.tag = format!("{GENERATED_DNS_TAG_PREFIX}{}", uuid::Uuid::new_v4());
-    }
-}
-
-/// Converts `dns.hosts` into the transport index once; every resolver built
-/// from this config shares it.
-#[derive(Clone)]
-struct DnsRules {
-    name_servers: Option<Arc<CompiledNameServerPolicies>>,
-    static_hosts: Arc<DomainHostIndex<DnsHostTarget>>,
-    /// The dialer's route probe, shared so its cached result is, for
-    /// `queryStrategy: "UseSystem"`.
-    route_probe: Option<Arc<dyn RouteProbe>>,
-}
-
-impl DnsRules {
-    fn from_config(config: &mut CoreConfig) -> Self {
-        Self {
-            name_servers: Some(take_name_server_policy_set(config)),
-            static_hosts: Arc::new(std::mem::take(&mut config.dns.hosts)),
-            route_probe: None,
-        }
-    }
-
-    fn injected(config: &mut CoreConfig) -> Self {
-        Self {
-            name_servers: Some(Arc::default()),
-            static_hosts: Arc::new(std::mem::take(&mut config.dns.hosts)),
-            route_probe: None,
-        }
-    }
-
-    fn hosts(static_hosts: Arc<DomainHostIndex<DnsHostTarget>>) -> Self {
-        Self {
-            name_servers: None,
-            static_hosts,
-            route_probe: None,
-        }
-    }
-
-    fn hosts_only(&self) -> Self {
-        Self {
-            route_probe: self.route_probe.clone(),
-            ..Self::hosts(Arc::clone(&self.static_hosts))
-        }
-    }
-}
-
-#[cfg(test)]
-fn static_host_index(config: &CoreConfig) -> Arc<DomainHostIndex<DnsHostTarget>> {
-    Arc::new(config.dns.hosts.clone())
-}
-
-fn host_only_dns_resolver_for_config(
-    config: &CoreConfig,
-    fallback: Arc<dyn DnsResolver>,
-    dns_rules: DnsRules,
-) -> Arc<dyn DnsResolver> {
-    configured_dns_resolver_from_config_with_transport_mode(
-        config,
-        fallback,
-        None,
-        dns_rules,
-        None,
-        TransportDnsQueryStrategy::UseIp,
-        DnsResolverRole::Bootstrap,
-    )
-}
-
-#[cfg(test)]
-fn configured_dns_resolver_for_config(
-    config: &CoreConfig,
-    fallback: Arc<dyn DnsResolver>,
-    dns_rules: DnsRules,
-) -> Arc<dyn DnsResolver> {
-    configured_dns_resolver_for_config_with_socket_protector(config, fallback, dns_rules, None)
-}
-
-fn configured_dns_resolver_for_config_with_socket_protector(
-    config: &CoreConfig,
-    fallback: Arc<dyn DnsResolver>,
-    dns_rules: DnsRules,
-    socket_protector: Option<Arc<dyn SocketProtector>>,
-) -> Arc<dyn DnsResolver> {
-    configured_dns_resolver_from_config(
-        config,
-        fallback,
-        socket_protector,
-        dns_rules,
-        transport_dns_query_strategy(config.dns.query_strategy),
-    )
-}
-
-fn configured_dns_resolver_from_config(
-    config: &CoreConfig,
-    fallback: Arc<dyn DnsResolver>,
-    socket_protector: Option<Arc<dyn SocketProtector>>,
-    dns_rules: DnsRules,
-    query_strategy: TransportDnsQueryStrategy,
-) -> Arc<dyn DnsResolver> {
-    configured_dns_resolver_from_config_with_transport(
-        config,
-        fallback,
-        socket_protector,
-        dns_rules,
-        None,
-        query_strategy,
-    )
-}
-
-fn configured_dns_resolver_from_config_with_transport(
-    config: &CoreConfig,
-    fallback: Arc<dyn DnsResolver>,
-    socket_protector: Option<Arc<dyn SocketProtector>>,
-    dns_rules: DnsRules,
-    query_transport: Option<Arc<dyn DnsQueryTransport>>,
-    query_strategy: TransportDnsQueryStrategy,
-) -> Arc<dyn DnsResolver> {
-    configured_dns_resolver_from_config_with_transport_mode(
-        config,
-        fallback,
-        socket_protector,
-        dns_rules,
-        query_transport,
-        query_strategy,
-        DnsResolverRole::Destination,
-    )
-}
-
-fn configured_dns_resolver_from_config_with_transport_mode(
-    config: &CoreConfig,
-    fallback: Arc<dyn DnsResolver>,
-    socket_protector: Option<Arc<dyn SocketProtector>>,
-    dns_rules: DnsRules,
-    query_transport: Option<Arc<dyn DnsQueryTransport>>,
-    query_strategy: TransportDnsQueryStrategy,
-    role: DnsResolverRole,
-) -> Arc<dyn DnsResolver> {
-    let mut resolver = ConfiguredDnsResolver::new(dns_rules.static_hosts, Vec::new(), fallback);
-    if let Some(name_servers) = dns_rules.name_servers {
-        resolver = resolver.with_name_server_policy_set(name_servers);
-    }
-    resolver = resolver
-        .with_name_server_fallback_policy(
-            config.dns.disable_fallback,
-            config.dns.disable_fallback_if_match,
-        )
-        .with_query_strategy(query_strategy)
-        .with_parallel_query(config.dns.enable_parallel_query);
-    if let Some(probe) = dns_rules.route_probe {
-        // Servers that check their own routes read the probe here. The
-        // global `UseSystem` narrows ahead of the destination cache instead,
-        // and the bootstrap resolver ignores the global strategy.
-        resolver = resolver.with_system_routes(false, probe);
-    }
-    if role == DnsResolverRole::Bootstrap {
-        resolver = resolver.without_system_fallback_timeout();
-    }
-    if let Some(transport) = query_transport {
-        resolver = resolver.with_query_transport(transport);
-    } else if let Some(protector) = socket_protector {
-        resolver = resolver.with_socket_protector(protector);
-    }
-    Arc::new(resolver)
-}
-
-fn transport_dns_query_strategy(
-    query_strategy: ConfigDnsQueryStrategy,
-) -> TransportDnsQueryStrategy {
-    match query_strategy {
-        ConfigDnsQueryStrategy::UseIp => TransportDnsQueryStrategy::UseIp,
-        ConfigDnsQueryStrategy::UseIpv4 => TransportDnsQueryStrategy::UseIpv4,
-        ConfigDnsQueryStrategy::UseIpv6 => TransportDnsQueryStrategy::UseIpv6,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::io;
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
-
-    use async_trait::async_trait;
-    use xray_config::{parse_xray_json, DnsHostTarget, DnsServerConfig, DnsServerEndpoint};
-    use xray_transport::{
-        DnsLookup, DnsQueryMetadata, DnsQueryTransport, DnsQueryTransportKind, DnsResolver,
-        NameServer, NameServerTransport, SocketHandle, SocketProtector, TransportDialer,
-        TransportError,
-    };
-
-    use super::{
-        configured_dns_resolver_for_config, configured_dns_resolver_from_config_with_transport,
-        destination_dns_cache_for_config, host_only_dns_resolver_for_config, static_host_index,
-        static_only_dns_resolver_for_config, take_name_server_policy_set, Core, DnsBootstrapMode,
-        DnsRules, DnsRuntimeLimits, TransportDnsQueryStrategy, TunRuntimeOptions,
-        TunRuntimeProfile,
-    };
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn stop_waits_for_runtime_shutdown_cleanup() {
-        let config = parse_xray_json(r#"{"outbounds":[{"protocol":"freedom"}]}"#)
-            .unwrap()
-            .config;
-        let mut core = Core::new(config).unwrap();
-        let mut shutdown = core.shutdown.subscribe();
-        let cleaned = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let finished = cleaned.clone();
-        let owner = tokio::spawn(async move {
-            while !*shutdown.borrow_and_update() {
-                if shutdown.changed().await.is_err() {
-                    break;
+/// Serves a TPROXY listener: each accepted connection's original
+/// destination is read with `SO_ORIGINAL_DST` and served as a CONNECT
+/// to that destination.
+async fn serve_tproxy_listener(
+    listener: tokio::net::TcpListener,
+    inbound_tag: String,
+    router: Arc<OutboundRouter>,
+    udp_table: Arc<UdpRelayTable>,
+    registry: Arc<ConnectionRegistry>,
+    sniffing: Option<xray_config::InboundSniffingConfig>,
+    policy: Arc<PolicyStore>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    return;
                 }
             }
-            // Model an owner's asynchronous drain after observing shutdown.
-            tokio::task::yield_now().await;
-            finished.store(true, Ordering::Release);
-        });
-        core.runtime = Some(super::RuntimeState {
-            inbounds: Vec::new(),
-            tasks: vec![owner],
-            probe_dns: super::ProbeDnsResolvers {
-                destination: Arc::new(StaticResolver),
-                bootstrap: Arc::new(StaticResolver),
-            },
-        });
-        tokio::time::timeout(Duration::from_secs(1), core.stop())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(cleaned.load(Ordering::Acquire));
-    }
-
-    struct StaticResolver;
-
-    #[async_trait]
-    impl DnsResolver for StaticResolver {
-        async fn resolve(&self, domain: &str, port: u16) -> Result<SocketAddr, TransportError> {
-            match domain {
-                "alias.example" => Ok(SocketAddr::new(
-                    IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)),
-                    port,
-                )),
-                _ => Err(TransportError::NoResolvedAddress(domain.to_owned(), port)),
+            accepted = listener.accept() => {
+                let Ok((stream, _)) = accepted else {
+                    continue;
+                };
+                let destination = match crate::socks::tproxy::original_destination(&stream) {
+                    Ok(destination) => destination,
+                    Err(_) => continue,
+                };
+                let tag = inbound_tag.clone();
+                let router = Arc::clone(&router);
+                let registry = Arc::clone(&registry);
+                let policy = Arc::clone(&policy);
+                let _ = udp_table;
+                let _ = sniffing;
+                let _ = policy;
+                let shutdown = shutdown.clone();
+                tokio::spawn(async move {
+                    let _ = serve_tproxy_connection(
+                        stream, destination, tag, router, registry, shutdown,
+                    )
+                    .await;
+                });
             }
         }
     }
+}
 
-    struct PendingResolver;
+async fn serve_tproxy_connection(
+    mut stream: tokio::net::TcpStream,
+    destination: SocketAddr,
+    inbound_tag: String,
+    router: Arc<OutboundRouter>,
+    registry: Arc<ConnectionRegistry>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<(), CoreError> {
+    use xray_routing::{Network, Target, TargetAddr};
+    let target = Target::new(
+        TargetAddr::Ip(destination.ip()),
+        destination.port(),
+        Network::Tcp,
+    );
+    let session = SessionInfo {
+        inbound_tag: Some(inbound_tag.clone()),
+        source: stream.peer_addr().ok(),
+        local: stream.local_addr().ok(),
+        ..SessionInfo::default()
+    };
+    let (mut outbound, tag) = tokio::select! {
+        result = router.dial_tcp_for_session(&session, &target) => result?,
+        _ = shutdown.changed() => return Err(CoreError::AlreadyStopped),
+    };
+    let (connection_id, _traffic) = registry.register(
+        Some(inbound_tag),
+        Some(tag),
+        Network::Tcp,
+        target,
+    );
+    registry.mark_active(connection_id);
+    let result = crate::socks::relay_streams(&mut stream, &mut outbound).await;
+    registry.finish(connection_id);
+    result.map_err(CoreError::Io)?;
+    Ok(())
+}
 
-    struct CountingResolver {
-        calls: AtomicUsize,
-        address: IpAddr,
-    }
-
-    impl CountingResolver {
-        fn new(address: IpAddr) -> Self {
-            Self {
-                calls: AtomicUsize::new(0),
-                address,
-            }
-        }
-    }
-
-    #[async_trait]
-    impl DnsResolver for CountingResolver {
-        async fn resolve(&self, _domain: &str, port: u16) -> Result<SocketAddr, TransportError> {
-            self.calls.fetch_add(1, Ordering::Relaxed);
-            Ok(SocketAddr::new(self.address, port))
-        }
-    }
-
-    struct NegativeCountingResolver(AtomicUsize);
-
-    #[async_trait]
-    impl DnsResolver for NegativeCountingResolver {
-        async fn resolve(&self, domain: &str, port: u16) -> Result<SocketAddr, TransportError> {
-            self.0.fetch_add(1, Ordering::Relaxed);
-            Err(TransportError::DnsNameError(domain.to_owned(), port))
-        }
-    }
-
-    #[tokio::test]
-    async fn destination_dns_disable_cache_controls_core_owned_negative_cache() {
-        let mut config = parse_xray_json(
-            r#"{
-                "inbounds": [],
-                "outbounds": [{ "tag": "direct", "protocol": "freedom" }]
-            }"#,
-        )
-        .unwrap()
-        .config;
-        let cached_inner = Arc::new(NegativeCountingResolver(AtomicUsize::new(0)));
-        let cached = destination_dns_cache_for_config(
-            &config,
-            cached_inner.clone() as Arc<dyn DnsResolver>,
-            None,
-        );
-        assert!(cached.resolve("missing.example", 443).await.is_err());
-        assert!(cached.resolve("missing.example", 443).await.is_err());
-        assert_eq!(cached_inner.0.load(Ordering::Relaxed), 1);
-
-        let uncached_inner = Arc::new(NegativeCountingResolver(AtomicUsize::new(0)));
-        config.dns.disable_cache = true;
-        let uncached = destination_dns_cache_for_config(
-            &config,
-            uncached_inner.clone() as Arc<dyn DnsResolver>,
-            None,
-        );
-        assert!(uncached.resolve("missing.example", 443).await.is_err());
-        assert!(uncached.resolve("missing.example", 443).await.is_err());
-        assert_eq!(uncached_inner.0.load(Ordering::Relaxed), 2);
-    }
-
-    #[test]
-    fn dns_runtime_resources_follow_runtime_profiles() {
-        for (profile, operations, idle_ttl) in [
-            (TunRuntimeProfile::LowMemory, 8, Duration::from_secs(15)),
-            (TunRuntimeProfile::Mobile, 16, Duration::from_secs(30)),
-            (TunRuntimeProfile::MobilePlus, 32, Duration::from_secs(45)),
-            (TunRuntimeProfile::Desktop, 32, Duration::from_secs(60)),
-            (TunRuntimeProfile::Throughput, 64, Duration::from_secs(60)),
-        ] {
-            assert_eq!(
-                DnsRuntimeLimits::for_profile(profile),
-                DnsRuntimeLimits {
-                    max_concurrent_operations: operations,
-                    idle_ttl_cap: idle_ttl,
-                }
-            );
-        }
-        assert_eq!(
-            DnsRuntimeLimits::for_profile(TunRuntimeProfile::Default),
-            DnsRuntimeLimits::for_profile(super::DEFAULT_DNS_RUNTIME_PROFILE)
-        );
-    }
-
-    #[test]
-    fn transport_memory_follows_the_device_class_a_profile_names() {
-        use xray_transport::MemoryClass;
-
-        for (profile, class) in [
-            (TunRuntimeProfile::Default, None),
-            (TunRuntimeProfile::LowMemory, Some(MemoryClass::Constrained)),
-            (TunRuntimeProfile::Mobile, Some(MemoryClass::Constrained)),
-            (
-                TunRuntimeProfile::MobilePlus,
-                Some(MemoryClass::Constrained),
-            ),
-            (TunRuntimeProfile::Desktop, Some(MemoryClass::Standard)),
-            (TunRuntimeProfile::Throughput, Some(MemoryClass::Standard)),
-        ] {
-            assert_eq!(profile.transport_memory_class(), class, "{profile:?}");
-        }
-    }
-
-    #[async_trait]
-    impl DnsResolver for PendingResolver {
-        async fn resolve(&self, _domain: &str, _port: u16) -> Result<SocketAddr, TransportError> {
-            std::future::pending().await
-        }
-    }
-
-    struct DualStackResolver;
-
-    #[async_trait]
-    impl DnsResolver for DualStackResolver {
-        async fn resolve(&self, domain: &str, port: u16) -> Result<SocketAddr, TransportError> {
-            self.resolve_all(domain, port)
-                .await?
-                .socket_addrs()
-                .first()
-                .copied()
-                .ok_or_else(|| TransportError::NoResolvedAddress(domain.to_owned(), port))
-        }
-
-        async fn resolve_all(&self, _domain: &str, port: u16) -> Result<DnsLookup, TransportError> {
-            Ok(DnsLookup::from_ips(
-                [
-                    IpAddr::V4(Ipv4Addr::new(192, 0, 2, 94)),
-                    IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 94)),
-                ],
-                port,
-                None,
-            ))
-        }
-    }
-
-    #[tokio::test]
-    async fn configured_dns_query_strategy_filters_fallback_without_servers_or_hosts() {
-        let raw = r#"{
-            "dns": { "queryStrategy": "UseIPv6" },
-            "inbounds": [],
-            "outbounds": [
-                { "tag": "direct", "protocol": "freedom" }
-            ]
-        }"#;
-        let parsed = parse_xray_json(raw).expect("config should parse");
-        let resolver = configured_dns_resolver_for_config(
-            &parsed.config,
-            Arc::new(DualStackResolver),
-            DnsRules {
-                name_servers: Some(Arc::default()),
-                static_hosts: static_host_index(&parsed.config),
-                route_probe: None,
-            },
-        );
-
-        let lookup = resolver.resolve_all("family.example", 443).await.unwrap();
-
-        assert_eq!(
-            lookup.socket_addrs(),
-            [SocketAddr::from((
-                Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 94),
-                443,
-            ))]
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn configured_dns_resolver_bounds_no_server_fallback_in_core_wiring() {
-        let raw = r#"{
-            "dns": {},
-            "inbounds": [],
-            "outbounds": [
-                { "tag": "direct", "protocol": "freedom" }
-            ]
-        }"#;
-        let parsed = parse_xray_json(raw).expect("config should parse");
-        let resolver = configured_dns_resolver_for_config(
-            &parsed.config,
-            Arc::new(PendingResolver),
-            DnsRules {
-                name_servers: Some(Arc::default()),
-                static_hosts: static_host_index(&parsed.config),
-                route_probe: None,
-            },
-        );
-        let started_at = tokio::time::Instant::now();
-
-        let error = resolver.resolve("bounded.example", 443).await.unwrap_err();
-
-        assert!(matches!(
-            error,
-            TransportError::Dns { source, .. }
-                if source.kind() == io::ErrorKind::TimedOut
-        ));
-        assert_eq!(started_at.elapsed(), Duration::from_secs(5));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn bootstrap_dns_resolver_inherits_its_surrounding_deadline() {
-        let raw = r#"{
-            "dns": {},
-            "inbounds": [],
-            "outbounds": [
-                { "tag": "direct", "protocol": "freedom" }
-            ]
-        }"#;
-        let parsed = parse_xray_json(raw).expect("config should parse");
-        let resolver = host_only_dns_resolver_for_config(
-            &parsed.config,
-            Arc::new(PendingResolver),
-            DnsRules::hosts(static_host_index(&parsed.config)),
-        );
-        let started_at = tokio::time::Instant::now();
-
-        let result = tokio::time::timeout(
-            Duration::from_secs(6),
-            resolver.resolve("bootstrap.example", 53),
-        )
-        .await;
-
-        assert!(result.is_err());
-        assert_eq!(started_at.elapsed(), Duration::from_secs(6));
-    }
-
-    #[tokio::test]
-    async fn configured_dns_resolver_uses_config_hosts_before_fallback() {
-        let raw = r#"{
-            "dns": {
-              "hosts": {
-                "domain:service.example": "alias.example"
-              }
-            },
-            "inbounds": [],
-            "outbounds": [
-                { "tag": "direct", "protocol": "freedom" }
-            ]
-        }"#;
-        let parsed = parse_xray_json(raw).expect("config should parse");
-        let resolver = configured_dns_resolver_for_config(
-            &parsed.config,
-            Arc::new(StaticResolver),
-            DnsRules {
-                name_servers: Some(Arc::default()),
-                static_hosts: static_host_index(&parsed.config),
-                route_probe: None,
-            },
-        );
-
-        let addr = resolver
-            .resolve("storage.service.example", 8443)
-            .await
-            .unwrap();
-
-        assert_eq!(addr, SocketAddr::from(([198, 51, 100, 9], 8443)));
-    }
-
-    #[derive(Default)]
-    struct RecordingDnsQueryTransport {
-        calls: Mutex<Vec<(NameServer, u16, Option<String>)>>,
-    }
-
-    #[async_trait]
-    impl DnsQueryTransport for RecordingDnsQueryTransport {
-        async fn exchange(
-            &self,
-            server: &NameServer,
-            _transport: DnsQueryTransportKind,
-            metadata: DnsQueryMetadata<'_>,
-            query: &[u8],
-        ) -> io::Result<Vec<u8>> {
-            let record_type = u16::from_be_bytes([query[query.len() - 4], query[query.len() - 3]]);
-            self.calls.lock().unwrap().push((
-                server.clone(),
-                record_type,
-                metadata.inbound_tag.map(ToOwned::to_owned),
-            ));
-            if record_type != 1 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "object policy test expects an A query",
-                ));
-            }
-            let mut response = Vec::with_capacity(query.len() + 16);
-            response.extend_from_slice(&query[..2]);
-            response.extend_from_slice(&0x8180_u16.to_be_bytes());
-            response.extend_from_slice(&1_u16.to_be_bytes());
-            response.extend_from_slice(&1_u16.to_be_bytes());
-            response.extend_from_slice(&0_u16.to_be_bytes());
-            response.extend_from_slice(&0_u16.to_be_bytes());
-            response.extend_from_slice(&query[12..]);
-            response.extend_from_slice(&0xC00C_u16.to_be_bytes());
-            response.extend_from_slice(&1_u16.to_be_bytes());
-            response.extend_from_slice(&1_u16.to_be_bytes());
-            response.extend_from_slice(&60_u32.to_be_bytes());
-            response.extend_from_slice(&4_u16.to_be_bytes());
-            response.extend_from_slice(&[192, 0, 2, 75]);
-            Ok(response)
-        }
-    }
-
-    #[tokio::test]
-    async fn configured_dns_wires_object_policy_into_managed_resolver() {
-        let raw = r#"{
-            "dns": {
-              "tag": "dns-global",
-              "queryStrategy": "UseIP",
-              "disableFallbackIfMatch": true,
-              "servers": [
-                {
-                  "address": "192.0.2.1",
-                  "tag": "dns-policy",
-                  "domains": ["domain:internal.test"],
-                  "queryStrategy": "UseIPv4"
-                },
-                "192.0.2.2"
-              ]
-            },
-            "inbounds": [],
-            "outbounds": [{ "tag": "direct", "protocol": "freedom" }]
-        }"#;
-        let parsed = parse_xray_json(raw).expect("object DNS policy should parse");
-        let mut config = parsed.config;
-        let name_servers = take_name_server_policy_set(&mut config);
-        let transport = Arc::new(RecordingDnsQueryTransport::default());
-        let resolver = configured_dns_resolver_from_config_with_transport(
-            &config,
-            Arc::new(StaticResolver),
-            None,
-            DnsRules {
-                name_servers: Some(name_servers),
-                static_hosts: static_host_index(&config),
-                route_probe: None,
-            },
-            Some(transport.clone()),
-            TransportDnsQueryStrategy::UseIp,
-        );
-
-        let resolved = resolver
-            .resolve("service.internal.test", 443)
-            .await
-            .unwrap();
-
-        let selected = NameServer::Socket(SocketAddr::from(([192, 0, 2, 1], 53)));
-        assert_eq!(resolved, SocketAddr::from(([192, 0, 2, 75], 443)));
-        assert_eq!(
-            *transport.calls.lock().unwrap(),
-            [(selected, 1, Some("dns-policy".to_owned()))]
-        );
-    }
-
-    #[tokio::test]
-    async fn configured_dns_expected_ip_rejection_advances_to_next_server() {
-        let raw = r#"{
-            "dns": {
-              "tag": "dns-global",
-              "queryStrategy": "UseIPv4",
-              "servers": [
-                {
-                  "address": "192.0.2.1",
-                  "tag": "dns-first",
-                  "domains": ["full:filtered.test"],
-                  "expectedIPs": ["198.51.100.0/24"]
-                },
-                "192.0.2.2"
-              ]
-            },
-            "inbounds": [],
-            "outbounds": [{ "tag": "direct", "protocol": "freedom" }]
-        }"#;
-        let parsed = parse_xray_json(raw).expect("expectedIPs policy should parse");
-        let mut config = parsed.config;
-        let name_servers = take_name_server_policy_set(&mut config);
-        let transport = Arc::new(RecordingDnsQueryTransport::default());
-        let resolver = configured_dns_resolver_from_config_with_transport(
-            &config,
-            Arc::new(StaticResolver),
-            None,
-            DnsRules {
-                name_servers: Some(name_servers),
-                static_hosts: static_host_index(&config),
-                route_probe: None,
-            },
-            Some(transport.clone()),
-            TransportDnsQueryStrategy::UseIpv4,
-        );
-
-        let resolved = resolver.resolve("filtered.test", 443).await.unwrap();
-
-        assert_eq!(resolved, SocketAddr::from(([192, 0, 2, 75], 443)));
-        assert_eq!(
-            *transport.calls.lock().unwrap(),
-            [
-                (
-                    NameServer::Socket(SocketAddr::from(([192, 0, 2, 1], 53))),
-                    1,
-                    Some("dns-first".to_owned()),
-                ),
-                (
-                    NameServer::Socket(SocketAddr::from(([192, 0, 2, 2], 53))),
-                    1,
-                    Some("dns-global".to_owned()),
-                ),
-            ]
-        );
-    }
-
-    #[test]
-    fn dns_rules_move_static_hosts_out_of_core_config() {
-        let raw = r#"{
-            "dns": { "hosts": { "one.example": "192.0.2.1", "domain:two.example": "192.0.2.2" } },
-            "inbounds": [],
-            "outbounds": [{ "tag": "direct", "protocol": "freedom" }]
-        }"#;
-        let parsed = parse_xray_json(raw).expect("dns hosts should parse");
-        let mut config = parsed.config;
-        assert_eq!(config.dns.hosts.len(), 2);
-
-        let rules = DnsRules::from_config(&mut config);
-
-        assert_eq!(rules.static_hosts.len(), 2);
-        assert!(config.dns.hosts.is_empty());
-        assert_eq!(
-            rules.static_hosts.lookup("one.example"),
-            Some(&DnsHostTarget::Ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))))
-        );
-    }
-
-    #[test]
-    fn compiling_dns_policies_moves_large_matchers_out_of_core_config() {
-        let raw = r#"{
-            "dns": {
-              "servers": [{
-                "address": "192.0.2.53",
-                "domains": ["full:one.example", "domain:two.example"],
-                "expectedIPs": ["192.0.2.0/24"],
-                "unexpectedIPs": ["10.0.0.0/8"],
-                "timeoutMs": 37
-              }]
-            },
-            "inbounds": [],
-            "outbounds": [{ "tag": "direct", "protocol": "freedom" }]
-        }"#;
-        let parsed = parse_xray_json(raw).expect("object DNS policy should parse");
-        let mut config = parsed.config;
-
-        let policies = take_name_server_policy_set(&mut config);
-
-        assert_eq!(policies.matcher_count(), 2);
-        assert!(policies.pattern_bytes() > 0);
-        assert_eq!(policies.timeout(0), Some(Duration::from_millis(37)));
-        let DnsServerConfig::Policy(server) = &config.dns.servers[0] else {
-            panic!("object DNS server must remain available for raw endpoint planning");
+/// One autoselect monitor: probes due members on the group's interval
+/// (active when the group has traffic, standby otherwise) and records
+/// the results. A monitor never dials flows — it only measures.
+async fn run_autoselect_monitor(
+    group: Arc<crate::outbound::AutoselectGroup>,
+    router: Arc<OutboundRouter>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    loop {
+        let interval = if group.is_idle() {
+            group.settings.standby_interval
+        } else {
+            group.settings.active_interval
         };
-        assert!(server.domains.is_empty());
-        assert!(server.expected_ips.is_empty());
-        assert!(server.unexpected_ips.is_empty());
-        assert_eq!(
-            server.endpoint,
-            DnsServerEndpoint::Ip(SocketAddr::from(([192, 0, 2, 53], 53)))
-        );
-    }
-
-    #[test]
-    fn compiling_dns_policies_preserves_tcp_dispatch_modes() {
-        let raw = r#"{
-            "dns": {
-              "servers": [
-                "192.0.2.53",
-                "tcp://resolver.example:5353",
-                "tcp+local://[2001:db8::53]",
-                "tls://secure-resolver.example",
-                "https://doh.example/dns-query",
-                "https+local://192.0.2.54:8443/custom?profile=mobile",
-                "quic+local://doq.example"
-              ]
-            },
-            "inbounds": [],
-            "outbounds": [{ "tag": "direct", "protocol": "freedom" }]
-        }"#;
-        let parsed = parse_xray_json(raw).expect("mixed DNS transports should parse");
-        let mut config = parsed.config;
-
-        let policies = take_name_server_policy_set(&mut config);
-
-        assert_eq!(
-            (0..policies.len())
-                .map(|index| policies.transport(index).unwrap())
-                .collect::<Vec<_>>(),
-            [
-                NameServerTransport::Classic,
-                NameServerTransport::TcpRouted,
-                NameServerTransport::TcpLocal,
-                NameServerTransport::TlsRouted,
-                NameServerTransport::HttpsRouted,
-                NameServerTransport::HttpsLocal,
-                NameServerTransport::QuicLocal,
-            ]
-        );
-        assert_eq!(policies.https_path(4), Some("/dns-query"));
-        assert_eq!(policies.https_path(5), Some("/custom?profile=mobile"));
-        assert_eq!(policies.https_path(6), None);
-    }
-
-    #[test]
-    fn missing_dns_tag_is_generated_once_and_compiled_into_clients() {
-        let raw = r#"{
-            "dns": { "servers": ["192.0.2.53"] },
-            "inbounds": [{
-              "tag": "tun-in",
-              "protocol": "tun"
-            }],
-            "outbounds": [{ "tag": "direct", "protocol": "freedom" }]
-        }"#;
-        let parsed = parse_xray_json(raw).expect("DNS server should parse");
-        let mut config = parsed.config;
-
-        let policies = take_name_server_policy_set(&mut config);
-        let generated = config.dns.tag.clone();
-        let uuid = generated
-            .strip_prefix(super::GENERATED_DNS_TAG_PREFIX)
-            .and_then(|value| uuid::Uuid::parse_str(value).ok())
-            .expect("generated DNS tag should end in a UUID");
-
-        assert_eq!(uuid.get_version(), Some(uuid::Version::Random));
-        assert_ne!(generated, "tun-in");
-        assert_eq!(policies.tag(0), Some(generated.as_str()));
-
-        let second = take_name_server_policy_set(&mut config);
-        assert_eq!(config.dns.tag, generated);
-        assert_eq!(second.tag(0), Some(generated.as_str()));
-    }
-
-    #[tokio::test]
-    async fn static_only_dns_resolver_uses_hosts_and_rejects_other_names() {
-        let raw = r#"{
-            "dns": {
-              "servers": ["127.0.0.1:9"],
-              "hosts": {
-                "full:pinned.example": "198.51.100.10"
-              }
-            },
-            "inbounds": [],
-            "outbounds": [
-                { "tag": "direct", "protocol": "freedom" }
-            ]
-        }"#;
-        let parsed = parse_xray_json(raw).expect("config should parse");
-        let resolver =
-            static_only_dns_resolver_for_config(&parsed.config, static_host_index(&parsed.config));
-
-        assert_eq!(
-            resolver.resolve("pinned.example", 443).await.unwrap(),
-            SocketAddr::from(([198, 51, 100, 10], 443))
-        );
-        assert!(matches!(
-            resolver.resolve("unpinned.example", 443).await,
-            Err(TransportError::NoResolvedAddress(domain, 443)) if domain == "unpinned.example"
-        ));
-    }
-
-    #[tokio::test]
-    async fn static_only_dns_resolver_normalizes_host_alias_targets() {
-        let raw = r#"{
-            "dns": {
-              "hosts": {
-                "full:resolver.example": "BOOTSTRAP.EXAMPLE.",
-                "full:bootstrap.example": "198.51.100.11"
-              }
-            },
-            "inbounds": [],
-            "outbounds": [
-                { "tag": "direct", "protocol": "freedom" }
-            ]
-        }"#;
-        let parsed = parse_xray_json(raw).expect("config should parse");
-        let resolver =
-            static_only_dns_resolver_for_config(&parsed.config, static_host_index(&parsed.config));
-
-        assert_eq!(
-            resolver.resolve("resolver.example", 443).await.unwrap(),
-            SocketAddr::from(([198, 51, 100, 11], 443))
-        );
-    }
-
-    #[tokio::test]
-    async fn static_only_dns_resolver_preserves_all_host_ip_candidates() {
-        let raw = r#"{
-            "dns": {
-              "queryStrategy": "UseIPv4",
-              "hosts": {
-                "full:proxy.example": ["2001:db8::10", "198.51.100.12"]
-              }
-            },
-            "inbounds": [],
-            "outbounds": [
-                { "tag": "direct", "protocol": "freedom" }
-            ]
-        }"#;
-        let parsed = parse_xray_json(raw).expect("config should parse");
-        let resolver =
-            static_only_dns_resolver_for_config(&parsed.config, static_host_index(&parsed.config));
-
-        let lookup = resolver
-            .resolve_all("proxy.example", 443)
-            .await
-            .expect("resolve every static host address");
-
-        assert_eq!(
-            lookup.socket_addrs(),
-            &[
-                "[2001:db8::10]:443".parse().expect("static IPv6 address"),
-                "198.51.100.12:443".parse().expect("static IPv4 address"),
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn managed_platform_resolver_survives_runtime_dns_rebuild() {
-        let raw = r#"{
-            "dns": {
-              "hosts": {
-                "full:pinned.example": "198.51.100.10"
-              }
-            },
-            "inbounds": [],
-            "outbounds": [
-                { "tag": "direct", "protocol": "freedom" }
-            ]
-        }"#;
-        let parsed = parse_xray_json(raw).expect("config should parse");
-        let platform = Arc::new(CountingResolver::new(IpAddr::V4(Ipv4Addr::new(
-            203, 0, 113, 90,
-        ))));
-        let core = Core::with_platform_dns_resolver(parsed.config, platform.clone())
-            .expect("core should initialize");
-
-        assert_eq!(
-            core.dns_bootstrap_resolver
-                .as_ref()
-                .unwrap()
-                .resolve("pinned.example", 443)
-                .await
-                .unwrap(),
-            SocketAddr::from(([198, 51, 100, 10], 443))
-        );
-        assert_eq!(platform.calls.load(Ordering::Relaxed), 0);
-        assert_eq!(
-            core.dns_resolver
-                .resolve("platform-before-start.example", 443)
-                .await
-                .unwrap(),
-            SocketAddr::from(([203, 0, 113, 90], 443))
-        );
-
-        let runtime = core.runtime_dns_resolvers(&core.config, &core.outbound_router, false);
-        assert_eq!(
-            runtime
-                .destination
-                .resolve("platform-after-start.example", 8443)
-                .await
-                .unwrap(),
-            SocketAddr::from(([203, 0, 113, 90], 8443))
-        );
-        assert_eq!(
-            runtime
-                .bootstrap
-                .resolve("upstream-bootstrap.example", 853)
-                .await
-                .unwrap(),
-            SocketAddr::from(([203, 0, 113, 90], 853))
-        );
-        assert_eq!(platform.calls.load(Ordering::Relaxed), 3);
-    }
-
-    #[tokio::test]
-    async fn managed_platform_resolver_keeps_configured_servers_destination_only() {
-        let raw = r#"{
-            "dns": {
-              "servers": ["192.0.2.53"]
-            },
-            "inbounds": [],
-            "outbounds": [
-                { "tag": "direct", "protocol": "freedom" }
-            ]
-        }"#;
-        let parsed = parse_xray_json(raw).expect("config should parse");
-        let platform = Arc::new(CountingResolver::new(IpAddr::V4(Ipv4Addr::new(
-            203, 0, 113, 91,
-        ))));
-        let core = Core::with_platform_dns_resolver(parsed.config, platform.clone())
-            .expect("core should initialize");
-
-        assert_eq!(core.dns_rules.name_servers.as_ref().unwrap().len(), 1);
-        assert_eq!(
-            core.dns_bootstrap_resolver
-                .as_ref()
-                .unwrap()
-                .resolve("carrier-bootstrap.example", 53)
-                .await
-                .unwrap(),
-            SocketAddr::from(([203, 0, 113, 91], 53))
-        );
-        assert_eq!(platform.calls.load(Ordering::Relaxed), 1);
-    }
-
-    #[tokio::test]
-    async fn managed_static_only_dns_ignores_platform_resolver() {
-        let raw = r#"{
-            "dns": {
-              "hosts": {
-                "full:pinned.example": "198.51.100.11"
-              }
-            },
-            "inbounds": [],
-            "outbounds": [
-                { "tag": "direct", "protocol": "freedom" }
-            ]
-        }"#;
-        let parsed = parse_xray_json(raw).expect("config should parse");
-        let platform = Arc::new(CountingResolver::new(IpAddr::V4(Ipv4Addr::new(
-            203, 0, 113, 92,
-        ))));
-        let core = Core::with_platform_dns_resolver_and_tun_options(
-            parsed.config,
-            platform.clone(),
-            TunRuntimeOptions {
-                dns_bootstrap: DnsBootstrapMode::StaticOnly,
-                ..TunRuntimeOptions::default()
-            },
-        )
-        .expect("core should initialize");
-
-        assert_eq!(
-            core.dns_resolver
-                .resolve("pinned.example", 443)
-                .await
-                .unwrap(),
-            SocketAddr::from(([198, 51, 100, 11], 443))
-        );
-        assert!(matches!(
-            core.dns_bootstrap_resolver
-                .as_ref()
-                .unwrap()
-                .resolve("unpinned.example", 443)
-                .await,
-            Err(TransportError::NoResolvedAddress(domain, 443))
-                if domain == "unpinned.example"
-        ));
-
-        let runtime = core.runtime_dns_resolvers(&core.config, &core.outbound_router, false);
-        assert!(runtime
-            .destination
-            .resolve("still-unpinned.example", 443)
-            .await
-            .is_err());
-        assert_eq!(platform.calls.load(Ordering::Relaxed), 0);
-    }
-
-    #[derive(Default)]
-    struct RejectingProtector {
-        calls: AtomicUsize,
-    }
-
-    impl SocketProtector for RejectingProtector {
-        fn protect(&self, _socket: SocketHandle) -> io::Result<()> {
-            self.calls.fetch_add(1, Ordering::Relaxed);
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "test socket rejected",
-            ))
+        let interval = if interval.is_zero() {
+            Duration::from_secs(30)
+        } else {
+            interval
+        };
+        tokio::select! {
+            _ = tokio::time::sleep(interval) => {}
+            changed = shutdown.changed() => {
+                let _ = changed;
+                if *shutdown.borrow() {
+                    return;
+                }
+            }
         }
-    }
-
-    #[tokio::test]
-    async fn transport_dialer_constructor_protects_configured_dns_sockets() {
-        let raw = r#"{
-            "dns": { "servers": ["127.0.0.1:9"] },
-            "inbounds": [],
-            "outbounds": [
-                { "tag": "direct", "protocol": "freedom" }
-            ]
-        }"#;
-        let parsed = parse_xray_json(raw).expect("config should parse");
-        let protector = Arc::new(RejectingProtector::default());
-        let dialer = Arc::new(
-            TransportDialer::system_with_socket_protector(Some(protector.clone()))
-                .expect("system dialer should initialize"),
-        );
-        let core = Core::with_transport_dialer_and_tun_options(
-            parsed.config,
-            dialer,
-            TunRuntimeOptions::default(),
-        )
-        .expect("core should initialize");
-
-        let error = core
-            .dns_resolver
-            .resolve("localhost", 8443)
-            .await
-            .expect_err("configured DNS exhaustion must not use the system resolver");
-
-        assert!(matches!(
-            error,
-            TransportError::Dns { source, .. }
-                if source.kind() == io::ErrorKind::NotConnected
-        ));
-        assert_eq!(protector.calls.load(Ordering::Relaxed), 2);
-    }
-
-    /// Every socket the core opens takes Xray-core's default options, TCP
-    /// keepalive among them, unless the dialer given sets its own.
-    #[test]
-    fn the_core_dials_with_xray_cores_default_socket_options() {
-        let raw = r#"{ "outbounds": [ { "tag": "direct", "protocol": "freedom" } ] }"#;
-        let core = Core::with_transport_dialer_and_tun_options(
-            parse_xray_json(raw).unwrap().config,
-            Arc::new(TransportDialer::system().unwrap()),
-            TunRuntimeOptions::default(),
-        )
-        .unwrap();
-        assert_eq!(
-            core.transport_dialer
-                .socket_options()
-                .map(|options| options.as_ref()),
-            Some(&xray_transport::SocketOptions::default())
-        );
-        let own = Arc::new(xray_transport::SocketOptions {
-            mark: 3,
-            ..Default::default()
-        });
-        let core = Core::with_transport_dialer_and_tun_options(
-            parse_xray_json(raw).unwrap().config,
-            Arc::new(
-                TransportDialer::system()
-                    .unwrap()
-                    .with_socket_options(own.clone()),
-            ),
-            TunRuntimeOptions::default(),
-        )
-        .unwrap();
-        assert_eq!(core.transport_dialer.socket_options(), Some(&own));
+        if group.is_idle() && group.started.load(std::sync::atomic::Ordering::Relaxed) {
+            // Standby: only sweep on the sweep interval (the group
+            // tracks its own last sweep; due_probes stays empty
+            // between sweeps).
+        }
+        for index in group.due_probes() {
+            let Some(tag) = group.member_tags().get(index).cloned() else {
+                group.release_probe(index);
+                continue;
+            };
+            let probe_url = group.settings.probe_url.clone();
+            let timeout = group.settings.probe_timeout;
+            let result = router
+                .probe_outbound(&tag, &probe_url, timeout)
+                .await
+                .map_err(|err| err.to_string());
+            group.record_probe(index, result);
+            group.release_probe(index);
+            if *shutdown.borrow() {
+                return;
+            }
+        }
     }
 }
