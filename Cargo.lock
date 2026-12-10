@@ -2936,9 +2936,9 @@ dependencies = [
 
 [[package]]
 name = "keccak"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8f198d1db720e4940b5a493201d199d9f24f568f8f746bd13706243a2f71598"
+checksum = "6e02f1e37c90b7e3bbc99980de74d43c7e4c926069ab6265c66237d9b1e90fa8"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.2",
@@ -4700,7 +4700,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be176f1a57ce4e3d31c1a166222d9768de5954f811601fb7ca06fc8203905ce1"
 dependencies = [
  "digest 0.11.3",
- "keccak 0.2.2",
+ "keccak 0.2.3",
 ]
 
 [[package]]
@@ -4710,7 +4710,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bc9bad02c26382724b2d2692c6f179285e4b54eeecd7968f52a50059c3c11759"
 dependencies = [
  "digest 0.11.3",
- "keccak 0.2.2",
+ "keccak 0.2.3",
  "sponge-cursor",
 ]
 
@@ -4721,7 +4721,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09057cb2149ad4cbd2da1e26b351f9a4c354219421229c69c3063e6f61947c4a"
 dependencies = [
  "digest 0.11.3",
- "keccak 0.2.2",
+ "keccak 0.2.3",
  "sponge-cursor",
 ]
 
@@ -7248,7 +7248,7 @@ dependencies = [
 
 [[package]]
 name = "xray-aether"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "aether",
  "libc",
@@ -7259,7 +7259,7 @@ dependencies = [
 
 [[package]]
 name = "xray-bench"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -7284,7 +7284,7 @@ dependencies = [
 
 [[package]]
 name = "xray-cli"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "libc",
  "serde_json",
@@ -7296,7 +7296,7 @@ dependencies = [
 
 [[package]]
 name = "xray-config"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "base64 0.23.1",
  "libc",
@@ -7316,7 +7316,7 @@ dependencies = [
 
 [[package]]
 name = "xray-core-rs"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -7355,7 +7355,7 @@ dependencies = [
 
 [[package]]
 name = "xray-ffi"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "bytes",
  "libc",
@@ -7372,7 +7372,7 @@ dependencies = [
 
 [[package]]
 name = "xray-proxy"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -7399,7 +7399,7 @@ dependencies = [
 
 [[package]]
 name = "xray-routing"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "aho-corasick",
  "bytes",
@@ -7409,7 +7409,7 @@ dependencies = [
 
 [[package]]
 name = "xray-runtime"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "thiserror 2.0.21",
  "tokio",
@@ -7434,7 +7434,7 @@ dependencies = [
 
 [[package]]
 name = "xray-transport"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -7483,7 +7483,7 @@ dependencies = [
 
 [[package]]
 name = "xray-tun"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "bytes",
  "libc",
@@ -7494,11 +7494,11 @@ dependencies = [
 
 [[package]]
 name = "xray-utls"
-version = "0.11.0"
+version = "0.11.1"
 
 [[package]]
 name = "xray-vless-encryption"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "aes",
  "aws-lc-rs",
@@ -7515,7 +7515,7 @@ dependencies = [
 
 [[package]]
 name = "xray-wireguard"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "base64 0.23.1",
  "bytes",
