@@ -8,7 +8,7 @@ source of truth for declarations and enum values.
 ## ABI version
 
 Call `xray_ffi_version_major()` and `xray_ffi_version_minor()` before creating a
-handle. The current ABI version is `1.17`. The checked-in Swift and JNI adapters
+handle. The current ABI version is `1.19`. The checked-in Swift and JNI adapters
 reject any major other than `1` and require minor `1` or newer. Their selector
 and health methods require the corresponding ABI 1.2 capability bits; their
 connection-management methods require the ABI 1.3 capability bit, and routing
@@ -30,6 +30,28 @@ Startup-probe preflight requires minor >=12 and `STARTUP_PROBE_PREFLIGHT` (bit 2
 A TUN MTU other than 1500 requires minor >=16 and `TUN_MTU` (bit 29).
 VLESS link import requires minor >=17, `PROFILE_IMPORT` and
 `VLESS_PROFILE_IMPORT` (bit 30); see the [format contract](vless-profile-import.md).
+
+ABI 1.19 adds the in-process Aether core (WARP/MASQUE, vendored Aether
+v2.4.0): the `xray_aether_*` functions — `xray_aether_core_start`,
+`xray_aether_job_poll` / `xray_aether_job_cancel` /
+`xray_aether_job_free`, `xray_aether_identity_open` /
+`xray_aether_identity_summary` / `xray_aether_identity_free`,
+`xray_aether_scan_start`, `xray_aether_verify_start`,
+`xray_aether_tunnel_start`, `xray_aether_register_start`, and the
+Zero Trust team functions — plus `xray_aether_version`. Aether is
+advertised by capability bit 32 (`XRAY_FFI_CAPABILITY_AETHER`); the bit
+lives outside the 32-bit capability enum, so query it with
+`xray_ffi_capabilities_ex()`, the forward-compatible query for
+capability bits >= 32, which returns the same 64-bit mask as
+`xray_ffi_capabilities()`. The Aether job registry is global, not tied
+to a core handle: start a job, poll it for `{"state": "running"}` or
+`{"state": "done", "result": {...}}`, cancel it to stop it, free it when
+done. The Kotlin bridge exposes this as `XrayCore.aetherAvailable()` /
+`aetherVersion()` / `aetherCoreStart()` / `aetherJobPoll()` and friends,
+and `XrayCore.ffiCapabilitiesEx()` for the `_ex` mask. Each Aether job
+starts from a clean slate: the core removes every `AETHER_*`
+environment variable before the job's argv is parsed, so no setting
+leaks in from a previous run.
 
 An incompatible function signature, enum representation, ownership rule, or
 required struct layout requires a major version change. Consumers should
