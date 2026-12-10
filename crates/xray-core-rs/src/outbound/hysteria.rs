@@ -224,6 +224,7 @@ impl HysteriaOutbound {
                     ech_config_list: None,
                     ech_dialer_proxy: None,
                     fingerprint: None,
+                    enable_session_resumption: None,
                 },
                 auth: auth.clone(),
                 session: Mutex::new(None),
