@@ -1,11 +1,42 @@
+//! Transport layer for DMcore 0.11.0 (clean-room rewrite).
+//!
+//! This crate is the dialing half of the core: it opens the raw carrier,
+//! applies the security layer (plain TLS with uTLS shaping, REALITY) and
+//! the stream transport (WebSocket, HTTPUpgrade, gRPC, XHTTP, QUIC), and
+//! hands the resulting byte stream to the proxy outbounds.
+//!
+//! # Layout
+//!
+//! The public API the proxy and core waves program against lives here and
+//! in the flat modules:
+//!
+//! * [`TransportStream`] — a byte stream over `tokio::io::{AsyncRead,
+//!   AsyncWrite}` with the direct-I/O hooks the relay and Vision need.
+//! * [`TransportConnector`] / [`TcpConnector`] — dial one target.
+//! * [`TransportDialer`] (`dialer`) — the full dialer: security +
+//!   transport selection, candidate racing, chaining.
+//! * [`TlsConnector`] (`tls`) — TLS via the vendored shaped-rustls.
+//! * [`RealityTlsEngine`] / [`RealityTlsSessionProvider`]
+//!   (`reality_connector`, `reality_rustls`) — REALITY.
+//! * [`websocket`], [`xhttp`], [`grpc`], [`quic`] — the stream
+//!   transports, as flat modules with the same names the old
+//!   `stream/*` tree used.
+//! * [`mask`] — the unified FinalMask API (TCP fragment, UDP noise,
+//!   ClientHello fragmentation) over the `fragment` / `udp_noise`
+//!   primitives.
+//!
+//! The behaviour spec is `docs/config-compatibility.md` on the branch.
+//! Unknown config fields are rejected by the config crate, never here;
+//! this crate only ever sees validated settings.
+
 use async_trait::async_trait;
-use std::net::{SocketAddr, SocketAddrV4, UdpSocket as StdUdpSocket};
+use std::net::{SocketAddr, UdpSocket as StdUdpSocket};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::{fmt, io, sync::Arc};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::{TcpSocket, TcpStream, UdpSocket};
+use tokio::net::{TcpStream, UdpSocket};
 use xray_routing::{Target, TargetAddr};
 use zeroize::Zeroize;
 
@@ -23,25 +54,17 @@ mod dialer;
 mod fragment;
 pub use fragment::{FragmentPackets, TcpFragmentConfig};
 mod dns;
+pub mod grpc;
 mod happy_eyeballs;
 pub mod header_custom;
 pub mod hysteria;
 pub mod kcp;
+pub mod mask;
 pub mod masque;
 mod memory_class;
 mod network_change;
-pub mod realm;
-pub mod sudoku;
-pub mod xdns;
-pub mod xdrive;
-pub mod xicmp;
-pub mod xmc;
-
-/// Validate a TLS DNS/IP verification name without performing network I/O.
-pub fn validate_tls_server_name(server_name: &str) -> Result<(), TransportError> {
-    tls::parse_tls_server_name(server_name).map(|_| ())
-}
 mod penetrating_tls;
+pub mod quic;
 mod quic_congestion;
 mod quic_receive_batch;
 pub mod reality;
@@ -53,10 +76,27 @@ mod route_probe;
 mod socket_options;
 pub mod stream;
 mod system_records;
+pub mod tcp;
 mod tls;
 mod utls_profiles;
 mod utls_shaping;
 mod utls_tls;
+pub mod udp_noise;
+mod udp_mask;
+pub use udp_mask::MaskedUdpSocket;
+pub mod websocket;
+pub mod xhttp;
+pub mod realm;
+pub mod sudoku;
+pub mod xdns;
+pub mod xdrive;
+pub mod xicmp;
+pub mod xmc;
+
+/// Validate a TLS DNS/IP verification name without performing network I/O.
+pub fn validate_tls_server_name(server_name: &str) -> Result<(), TransportError> {
+    tls::parse_tls_server_name(server_name).map(|_| ())
+}
 
 pub use dialer::TransportDialer;
 pub use dns::{
@@ -66,10 +106,13 @@ pub use dns::{
     DnsQueryTransport, DnsQueryTransportKind, DnsResolver, NameServer, NameServerPolicy,
     NameServerTransport, SystemDnsResolver, SystemRouteDnsResolver,
 };
+pub use grpc::{GrpcConfig, GrpcStream, GrpcTransport};
 pub use happy_eyeballs::{connect_tcp_dual_stack, connect_tcp_happy_eyeballs, HappyEyeballsConfig};
+pub use mask::{FinalMask, TcpMask, UdpMask};
 pub use memory_class::{memory_class, set_memory_class, MemoryClass};
 pub use network_change::NetworkChanges;
 pub(crate) use penetrating_tls::{CapturedStream, Carrier, PenetratingTlsStream, ServerReadLog};
+pub use quic::{QuicConfig, QuicConnection, QuicStream};
 pub use reality_connector::{RealityTlsSession, RealityTlsSessionProvider};
 pub use reality_runtime::{
     RealityHandshakeContextProvider, RealityRuntimeEngine, SystemRealityHandshakeContextProvider,
@@ -84,8 +127,11 @@ pub use socket_options::{
     DEFAULT_TCP_KEEPALIVE_SECS,
 };
 pub use system_records::{is_domain_name, RecordResolver, SrvRecord, SystemRecordResolver};
+pub use tcp::{connect_tcp_stream, connect_tcp_target};
 pub use tls::{plain_tls_client_hello_bytes, TlsConnector, WarpTls};
 pub use utls_profiles::draw_modern_fingerprint;
+pub use websocket::{connect_websocket, encode_early_data, HttpUpgradeConfig, WebSocketConfig};
+pub use xhttp::{XhttpConfig, XhttpMode, XhttpTransport};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectorConfig {
@@ -118,6 +164,11 @@ pub struct TlsClientConfig {
     pub fingerprint: Option<String>,
     /// `tlsSettings.echConfigList`, verbatim: a pinned base64 ECHConfigList,
     /// or a DNS URL for slice 2. `None` means no ECH.
+    ///
+    /// Real ECH lives on the `amyr/ech` branch and is deliberately not
+    /// implemented on main; this field is accepted and ignored here. The
+    /// ECH GREASE decoy extension some profiles carry is part of the
+    /// fingerprint shape itself and is unaffected.
     pub ech_config_list: Option<String>,
     /// `tlsSettings.echSockopt.dialerProxy`: the tag of the outbound the
     /// ECH config fetch is sent through when `ech_config_list` is a DNS
@@ -402,7 +453,7 @@ impl SocketHandle {
     }
 
     #[cfg(unix)]
-    fn from_tcp_socket(socket: &TcpSocket) -> Self {
+    fn from_tcp_socket(socket: &tokio::net::TcpSocket) -> Self {
         Self {
             raw: socket.as_raw_fd() as i64,
         }
@@ -423,7 +474,7 @@ impl SocketHandle {
     }
 
     #[cfg(windows)]
-    fn from_tcp_socket(socket: &TcpSocket) -> Self {
+    fn from_tcp_socket(socket: &tokio::net::TcpSocket) -> Self {
         Self {
             raw: socket.as_raw_socket() as i64,
         }
@@ -597,86 +648,6 @@ impl TransportConnector for TcpConnector {
     }
 }
 
-pub async fn connect_tcp_target(
-    target: &Target,
-    socket_protector: Option<&dyn SocketProtector>,
-) -> Result<TcpStream, TransportError> {
-    let addr = match &target.addr {
-        TargetAddr::Ip(ip) => SocketAddr::new(*ip, target.port),
-        TargetAddr::Domain(domain) => return Err(TransportError::NeedsDns(domain.clone())),
-    };
-
-    connect_tcp_stream(addr, socket_protector).await
-}
-
-pub async fn connect_tcp_stream(
-    addr: SocketAddr,
-    socket_protector: Option<&dyn SocketProtector>,
-) -> Result<TcpStream, TransportError> {
-    let addr = canonicalize_socket_addr(addr);
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    if let Some(protector) = socket_protector.filter(|protector| protector.multipath_tcp()) {
-        // Go's `dialMPTCP` dials plain TCP after any Multipath TCP failure.
-        if let Ok(stream) = connect_multipath_tcp_stream(addr, protector).await {
-            return Ok(stream);
-        }
-    }
-    let stream = match socket_protector {
-        None => TcpStream::connect(addr)
-            .await
-            .map_err(TransportError::Tcp)?,
-        Some(socket_protector) => {
-            let socket = if addr.is_ipv4() {
-                TcpSocket::new_v4()
-            } else {
-                TcpSocket::new_v6()
-            }
-            .map_err(TransportError::Tcp)?;
-
-            socket_protector
-                .protect(SocketHandle::from_tcp_socket(&socket))
-                .map_err(TransportError::SocketProtection)?;
-
-            socket.connect(addr).await.map_err(TransportError::Tcp)?
-        }
-    };
-
-    // The relay carries many latency-sensitive small frames (VLESS headers,
-    // Vision blocks, TLS records); Nagle would delay them behind ACKs.
-    stream.set_nodelay(true).map_err(TransportError::Tcp)?;
-    Ok(stream)
-}
-
-/// Opens a protected Multipath TCP socket to `addr`.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-async fn connect_multipath_tcp_stream(
-    addr: SocketAddr,
-    socket_protector: &dyn SocketProtector,
-) -> io::Result<TcpStream> {
-    const IPPROTO_MPTCP: i32 = 262;
-    let socket = socket2::Socket::new(
-        socket2::Domain::for_address(addr),
-        socket2::Type::STREAM,
-        Some(socket2::Protocol::from(IPPROTO_MPTCP)),
-    )?;
-    socket.set_nonblocking(true)?;
-    let socket = TcpSocket::from_std_stream(std::net::TcpStream::from(socket));
-    socket_protector.protect(SocketHandle::from_tcp_socket(&socket))?;
-    let stream = socket.connect(addr).await?;
-    stream.set_nodelay(true)?;
-    Ok(stream)
-}
-
-pub(crate) fn canonicalize_socket_addr(addr: SocketAddr) -> SocketAddr {
-    let SocketAddr::V6(ipv6) = addr else {
-        return addr;
-    };
-    match ipv6.ip().to_ipv4_mapped() {
-        Some(ipv4) => SocketAddr::V4(SocketAddrV4::new(ipv4, ipv6.port())),
-        None => addr,
-    }
-}
-
 /// Protect a bound UDP socket before async registration or any network I/O.
 pub fn protect_std_udp_socket(
     socket: &StdUdpSocket,
@@ -706,7 +677,3 @@ pub fn protect_udp_socket(
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
-
-mod udp_mask;
-pub use udp_mask::MaskedUdpSocket;
-pub mod udp_noise;
