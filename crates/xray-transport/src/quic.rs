@@ -211,6 +211,40 @@ pub fn quinn_client_config(
     quic: &QuicConfig,
 ) -> Result<QuinnClientConfig, TransportError> {
     quic.validate()?;
+    let transport = quinn_transport_config(quic, None)?;
+    quinn_client_config_with_transport(rustls_config, transport)
+}
+
+/// [`quinn_client_config`] with QUIC DATAGRAM buffers, for MASQUE and other
+/// datagram users: receive buffer bytes, send buffer bytes, and the
+/// advertised maximum datagram frame size. Quinn's `TransportConfig` is not
+/// `Clone`, so the buffers are set while the transport is built, not
+/// tweaked onto a built client config.
+pub fn quinn_client_config_with_datagrams(
+    rustls_config: Arc<rustls::ClientConfig>,
+    quic: &QuicConfig,
+    datagram_buffers: (usize, usize, u16),
+) -> Result<QuinnClientConfig, TransportError> {
+    quic.validate()?;
+    let transport = quinn_transport_config(quic, Some(datagram_buffers))?;
+    quinn_client_config_with_transport(rustls_config, transport)
+}
+
+fn quinn_client_config_with_transport(
+    rustls_config: Arc<rustls::ClientConfig>,
+    transport: quinn::TransportConfig,
+) -> Result<QuinnClientConfig, TransportError> {
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(rustls_config)
+        .map_err(|error| TransportError::TlsConfig(error.to_string()))?;
+    let mut client_config = QuinnClientConfig::new(Arc::new(crypto));
+    client_config.transport_config(Arc::new(transport));
+    Ok(client_config)
+}
+
+fn quinn_transport_config(
+    quic: &QuicConfig,
+    datagrams: Option<(usize, usize, u16)>,
+) -> Result<quinn::TransportConfig, TransportError> {
     let mut transport = quinn::TransportConfig::default();
     transport.max_idle_timeout(Some(
         quinn::IdleTimeout::try_from(quic.max_idle_timeout)
@@ -247,11 +281,12 @@ pub fn quinn_client_config(
             ));
         }
     }
-    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(rustls_config)
-        .map_err(|error| TransportError::TlsConfig(error.to_string()))?;
-    let mut client_config = QuinnClientConfig::new(Arc::new(crypto));
-    client_config.transport_config(Arc::new(transport));
-    Ok(client_config)
+    if let Some((receive, send, frame_size)) = datagrams {
+        transport.datagram_receive_buffer_size(Some(receive));
+        transport.datagram_send_buffer_size(send);
+        transport.advertised_datagram_frame_size(Some(frame_size));
+    }
+    Ok(transport)
 }
 
 /// Open a QUIC connection to `addr` from a protected UDP socket.
