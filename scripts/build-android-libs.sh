@@ -119,21 +119,35 @@ export_android_toolchain_env() {
   export CARGO_TARGET_I686_LINUX_ANDROID_LINKER="$bin_dir/i686-linux-android${ANDROID_API_LEVEL}-clang"
   export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$bin_dir/x86_64-linux-android${ANDROID_API_LEVEL}-clang"
 
-  export CC_aarch64_linux_android="$CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"
-  export CC_armv7_linux_androideabi="$CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER"
-  export CC_i686_linux_android="$CARGO_TARGET_I686_LINUX_ANDROID_LINKER"
-  export CC_x86_64_linux_android="$CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER"
+  # Plain NDK clang (NOT the triple-prefixed *-clang wrappers): boring-sys
+  # passes -DCMAKE_C_COMPILER from CC_<target> AND the NDK toolchain file,
+  # which overrides the compiler with plain clang during configure #1, so
+  # the cache holds plain clang; boring-sys configures twice (ssl, then
+  # crypto), and the second configure saw the triple-prefixed -D values as
+  # "changed variables", wiped the cache and re-configured -- where the
+  # bundled benchmark's regex detection fails (run 48627580746, round 16).
+  # With plain clang here, the -D values equal the toolchain's values on
+  # every configure, so no re-configure can be triggered. The `cc` crate
+  # still targets Android: for plain clang it appends --target=<triple>
+  # itself (cc 1.13.0 lib.rs:3403-3430; it skips --target only for
+  # triple-prefixed compiler names). The rustc linker below stays
+  # triple-prefixed -- only CC/CXX move to plain clang.
+  export CC_aarch64_linux_android="$bin_dir/clang"
+  export CC_armv7_linux_androideabi="$bin_dir/clang"
+  export CC_i686_linux_android="$bin_dir/clang"
+  export CC_x86_64_linux_android="$bin_dir/clang"
 
   # BoringSSL (boring-sys, pulled in by quiche) is C++: its CMake build
   # derives the C++ compiler from the `cc` crate, which honours
   # CXX_<target> and otherwise falls back to host `c++` -- producing a
-  # host-arch libcrypto.a that the aarch64 link then rejects. The C
-  # compiler above was already covered (CC_<target>); the C++ compiler
-  # was not. (aarch64 run 48625009328, round 15.)
-  export CXX_aarch64_linux_android="$bin_dir/aarch64-linux-android${ANDROID_API_LEVEL}-clang++"
-  export CXX_armv7_linux_androideabi="$bin_dir/armv7a-linux-androideabi${ANDROID_API_LEVEL}-clang++"
-  export CXX_i686_linux_android="$bin_dir/i686-linux-android${ANDROID_API_LEVEL}-clang++"
-  export CXX_x86_64_linux_android="$bin_dir/x86_64-linux-android${ANDROID_API_LEVEL}-clang++"
+  # host-arch libcrypto.a that the aarch64 link then rejects. (aarch64
+  # run 48625009328, round 15.) Same plain-clang rule as CC above: the
+  # NDK toolchain file sets plain clang++, so CXX_<target> must agree
+  # with it or boring-sys's second configure fails (round 16).
+  export CXX_aarch64_linux_android="$bin_dir/clang++"
+  export CXX_armv7_linux_androideabi="$bin_dir/clang++"
+  export CXX_i686_linux_android="$bin_dir/clang++"
+  export CXX_x86_64_linux_android="$bin_dir/clang++"
 
   export AR_aarch64_linux_android="$llvm_ar"
   export AR_armv7_linux_androideabi="$llvm_ar"
