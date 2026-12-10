@@ -16,7 +16,7 @@ use xray_routing::{Network, Target};
 
 use super::client::{random_padding, Shared};
 use super::{HysteriaClient, HysteriaError};
-use crate::stream::QUIC_SEND_WINDOW_SAMPLE_BYTES;
+use crate::quic_carrier::QUIC_SEND_WINDOW_SAMPLE_BYTES;
 use crate::TransportStream;
 
 const RESPONSE_HEADER_LIMIT: usize = 1 + 8 + MAX_MESSAGE_LENGTH + 8 + MAX_PADDING_LENGTH;
