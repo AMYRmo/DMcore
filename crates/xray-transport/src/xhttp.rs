@@ -59,9 +59,10 @@
 
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::Future;
 
@@ -1120,6 +1121,13 @@ pub struct XhttpTransport {
     read_buffer: Vec<u8>,
     read_offset: usize,
     config: XhttpConfig,
+    /// The reusable connection this session opened, when it is H2/H3:
+    /// the first session on a connection carries it, and the dialer
+    /// releases it into the xmux pool so later flows open new streams
+    /// on the same connection instead of dialling fresh. `None` for H1
+    /// (one request per connection) and for streams opened off a pooled
+    /// connection (the pool already holds the connection).
+    shared: Option<Arc<XhttpSharedConnection>>,
 }
 
 impl XhttpTransport {
@@ -1136,6 +1144,13 @@ impl XhttpTransport {
                 None => generate_session_id(&config.session_id, &mut OsRng),
             }),
         }
+    }
+
+    /// The reusable connection this session opened, if it is H2/H3.
+    /// The dialer releases it into the xmux pool right after a fresh
+    /// dial, so later flows open new streams on it.
+    pub(crate) fn shared_connection(&self) -> Option<Arc<XhttpSharedConnection>> {
+        self.shared.as_ref().map(Arc::clone)
     }
 
     pub async fn connect(
@@ -1216,6 +1231,8 @@ impl XhttpTransport {
                     read_buffer: Vec::new(),
                     read_offset: 0,
                     config,
+                    // H1 is one request per connection: nothing reusable.
+                    shared: None,
                 })
             }
             XhttpMode::PacketUp | XhttpMode::StreamUp => {
@@ -1258,6 +1275,8 @@ impl XhttpTransport {
                     read_buffer: Vec::new(),
                     read_offset: 0,
                     config,
+                    // H1 is one request per connection: nothing reusable.
+                    shared: None,
                 })
             }
         }
@@ -1283,73 +1302,22 @@ impl XhttpTransport {
         tokio::spawn(async move {
             let _ = connection.await;
         });
-        let mut rng = OsRng;
-        let (downlink, uplink) = match config.mode {
-            XhttpMode::StreamOne => {
-                let composer = XhttpComposer {
-                    config: &config,
-                    host: &host,
-                    session_id: None,
-                    sequence: None,
-                };
-                let request = composer.compose_uplink(&mut rng, None);
-                let http_request = h2_request_tls(&request, &host, tls)?;
-                let (response, send_stream) = send_request
-                    .send_request(http_request, false)
-                    .map_err(|error| TransportError::Xhttp(error.to_string()))?;
-                let response = response
-                    .await
-                    .map_err(|error| TransportError::Xhttp(error.to_string()))?;
-                check_status(response.status())?;
-                (Some(response.into_body()), Some(send_stream))
-            }
-            XhttpMode::StreamUp | XhttpMode::PacketUp => {
-                let composer = XhttpComposer {
-                    config: &config,
-                    host: &host,
-                    session_id: session_id.as_deref(),
-                    sequence: None,
-                };
-                let downlink_request = composer.compose_downlink(&mut rng);
-                let http_request = h2_request_tls(&downlink_request, &host, tls)?;
-                let (response, _) = send_request
-                    .send_request(http_request, true)
-                    .map_err(|error| TransportError::Xhttp(error.to_string()))?;
-                let response = response
-                    .await
-                    .map_err(|error| TransportError::Xhttp(error.to_string()))?;
-                check_status(response.status())?;
-                let downlink = Some(response.into_body());
-                let uplink = if config.mode == XhttpMode::StreamUp {
-                    let composer = XhttpComposer {
-                        config: &config,
-                        host: &host,
-                        session_id: session_id.as_deref(),
-                        sequence: None,
-                    };
-                    let uplink_request = composer.compose_uplink(&mut rng, None);
-                    let http_request = h2_request_tls(&uplink_request, &host, tls)?;
-                    let (response, send_stream) = send_request
-                        .send_request(http_request, false)
-                        .map_err(|error| TransportError::Xhttp(error.to_string()))?;
-                    // The upload response is drained in the background.
-                    tokio::spawn(async move {
-                        if let Ok(response) = response.await {
-                            let mut body = response.into_body();
-                            while let Some(result) = body.data().await {
-                                if result.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                    });
-                    Some(send_stream)
-                } else {
-                    None
-                };
-                (downlink, uplink)
-            }
-        };
+        // The connection outlives this first stream: keep a clone of the
+        // request sender (plus the scheme and carrier dialer the session
+        // needs) so the xmux pool can open further streams on it.
+        let shared = Arc::new(XhttpSharedConnection {
+            kind: XhttpSharedKind::H2 {
+                send_request: send_request.clone(),
+                tls,
+            },
+            dialer: Some(Arc::clone(&dialer)),
+            config: config.clone(),
+            host: host.clone(),
+            created_at: Instant::now(),
+            uses: AtomicUsize::new(1),
+        });
+        let (downlink, uplink) =
+            open_h2_streams(&mut send_request, &config, &host, tls, session_id.clone()).await?;
         Ok(Self {
             session: XhttpSession::H2 {
                 send_request,
@@ -1365,6 +1333,7 @@ impl XhttpTransport {
             read_buffer: Vec::new(),
             read_offset: 0,
             config,
+            shared: Some(shared),
         })
     }
 
@@ -1403,63 +1372,22 @@ impl XhttpTransport {
         tokio::spawn(async move {
             let _ = driver.wait_idle().await;
         });
-        let mut rng = OsRng;
-        let (downlink, uplink, duplex) = match config.mode {
-            XhttpMode::StreamOne => {
-                // One full-duplex request: headers now, body as writes
-                // arrive, finished on shutdown. It must not be finished
-                // here, or no uplink could follow.
-                let composer = XhttpComposer {
-                    config: &config,
-                    host: &host,
-                    session_id: None,
-                    sequence: None,
-                };
-                let request = composer.compose_uplink(&mut rng, None);
-                let http_request = h2_request_tls(&request, &host, true)?;
-                let stream = send_request
-                    .send_request(http_request)
-                    .await
-                    .map_err(|error| TransportError::Xhttp(error.to_string()))?;
-                (None, None, Some(stream))
-            }
-            XhttpMode::StreamUp | XhttpMode::PacketUp => {
-                let composer = XhttpComposer {
-                    config: &config,
-                    host: &host,
-                    session_id: session_id.as_deref(),
-                    sequence: None,
-                };
-                let downlink_request = composer.compose_downlink(&mut rng);
-                let http_request = h2_request_tls(&downlink_request, &host, true)?;
-                let mut downlink = send_request
-                    .send_request(http_request)
-                    .await
-                    .map_err(|error| TransportError::Xhttp(error.to_string()))?;
-                downlink
-                    .finish()
-                    .await
-                    .map_err(|error| TransportError::Xhttp(error.to_string()))?;
-                let uplink = if config.mode == XhttpMode::StreamUp {
-                    let composer = XhttpComposer {
-                        config: &config,
-                        host: &host,
-                        session_id: session_id.as_deref(),
-                        sequence: None,
-                    };
-                    let uplink_request = composer.compose_uplink(&mut rng, None);
-                    let http_request = h2_request_tls(&uplink_request, &host, true)?;
-                    let stream = send_request
-                        .send_request(http_request)
-                        .await
-                        .map_err(|error| TransportError::Xhttp(error.to_string()))?;
-                    Some(stream)
-                } else {
-                    None
-                };
-                (Some(downlink), uplink, None)
-            }
-        };
+        // The connection outlives this first stream: keep a clone of the
+        // request sender so the xmux pool can open further streams on it.
+        // H3 opens its packet-up POSTs on the connection itself, so no
+        // carrier dialer is kept here.
+        let shared = Arc::new(XhttpSharedConnection {
+            kind: XhttpSharedKind::H3 {
+                send_request: send_request.clone(),
+            },
+            dialer: None,
+            config: config.clone(),
+            host: host.clone(),
+            created_at: Instant::now(),
+            uses: AtomicUsize::new(1),
+        });
+        let (downlink, uplink, duplex) =
+            open_h3_streams(&mut send_request, &config, &host, session_id.clone()).await?;
         Ok(Self {
             session: XhttpSession::H3 {
                 send_request,
@@ -1475,6 +1403,7 @@ impl XhttpTransport {
             read_buffer: Vec::new(),
             read_offset: 0,
             config,
+            shared: Some(shared),
         })
     }
 
@@ -1544,14 +1473,308 @@ fn h2_request_tls(
         .map_err(|error| TransportError::Xhttp(error.to_string()))
 }
 
-/// A bounded pool of XHTTP sessions shared by every cached selection of
-/// one outbound (the xmux scheduler). `maxConnections` and
+/// Open the downlink/uplink requests of one H2 logical stream on an
+/// already-handshaken connection. Shared by the first stream
+/// (`connect_h2`) and by streams opened off a pooled connection
+/// (`XhttpSharedConnection::open_new_stream`): each stream gets its own
+/// session id and its own request pair, on the same `send_request`.
+async fn open_h2_streams(
+    send_request: &mut h2::client::SendRequest<Bytes>,
+    config: &XhttpConfig,
+    host: &str,
+    tls: bool,
+    session_id: Option<String>,
+) -> Result<
+    (
+        Option<h2::RecvStream>,
+        Option<h2::SendStream<Bytes>>,
+    ),
+    TransportError,
+> {
+    let mut rng = OsRng;
+    match config.mode {
+        XhttpMode::StreamOne => {
+            let composer = XhttpComposer {
+                config,
+                host,
+                session_id: None,
+                sequence: None,
+            };
+            let request = composer.compose_uplink(&mut rng, None);
+            let http_request = h2_request_tls(&request, host, tls)?;
+            let (response, send_stream) = send_request
+                .send_request(http_request, false)
+                .map_err(|error| TransportError::Xhttp(error.to_string()))?;
+            let response = response
+                .await
+                .map_err(|error| TransportError::Xhttp(error.to_string()))?;
+            check_status(response.status())?;
+            Ok((Some(response.into_body()), Some(send_stream)))
+        }
+        XhttpMode::StreamUp | XhttpMode::PacketUp => {
+            let composer = XhttpComposer {
+                config,
+                host,
+                session_id: session_id.as_deref(),
+                sequence: None,
+            };
+            let downlink_request = composer.compose_downlink(&mut rng);
+            let http_request = h2_request_tls(&downlink_request, host, tls)?;
+            let (response, _) = send_request
+                .send_request(http_request, true)
+                .map_err(|error| TransportError::Xhttp(error.to_string()))?;
+            let response = response
+                .await
+                .map_err(|error| TransportError::Xhttp(error.to_string()))?;
+            check_status(response.status())?;
+            let downlink = Some(response.into_body());
+            let uplink = if config.mode == XhttpMode::StreamUp {
+                let composer = XhttpComposer {
+                    config,
+                    host,
+                    session_id: session_id.as_deref(),
+                    sequence: None,
+                };
+                let uplink_request = composer.compose_uplink(&mut rng, None);
+                let http_request = h2_request_tls(&uplink_request, host, tls)?;
+                let (response, send_stream) = send_request
+                    .send_request(http_request, false)
+                    .map_err(|error| TransportError::Xhttp(error.to_string()))?;
+                // The upload response is drained in the background.
+                tokio::spawn(async move {
+                    if let Ok(response) = response.await {
+                        let mut body = response.into_body();
+                        while let Some(result) = body.data().await {
+                            if result.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                });
+                Some(send_stream)
+            } else {
+                None
+            };
+            Ok((downlink, uplink))
+        }
+    }
+}
+
+/// Open the requests of one H3 logical stream on an already-handshaken
+/// QUIC connection: the H3 twin of [`open_h2_streams`].
+async fn open_h3_streams(
+    send_request: &mut h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    config: &XhttpConfig,
+    host: &str,
+    session_id: Option<String>,
+) -> Result<
+    (
+        Option<h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>>,
+        Option<h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>>,
+        Option<h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>>,
+    ),
+    TransportError,
+> {
+    let mut rng = OsRng;
+    match config.mode {
+        XhttpMode::StreamOne => {
+            // One full-duplex request: headers now, body as writes
+            // arrive, finished on shutdown. It must not be finished
+            // here, or no uplink could follow.
+            let composer = XhttpComposer {
+                config,
+                host,
+                session_id: None,
+                sequence: None,
+            };
+            let request = composer.compose_uplink(&mut rng, None);
+            let http_request = h2_request_tls(&request, host, true)?;
+            let stream = send_request
+                .send_request(http_request)
+                .await
+                .map_err(|error| TransportError::Xhttp(error.to_string()))?;
+            Ok((None, None, Some(stream)))
+        }
+        XhttpMode::StreamUp | XhttpMode::PacketUp => {
+            let composer = XhttpComposer {
+                config,
+                host,
+                session_id: session_id.as_deref(),
+                sequence: None,
+            };
+            let downlink_request = composer.compose_downlink(&mut rng);
+            let http_request = h2_request_tls(&downlink_request, host, true)?;
+            let mut downlink = send_request
+                .send_request(http_request)
+                .await
+                .map_err(|error| TransportError::Xhttp(error.to_string()))?;
+            downlink
+                .finish()
+                .await
+                .map_err(|error| TransportError::Xhttp(error.to_string()))?;
+            let uplink = if config.mode == XhttpMode::StreamUp {
+                let composer = XhttpComposer {
+                    config,
+                    host,
+                    session_id: session_id.as_deref(),
+                    sequence: None,
+                };
+                let uplink_request = composer.compose_uplink(&mut rng, None);
+                let http_request = h2_request_tls(&uplink_request, host, true)?;
+                let stream = send_request
+                    .send_request(http_request)
+                    .await
+                    .map_err(|error| TransportError::Xhttp(error.to_string()))?;
+                Some(stream)
+            } else {
+                None
+            };
+            Ok((Some(downlink), uplink, None))
+        }
+    }
+}
+
+/// The reusable half of an H2/H3 XHTTP session: the multiplexed
+/// connection itself, without any one logical stream on it. A pooled
+/// connection is what `XmuxPool` holds; opening a new stream on it
+/// clones the request sender (both h2 and h3 senders are cheap clones
+/// over the shared connection) and opens a fresh request pair, so
+/// concurrent flows multiplex instead of each dialling fresh.
+pub(crate) struct XhttpSharedConnection {
+    kind: XhttpSharedKind,
+    /// The carrier dialer, for H2 sessions (their packet-up path keeps
+    /// it on the session). H3 opens everything on the connection, so
+    /// its shared connection carries none.
+    dialer: Option<Arc<dyn XhttpCarrierDialer>>,
+    config: XhttpConfig,
+    host: String,
+    created_at: Instant,
+    /// Streams opened on this connection, including the first: the
+    /// `max_request_times` bound counts them all.
+    uses: AtomicUsize,
+}
+
+enum XhttpSharedKind {
+    H2 {
+        send_request: h2::client::SendRequest<Bytes>,
+        tls: bool,
+    },
+    H3 {
+        send_request: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    },
+}
+
+impl XhttpSharedConnection {
+    /// Whether another stream may still be opened on this connection
+    /// under the xmux counters: `max_request_times` (0 = unlimited)
+    /// bounds the streams opened, `max_reusable_secs` (0 = unlimited)
+    /// bounds the connection's age. A connection that fails either is
+    /// dropped, never handed out again.
+    fn is_reusable(&self) -> bool {
+        let max_requests = self.config.xmux.max_request_times;
+        if max_requests > 0
+            && self.uses.load(Ordering::Relaxed) as i64 >= max_requests
+        {
+            return false;
+        }
+        let max_secs = self.config.xmux.max_reusable_secs;
+        if max_secs > 0
+            && self.created_at.elapsed() > Duration::from_secs(max_secs as u64)
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Open one fresh logical stream on this connection. The stream is
+    /// a leaf: it carries no shared connection of its own, because the
+    /// pool already holds this one. A failure here means the connection
+    /// is dead, so the caller drops it from the pool and dials fresh.
+    pub(crate) async fn open_new_stream(&self) -> Result<XhttpTransport, TransportError> {
+        if !self.is_reusable() {
+            return Err(TransportError::Xhttp(
+                "pooled xhttp connection is past its xmux reuse limit".to_owned(),
+            ));
+        }
+        self.uses.fetch_add(1, Ordering::AcqRel);
+        let session_id = XhttpTransport::fresh_session_id(&self.config, None);
+        match &self.kind {
+            XhttpSharedKind::H2 { send_request, tls } => {
+                let mut send_request = send_request.clone();
+                let (downlink, uplink) = open_h2_streams(
+                    &mut send_request,
+                    &self.config,
+                    &self.host,
+                    *tls,
+                    session_id.clone(),
+                )
+                .await?;
+                Ok(XhttpTransport {
+                    session: XhttpSession::H2 {
+                        send_request,
+                        downlink,
+                        uplink,
+                        dialer: self
+                            .dialer
+                            .clone()
+                            .expect("an H2 shared connection always keeps its dialer"),
+                        config: self.config.clone(),
+                        host: self.host.clone(),
+                        session_id,
+                        sequence: 0,
+                        last_post: None,
+                    },
+                    read_buffer: Vec::new(),
+                    read_offset: 0,
+                    config: self.config.clone(),
+                    shared: None,
+                })
+            }
+            XhttpSharedKind::H3 { send_request } => {
+                let mut send_request = send_request.clone();
+                let (downlink, uplink, duplex) = open_h3_streams(
+                    &mut send_request,
+                    &self.config,
+                    &self.host,
+                    session_id.clone(),
+                )
+                .await?;
+                Ok(XhttpTransport {
+                    session: XhttpSession::H3 {
+                        send_request,
+                        downlink,
+                        uplink,
+                        duplex,
+                        config: self.config.clone(),
+                        host: self.host.clone(),
+                        session_id,
+                        sequence: 0,
+                        last_post: None,
+                    },
+                    read_buffer: Vec::new(),
+                    read_offset: 0,
+                    config: self.config.clone(),
+                    shared: None,
+                })
+            }
+        }
+    }
+}
+
+/// A bounded pool of XHTTP connections shared by every cached selection
+/// of one outbound (the xmux scheduler). `maxConnections` and
 /// `maxConcurrency` are mutually exclusive (enforced at config time);
 /// an explicit default settings block uses a three-client-slot pool.
+///
+/// The pool holds *connections*, not streams: `acquire` hands out a
+/// clone of a reusable connection and the caller opens a fresh stream
+/// on it, so several flows multiplex on one H2/H3 connection at once.
+/// A connection that fails its reuse counters is dropped on acquire;
+/// one whose new stream fails is dropped by the caller.
 pub struct XmuxPool {
     max_connections: i64,
     max_concurrency: i64,
-    sessions: Mutex<Vec<XhttpTransport>>,
+    connections: Mutex<Vec<Arc<XhttpSharedConnection>>>,
 }
 
 impl XmuxPool {
@@ -1559,16 +1782,17 @@ impl XmuxPool {
         Self {
             max_connections: config.max_connections,
             max_concurrency: config.max_concurrency,
-            sessions: Mutex::new(Vec::new()),
+            connections: Mutex::new(Vec::new()),
         }
     }
 
-    pub async fn acquire(&self) -> Option<XhttpTransport> {
-        let mut sessions = self.sessions.lock().await;
-        sessions.pop()
+    pub async fn acquire(&self) -> Option<Arc<XhttpSharedConnection>> {
+        let mut connections = self.connections.lock().await;
+        connections.retain(|connection| connection.is_reusable());
+        connections.first().map(Arc::clone)
     }
 
-    pub async fn release(&self, transport: XhttpTransport) {
+    pub async fn release(&self, connection: Arc<XhttpSharedConnection>) {
         let capacity = if self.max_connections > 0 {
             self.max_connections as usize
         } else if self.max_concurrency > 0 {
@@ -1576,10 +1800,20 @@ impl XmuxPool {
         } else {
             3
         };
-        let mut sessions = self.sessions.lock().await;
-        if sessions.len() < capacity {
-            sessions.push(transport);
+        let mut connections = self.connections.lock().await;
+        if connections.iter().any(|held| Arc::ptr_eq(held, &connection)) {
+            return;
         }
+        if connections.len() < capacity {
+            connections.push(connection);
+        }
+    }
+
+    /// Drop one connection from the pool, e.g. after a new stream on it
+    /// failed: the connection is dead and must not be handed out again.
+    pub async fn drop_connection(&self, connection: &Arc<XhttpSharedConnection>) {
+        let mut connections = self.connections.lock().await;
+        connections.retain(|held| !Arc::ptr_eq(held, connection));
     }
 }
 
