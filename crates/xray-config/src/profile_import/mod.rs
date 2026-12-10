@@ -175,6 +175,7 @@ impl Drop for SecretJson {
         wipe(&mut self.0);
     }
 }
+
 fn finish(
     format: ProfileFormat,
     name: String,
@@ -183,6 +184,7 @@ fn finish(
 ) -> Result<ImportedProfile, ImportError> {
     finish_masked(format, name, server_address, root, false)
 }
+
 /// `fm` carries a whole `streamSettings.finalmask`. The parser validates it as
 /// it validates canonical JSON; with `fm` supplied, a finalmask diagnostic the
 /// import cannot carry names `fm`.
@@ -223,6 +225,7 @@ fn finish_masked(
         config_json,
     })
 }
+
 /// Whether an imported profile may carry this parser diagnostic. Import
 /// refuses a profile with any other diagnostic.
 pub fn is_import_advisory(diagnostic: &crate::Diagnostic) -> bool {
@@ -230,6 +233,7 @@ pub fn is_import_advisory(diagnostic: &crate::Diagnostic) -> bool {
         || is_wireguard_dns_advisory(diagnostic)
         || is_httpupgrade_early_data_advisory(diagnostic)
 }
+
 /// The parser warns on a REALITY fingerprint that v26.10.21 servers refuse.
 /// That describes the server rather than the import: the profile is exactly
 /// what the link asked for, and older servers accept it.
@@ -240,6 +244,7 @@ fn is_reality_fingerprint_advisory(diagnostic: &crate::Diagnostic) -> bool {
             .as_deref()
             .is_some_and(|path| path.ends_with(".realitySettings.fingerprint"))
 }
+
 /// The parser warns when a split WireGuard tunnel routes none of its
 /// `remoteDNS` servers, so domains resolve outside it. wg-quick sends DNS
 /// outside such a tunnel too, and the profile is exactly what the file asked for.
@@ -250,6 +255,7 @@ fn is_wireguard_dns_advisory(diagnostic: &crate::Diagnostic) -> bool {
             .as_deref()
             .is_some_and(|path| path.ends_with(".settings.remoteDNS"))
 }
+
 /// The parser warns that an HTTPUpgrade path's `?ed=` early data waits for
 /// the 101 response. Xray-core accepts the path, the profile is exactly what
 /// the link asked for, and only the first payload's timing differs.
@@ -260,6 +266,7 @@ fn is_httpupgrade_early_data_advisory(diagnostic: &crate::Diagnostic) -> bool {
             .as_deref()
             .is_some_and(|path| path.ends_with(".httpupgradeSettings.path"))
 }
+
 /// Remnawave's `fm`: the percent-decoded JSON of a host's
 /// `streamSettings.finalmask`. It must be an object; its content is left to
 /// the parser.
@@ -270,6 +277,7 @@ fn final_mask(text: &str) -> Result<Value, ImportError> {
     }
     Ok(mask)
 }
+
 fn validate_name(name: &str) -> Result<(), ImportError> {
     if name.is_empty()
         || name.len() > 128
@@ -279,6 +287,7 @@ fn validate_name(name: &str) -> Result<(), ImportError> {
     }
     Ok(())
 }
+
 /// Explicit bidi embeddings, overrides and isolates reorder the text around
 /// them, so a name could display as a different profile in system VPN UI
 /// (CVE-2021-42574). Implicit marks (LRM, RLM, ALM) only set direction and
@@ -286,10 +295,12 @@ fn validate_name(name: &str) -> Result<(), ImportError> {
 fn is_bidi_override(c: char) -> bool {
     matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
+
 fn inbound() -> Value {
     // No sniffing rewrite: explicit WireGuard IP policy must remain IP policy.
     json!({"tag":"tun-in", "protocol":"tun", "settings":{}})
 }
+
 fn valid_host(host: &str) -> bool {
     if host.is_empty() || host.len() > 253 {
         return false;
@@ -310,6 +321,7 @@ fn valid_host(host: &str) -> bool {
                     .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
         })
 }
+
 fn usable_ip(ip: IpAddr) -> bool {
     !ip.is_unspecified()
         && !ip.is_multicast()
@@ -318,6 +330,7 @@ fn usable_ip(ip: IpAddr) -> bool {
             IpAddr::V6(ip) => !ip.is_unicast_link_local() && ip.to_ipv4_mapped().is_none(),
         }
 }
+
 fn dns_ips(values: &[String]) -> Result<Vec<String>, ImportError> {
     if values.is_empty() || values.len() > 8 {
         return Err(ImportError::Dns);
@@ -343,6 +356,7 @@ fn dns_ips(values: &[String]) -> Result<Vec<String>, ImportError> {
         })
         .collect()
 }
+
 fn port(value: &str) -> Result<u16, ImportError> {
     if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
         return Err(ImportError::Syntax);
@@ -353,6 +367,7 @@ fn port(value: &str) -> Result<u16, ImportError> {
     }
     Ok(number)
 }
+
 fn host_port(value: &str, default_port: Option<u16>) -> Result<(String, u16), ImportError> {
     let (host, suffix) = if let Some(rest) = value.strip_prefix('[') {
         let (host, suffix) = rest.split_once(']').ok_or(ImportError::Syntax)?;
