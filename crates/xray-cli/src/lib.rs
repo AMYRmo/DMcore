@@ -1,3 +1,21 @@
+//! `dmcore` command line: `run`, `config`, `version`.
+//!
+//! * `dmcore run -config <config.json> [--log-dir <dir>]` — load the
+//!   config, start the core, block until SIGINT/SIGTERM (unix) or Ctrl+C.
+//!   `--log-dir` enables file logging (`xray-access.log` /
+//!   `xray-error.log` in the given directory) via the core's
+//!   `RuntimeLogger`; without it the core logs to stderr only.
+//! * `dmcore config <check|contract|example>` — offline config tooling
+//!   (see `config.rs`; `check` validates geodata codes only, never the
+//!   200k domain cap).
+//! * `dmcore version` — prints the crate and core versions.
+//!
+//! TUN fd and runtime-profile tuning come from the environment, exactly as
+//! the old CLI read them (`XRAY_TUN_FD`, `XRAY_TUN_FD_PACKET_FORMAT`,
+//! `XRAY_TUN_FD_CLOSE_POLICY`, `XRAY_TUN_PROFILE`,
+//! `XRAY_TUN_COLLECT_TCP_TIMINGS`), so a supervisor can hand the core a
+//! borrowed tunnel fd without changing the config file.
+
 mod config;
 
 pub use config::ConfigCommand;
@@ -13,16 +31,24 @@ use std::{
 use thiserror::Error;
 use xray_config::{parse_xray_json_with_geodata_dirs, CoreConfig, Diagnostic};
 use xray_core_rs::{
-    Core, CoreError, TunFdClosePolicy, TunFdConfig, TunFdPacketFormat, TunFdRuntime,
-    TunRuntimeOptions, TunRuntimeProfile,
+    Core, CoreError, RuntimeLogConfig, RuntimeLogger, TunFdClosePolicy, TunFdConfig,
+    TunFdPacketFormat, TunFdRuntime, TunRuntimeOptions, TunRuntimeProfile,
 };
 
-const USAGE: &str = "usage: dmcore run -config <config.json>\n       dmcore config <check|contract|example> (see config --help)";
+const USAGE: &str = "usage: dmcore run -config <config.json> [--log-dir <dir>]
+       dmcore config <check|contract|example> (see config --help)
+       dmcore version";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliArgs {
-    Run { config_path: PathBuf },
-    Config { command: ConfigCommand },
+    Run {
+        config_path: PathBuf,
+        log_dir: Option<PathBuf>,
+    },
+    Config {
+        command: ConfigCommand,
+    },
+    Version,
 }
 
 #[derive(Debug, Error)]
@@ -44,6 +70,17 @@ pub enum CliError {
     Core(#[from] CoreError),
     #[error("TUN fd error: {source}")]
     TunFd { source: std::io::Error },
+    #[error("failed to set up file logging in `{path}`: {source}")]
+    LogSetup {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+}
+
+/// The crate version (`dmcore` CLI version; the core reports its own
+/// version alongside it in `version` output).
+pub fn version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
 }
 
 pub fn parse_cli_args<I, S>(args: I) -> Result<CliArgs, CliError>
@@ -53,27 +90,62 @@ where
 {
     let args = args.into_iter().map(Into::into).collect::<Vec<_>>();
 
+    if args.get(1).is_some_and(|command| command == "version") {
+        if args.len() == 2 {
+            return Ok(CliArgs::Version);
+        }
+        return Err(CliError::InvalidArguments(USAGE.to_owned()));
+    }
+
     if args.get(1).is_some_and(|command| command == "config") {
         return config::parse_args(&args[2..]).map(|command| CliArgs::Config { command });
     }
 
-    match args.as_slice() {
-        [_program, command, flag, config_path]
-            if command == "run" && (flag == "-config" || flag == "--config") =>
-        {
-            Ok(CliArgs::Run {
-                config_path: PathBuf::from(config_path),
-            })
-        }
-        [_program, command, flag] if command == "run" && is_config_flag(flag) => Err(
-            CliError::InvalidArguments(format!("missing config path\n{USAGE}")),
-        ),
-        _ => Err(CliError::InvalidArguments(USAGE.to_owned())),
+    if args.get(1).is_some_and(|command| command == "run") {
+        return parse_run_args(&args[2..]);
     }
+
+    Err(CliError::InvalidArguments(USAGE.to_owned()))
 }
 
-fn is_config_flag(flag: &str) -> bool {
-    flag == "-config" || flag == "--config"
+fn parse_run_args(args: &[String]) -> Result<CliArgs, CliError> {
+    let mut config_path = None;
+    let mut log_dir = None;
+    let mut flags = args.iter();
+    while let Some(flag) = flags.next() {
+        match flag.as_str() {
+            "-config" | "--config" if config_path.is_none() => {
+                let path = flags
+                    .next()
+                    .filter(|path| !path.is_empty() && !path.starts_with('-'))
+                    .ok_or_else(|| {
+                        CliError::InvalidArguments(format!("missing config path\n{USAGE}"))
+                    })?;
+                config_path = Some(PathBuf::from(path));
+            }
+            "--log-dir" if log_dir.is_none() => {
+                let dir = flags
+                    .next()
+                    .filter(|dir| !dir.is_empty() && !dir.starts_with('-'))
+                    .ok_or_else(|| {
+                        CliError::InvalidArguments(format!("missing log directory\n{USAGE}"))
+                    })?;
+                log_dir = Some(PathBuf::from(dir));
+            }
+            _ => {
+                return Err(CliError::InvalidArguments(USAGE.to_owned()));
+            }
+        }
+    }
+    let Some(config_path) = config_path else {
+        return Err(CliError::InvalidArguments(format!(
+            "missing config path\n{USAGE}"
+        )));
+    };
+    Ok(CliArgs::Run {
+        config_path,
+        log_dir,
+    })
 }
 
 pub fn load_config(path: &Path) -> Result<CoreConfig, CliError> {
@@ -337,7 +409,11 @@ fn darwin_max_files_per_proc() -> Option<u64> {
     (rc == 0 && value > 0).then_some(value as u64)
 }
 
-pub async fn run_with_shutdown<F>(config: CoreConfig, shutdown: F) -> Result<(), CliError>
+pub async fn run_with_shutdown<F>(
+    config: CoreConfig,
+    shutdown: F,
+    log_dir: Option<&Path>,
+) -> Result<(), CliError>
 where
     F: Future<Output = ()>,
 {
@@ -347,6 +423,15 @@ where
     let tun_fd_config = parse_tun_fd_env()?;
     let tun_runtime_options = parse_tun_runtime_options_env()?;
     let mut core = Core::with_tun_runtime_options(config, tun_runtime_options)?;
+    if let Some(dir) = log_dir {
+        let logger = RuntimeLogger::new(RuntimeLogConfig::directory(dir)).map_err(|source| {
+            CliError::LogSetup {
+                path: dir.to_path_buf(),
+                source,
+            }
+        })?;
+        core.set_runtime_logger(logger);
+    }
     core.start().await?;
     let mut tun_fd_runtime = None;
     if let Some(config) = tun_fd_config {
@@ -394,12 +479,19 @@ where
 {
     match parse_cli_args(args)? {
         CliArgs::Config { command } => config::run(command),
-        CliArgs::Run { config_path } => {
+        CliArgs::Version => {
+            println!("dmcore {} (core {})", version(), xray_core_rs::version());
+            Ok(())
+        }
+        CliArgs::Run {
+            config_path,
+            log_dir,
+        } => {
             let (config, diagnostics) = load_config_with_diagnostics(&config_path)?;
             if !diagnostics.is_empty() {
                 eprintln!("{}", format_config_warnings(&diagnostics));
             }
-            run_with_shutdown(config, shutdown).await
+            run_with_shutdown(config, shutdown, log_dir.as_deref()).await
         }
     }
 }
