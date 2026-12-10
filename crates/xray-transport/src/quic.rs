@@ -378,8 +378,13 @@ impl AsyncRead for QuicStream {
             return Poll::Ready(Ok(()));
         }
         let mut chunk = [0u8; 8192];
-        let mut read = Box::pin(self.recv.read(&mut chunk));
-        match read.as_mut().poll(cx) {
+        // Poll the read future in its own scope and drop it before
+        // copying out of `chunk`: the future borrows `chunk` mutably.
+        let read = {
+            let mut read = Box::pin(self.recv.read(&mut chunk));
+            read.as_mut().poll(cx)
+        };
+        match read {
             Poll::Ready(Ok(Some(n))) => {
                 output.put_slice(&chunk[..n]);
                 Poll::Ready(Ok(()))
