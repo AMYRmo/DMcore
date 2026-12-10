@@ -16,7 +16,8 @@ fn parses_run_dash_config() {
     assert_eq!(
         args,
         CliArgs::Run {
-            config_path: PathBuf::from("client.json")
+            config_path: PathBuf::from("client.json"),
+            log_dir: None,
         }
     );
 }
@@ -28,14 +29,43 @@ fn parses_run_double_dash_config() {
     assert_eq!(
         args,
         CliArgs::Run {
-            config_path: PathBuf::from("client.json")
+            config_path: PathBuf::from("client.json"),
+            log_dir: None,
         }
     );
 }
 
 #[test]
+fn parses_run_with_log_dir() {
+    let args = parse_cli_args([
+        "dmcore",
+        "run",
+        "-config",
+        "client.json",
+        "--log-dir",
+        "logs",
+    ])
+    .unwrap();
+
+    assert_eq!(
+        args,
+        CliArgs::Run {
+            config_path: PathBuf::from("client.json"),
+            log_dir: Some(PathBuf::from("logs")),
+        }
+    );
+}
+
+#[test]
+fn parses_version() {
+    let args = parse_cli_args(["dmcore", "version"]).unwrap();
+
+    assert_eq!(args, CliArgs::Version);
+}
+
+#[test]
 fn rejects_unknown_command() {
-    let error = parse_cli_args(["dmcore", "version"]).unwrap_err();
+    let error = parse_cli_args(["dmcore", "frobnicate"]).unwrap_err();
 
     assert!(matches!(
         error,
@@ -259,10 +289,14 @@ async fn run_with_shutdown_starts_and_stops_core() {
     let config = load_config(&config_path).unwrap();
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
 
-    let result = run_with_shutdown(config, async move {
-        shutdown_tx.send(()).unwrap();
-        shutdown_rx.await.unwrap();
-    })
+    let result = run_with_shutdown(
+        config,
+        async move {
+            shutdown_tx.send(()).unwrap();
+            shutdown_rx.await.unwrap();
+        },
+        None,
+    )
     .await;
 
     assert!(result.is_ok(), "{result:?}");
