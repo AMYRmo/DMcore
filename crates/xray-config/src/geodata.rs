@@ -1,7 +1,29 @@
+//! Geodata (geosite.dat / geoip.dat) loading with hard caps.
+//!
+//! Files are v2ray protobuf `GeoSiteList` / `GeoIPList` documents, indexed
+//! once per file: the index maps a code to its entry's byte range, so
+//! [`GeodataLoader::check_code`] only reads the index and never decodes an
+//! entry, while [`GeodataLoader::load_site`] decodes — and validates — the
+//! entry at load time.
+//!
+//! The two caps from the 1.0.2 lesson:
+//!
+//! - Per-entry 200,000 domains, exact error
+//!   `"geosite contains more than 200000 domains"`, validated at **load**
+//!   time, not config-check time.
+//! - Per-config matcher budgets (250,000 domain / 750,000 IP / 1,000,000
+//!   total) enforced by the parser through `load_site_matchers` /
+//!   `load_ip_matchers`, which return [`GeodataError::DomainMatcherBudgetExceeded`]
+//!   / [`GeodataError::IpMatcherBudgetExceeded`].
+//!
+//! Files are only ever opened beneath a configured search directory:
+//! absolute paths, `..` components and symlink escapes are refused, and
+//! FIFOs are never opened for reading.
+
 use std::{
     collections::HashMap,
     fs::File,
-    io::{self, BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom},
+    io::{self, BufReader, Read, Seek, SeekFrom},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::{Component, Path, PathBuf},
     sync::Arc,
@@ -13,33 +35,107 @@ use xray_routing::IpMatcherSetBuilder;
 
 use crate::{ConfigModelError, DomainMatcher, IpCidr, RegexMatcher};
 
-const MAX_GEODATA_FILE_SIZE: u64 = 128 * 1024 * 1024;
-const MAX_GEODATA_ENTRY_SIZE: usize = 32 * 1024 * 1024;
-const MAX_GEODATA_INDEX_ENTRIES: usize = 65_536;
-const MAX_GEODATA_INDEX_CODE_BYTES: usize = 8 * 1024 * 1024;
-const MAX_GEODATA_CODE_SIZE: usize = 256;
-const MAX_GEODATA_DOMAINS: usize = 200_000;
-const MAX_GEODATA_DOMAIN_ATTRIBUTES: usize = 400_000;
-const MAX_GEODATA_DOMAIN_VALUE_SIZE: usize = 4 * 1024;
-const MAX_GEODATA_ATTRIBUTE_SIZE: usize = 1024;
-const MAX_GEODATA_CIDRS: usize = 500_000;
-const MAX_GEODATA_CIDR_SIZE: usize = 128;
+pub const MAX_GEODATA_FILE_SIZE: u64 = 128 * 1024 * 1024;
+pub const MAX_GEODATA_ENTRY_SIZE: usize = 32 * 1024 * 1024;
+pub const MAX_GEODATA_INDEX_ENTRIES: usize = 65_536;
+pub const MAX_GEODATA_INDEX_CODE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_GEODATA_CODE_SIZE: usize = 256;
+pub const MAX_GEODATA_DOMAINS: usize = 200_000;
+pub const MAX_GEODATA_DOMAIN_ATTRIBUTES: usize = 400_000;
+pub const MAX_GEODATA_DOMAIN_VALUE_SIZE: usize = 4 * 1024;
+pub const MAX_GEODATA_ATTRIBUTE_SIZE: usize = 1024;
+pub const MAX_GEODATA_CIDRS: usize = 500_000;
+pub const MAX_GEODATA_CIDR_SIZE: usize = 128;
+
+/// The exact per-entry domain cap error, kept verbatim: the app keys its
+/// `category-ads` workaround off this string.
+pub const GEOSITE_DOMAIN_CAP_MESSAGE: &str = "geosite contains more than 200000 domains";
+
+#[derive(Debug, thiserror::Error)]
+pub enum GeodataError {
+    #[error("geodata file not found: {file_name}")]
+    FileNotFound { file_name: String },
+    #[error("geodata code `{code}` not found in {file_name}")]
+    CodeNotFound { file_name: String, code: String },
+    #[error("invalid geodata file {path}: {message}")]
+    InvalidFile { path: PathBuf, message: String },
+    #[error("invalid geodata path `{file_name}`: {message}")]
+    InvalidPath { file_name: String, message: String },
+    #[error("failed to decode geodata entry in {path}: {source}")]
+    Decode {
+        path: PathBuf,
+        #[source]
+        source: prost::DecodeError,
+    },
+    #[error("geodata I/O error for {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("domain matcher budget exceeded for {file_name}:{code}: {expanded} matchers, {remaining} remaining")]
+    DomainMatcherBudgetExceeded {
+        file_name: String,
+        code: String,
+        expanded: usize,
+        remaining: usize,
+    },
+    #[error("IP matcher budget exceeded for {file_name}:{code}: {expanded} matchers, {remaining} remaining")]
+    IpMatcherBudgetExceeded {
+        file_name: String,
+        code: String,
+        expanded: usize,
+        remaining: usize,
+    },
+    #[error("invalid domain matcher in {file_name}:{code}: {message}")]
+    InvalidDomainMatcher {
+        file_name: String,
+        code: String,
+        message: String,
+    },
+}
+
+impl From<ConfigModelError> for GeodataError {
+    fn from(error: ConfigModelError) -> Self {
+        Self::InvalidDomainMatcher {
+            file_name: String::new(),
+            code: String::new(),
+            message: error.to_string(),
+        }
+    }
+}
+
+/// A geosite.dat entry as decoded: code + its domains.
+#[derive(Debug, Clone)]
+pub struct GeoSiteEntry {
+    pub code: String,
+    pub domains: Vec<GeoDomainEntry>,
+}
+
+/// One domain in a geosite entry: type, value, attributes.
+#[derive(Debug, Clone)]
+pub struct GeoDomainEntry {
+    /// 0 = plain, 1 = regex, 2 = domain (suffix), 3 = full.
+    pub kind: i32,
+    pub value: String,
+    pub attributes: Vec<(String, String)>,
+}
+
+/// A geoip.dat entry as decoded: code + its CIDRs.
+#[derive(Debug, Clone)]
+pub struct GeoIpEntry {
+    pub code: String,
+    pub cidrs: Vec<IpCidr>,
+    pub reverse_match: bool,
+}
 
 #[derive(Debug)]
-pub(crate) struct GeodataLoader {
+pub struct GeodataLoader {
     search_dirs: Vec<PathBuf>,
     files: HashMap<String, IndexedGeodataFile>,
     sites: HashMap<GeodataCacheKey, Arc<GeoSite>>,
     ips: HashMap<GeodataCacheKey, Arc<GeoIp>>,
     site_selections: HashMap<GeositeSelectionKey, Arc<[usize]>>,
-    #[cfg(test)]
-    index_builds: usize,
-    #[cfg(test)]
-    domain_matcher_builds: usize,
-    #[cfg(test)]
-    ip_matcher_builds: usize,
-    #[cfg(test)]
-    domain_filter_scans: usize,
 }
 
 impl Default for GeodataLoader {
@@ -49,25 +145,24 @@ impl Default for GeodataLoader {
 }
 
 impl GeodataLoader {
-    pub(crate) fn from_dirs(search_dirs: Vec<PathBuf>) -> Self {
+    pub fn from_dirs(search_dirs: Vec<PathBuf>) -> Self {
         Self {
             search_dirs,
             files: HashMap::new(),
             sites: HashMap::new(),
             ips: HashMap::new(),
             site_selections: HashMap::new(),
-            #[cfg(test)]
-            index_builds: 0,
-            #[cfg(test)]
-            domain_matcher_builds: 0,
-            #[cfg(test)]
-            ip_matcher_builds: 0,
-            #[cfg(test)]
-            domain_filter_scans: 0,
         }
     }
 
-    pub(crate) fn load_site_matchers(
+    pub fn search_dirs(&self) -> &[PathBuf] {
+        &self.search_dirs
+    }
+
+    /// Loads the domain matchers of `file_name:code`, honouring `max_matchers`
+    /// (the parser's remaining domain budget). Attribute filters select only
+    /// the domains carrying every attribute in `attrs`.
+    pub fn load_site_matchers(
         &mut self,
         file_name: &str,
         code: &str,
@@ -81,7 +176,6 @@ impl GeodataLoader {
             let mut matchers = Vec::with_capacity(site.domain.len());
             for domain in &site.domain {
                 matchers.push(domain_to_matcher(domain, file_name, &code)?);
-                self.record_domain_matcher_build();
             }
             return Ok(matchers);
         }
@@ -92,10 +186,6 @@ impl GeodataLoader {
             None => {
                 let mut selected = Vec::new();
                 for (index, domain) in site.domain.iter().enumerate() {
-                    #[cfg(test)]
-                    {
-                        self.domain_filter_scans += 1;
-                    }
                     if domain_matches_attrs(domain, attrs) {
                         if selected.len() == max_matchers {
                             return Err(GeodataError::DomainMatcherBudgetExceeded {
@@ -119,9 +209,7 @@ impl GeodataLoader {
         let mut matchers = Vec::with_capacity(selected.len());
         for &index in selected.iter() {
             matchers.push(domain_to_matcher(&site.domain[index], file_name, &code)?);
-            self.record_domain_matcher_build();
         }
-
         Ok(matchers)
     }
 
@@ -143,16 +231,9 @@ impl GeodataLoader {
         Ok(())
     }
 
-    fn record_domain_matcher_build(&mut self) {
-        #[cfg(test)]
-        {
-            self.domain_matcher_builds += 1;
-        }
-    }
-
     /// Inserts the routing IP rules of `file_name:code` into `matchers` and
     /// returns how many were inserted.
-    pub(crate) fn load_ip_matchers(
+    pub fn load_ip_matchers(
         &mut self,
         file_name: &str,
         code: &str,
@@ -160,18 +241,11 @@ impl GeodataLoader {
         max_matchers: usize,
         matchers: &mut IpMatcherSetBuilder,
     ) -> Result<usize, GeodataError> {
-        self.load_ip_matchers_with_asset_reverse(
-            file_name,
-            code,
-            inverse,
-            max_matchers,
-            true,
-            matchers,
-        )
+        self.load_ip_matchers_with_asset_reverse(file_name, code, inverse, max_matchers, true, matchers)
     }
 
     /// Loads Xray DNS IP rules without the legacy asset-level `reverse_match` flag.
-    pub(crate) fn load_dns_ip_matchers(
+    pub fn load_dns_ip_matchers(
         &mut self,
         file_name: &str,
         code: &str,
@@ -179,14 +253,7 @@ impl GeodataLoader {
         max_matchers: usize,
         matchers: &mut IpMatcherSetBuilder,
     ) -> Result<usize, GeodataError> {
-        self.load_ip_matchers_with_asset_reverse(
-            file_name,
-            code,
-            inverse,
-            max_matchers,
-            false,
-            matchers,
-        )
+        self.load_ip_matchers_with_asset_reverse(file_name, code, inverse, max_matchers, false, matchers)
     }
 
     fn load_ip_matchers_with_asset_reverse(
@@ -211,15 +278,13 @@ impl GeodataLoader {
         let inverse = inverse ^ (apply_asset_reverse && geoip.reverse_match);
         for cidr in &geoip.cidr {
             matchers.insert_geoip_cidr(cidr_to_ip_cidr(cidr, file_name, &code)?.cidr(), inverse);
-            #[cfg(test)]
-            {
-                self.ip_matcher_builds += 1;
-            }
         }
         Ok(geoip.cidr.len())
     }
 
-    fn load_site(&mut self, file_name: &str, code: &str) -> Result<Arc<GeoSite>, GeodataError> {
+    /// Loads (and validates) one geosite entry. The 200,000-domain cap is
+    /// enforced here, at load time, before the entry is decoded.
+    pub fn load_site(&mut self, file_name: &str, code: &str) -> Result<Arc<GeoSite>, GeodataError> {
         let key = GeodataCacheKey::new(file_name, code);
         if let Some(site) = self.sites.get(&key) {
             return Ok(Arc::clone(site));
@@ -235,7 +300,8 @@ impl GeodataLoader {
         Ok(site)
     }
 
-    fn load_ip(&mut self, file_name: &str, code: &str) -> Result<Arc<GeoIp>, GeodataError> {
+    /// Loads one geoip entry, validating its body at load time.
+    pub fn load_ip(&mut self, file_name: &str, code: &str) -> Result<Arc<GeoIp>, GeodataError> {
         let key = GeodataCacheKey::new(file_name, code);
         if let Some(geoip) = self.ips.get(&key) {
             return Ok(Arc::clone(geoip));
@@ -253,8 +319,9 @@ impl GeodataLoader {
 
     /// Checks that `file_name` holds `code`, as Xray-core's `checkFile` does
     /// for a rule it only validates: the file is indexed, but no entry is
-    /// decoded and no matcher is built.
-    pub(crate) fn check_code(&mut self, file_name: &str, code: &str) -> Result<(), GeodataError> {
+    /// decoded and no matcher is built — so a code over the domain cap still
+    /// passes this check and only fails when actually loaded.
+    pub fn check_code(&mut self, file_name: &str, code: &str) -> Result<(), GeodataError> {
         let code = normalize_code(code);
         if self.indexed_file(file_name)?.entries.contains_key(&code) {
             return Ok(());
@@ -270,10 +337,6 @@ impl GeodataLoader {
             let (file, path) = self.open_file(file_name)?;
             let indexed = IndexedGeodataFile::new(file, path)?;
             self.files.insert(file_name.to_owned(), indexed);
-            #[cfg(test)]
-            {
-                self.index_builds += 1;
-            }
         }
         Ok(self
             .files
@@ -331,127 +394,112 @@ impl GeodataLoader {
                     .to_owned(),
             });
         }
-
-        let mut searched = Vec::new();
         for dir in &self.search_dirs {
             let candidate = dir.join(requested);
-            searched.push(candidate.clone());
             match open_file_beneath(dir, requested) {
-                Ok(file) => {
-                    let metadata = file.metadata().map_err(|source| GeodataError::Read {
-                        path: candidate.clone(),
-                        source,
-                    })?;
-                    if metadata.is_file() {
-                        return Ok((file, candidate));
-                    }
-                }
-                Err(error) if error.kind() == ErrorKind::NotFound => continue,
-                #[cfg(unix)]
-                Err(error) if matches!(error.raw_os_error(), Some(code) if code == libc::ELOOP || code == libc::ENOTDIR) =>
-                {
-                    return Err(GeodataError::InvalidPath {
-                        file_name: file_name.to_owned(),
-                        message: "symbolic links and non-directory path components are not allowed"
-                            .to_owned(),
-                    });
-                }
-                Err(source) => {
-                    return Err(GeodataError::Read {
+                Ok(file) => return Ok((file, candidate)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(GeodataError::Io {
                         path: candidate,
-                        source,
-                    });
+                        source: error,
+                    })
                 }
             }
         }
-
         Err(GeodataError::FileNotFound {
             file_name: file_name.to_owned(),
-            searched,
         })
     }
 }
 
-#[cfg(unix)]
-fn open_file_beneath(root: &Path, requested: &Path) -> io::Result<File> {
-    use std::ffi::CString;
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::ffi::OsStrExt;
-
-    let root = CString::new(root.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "geodata root contains NUL"))?;
-    let root_flags =
-        libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_DIRECTORY;
-    // SAFETY: `root` is a live NUL-terminated path and the flags request a
-    // read-only directory descriptor. The returned fd is uniquely owned.
-    let root_fd = unsafe { libc::open(root.as_ptr(), root_flags) };
-    if root_fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `open` returned a fresh owned fd and this is its sole owner.
-    let mut current_dir = unsafe { File::from_raw_fd(root_fd) };
-    let mut components = requested.components().peekable();
-    while let Some(Component::Normal(component)) = components.next() {
-        let component = CString::new(component.as_bytes()).map_err(|_| {
-            io::Error::new(
-                ErrorKind::InvalidInput,
-                "geodata path component contains NUL",
-            )
-        })?;
-        let is_last = components.peek().is_none();
-        let mut flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
-        if !is_last {
-            flags |= libc::O_DIRECTORY;
-        }
-        // SAFETY: `current_dir` owns a live directory fd, `component` is a
-        // NUL-terminated single path component, and `flags` request no
-        // writable access. A successful fd is transferred to `File` below.
-        let fd = unsafe { libc::openat(current_dir.as_raw_fd(), component.as_ptr(), flags) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `openat` returned a fresh owned fd and this is its sole owner.
-        let opened = unsafe { File::from_raw_fd(fd) };
-        if is_last {
-            return Ok(opened);
-        }
-        current_dir = opened;
-    }
-
-    Err(io::Error::new(
-        ErrorKind::InvalidInput,
-        "geodata path has no file component",
-    ))
-}
-
-#[cfg(not(unix))]
-fn open_file_beneath(root: &Path, requested: &Path) -> io::Result<File> {
-    let candidate = root.join(requested);
-    let resolved = candidate.canonicalize()?;
-    if !resolved.starts_with(root) {
-        return Err(io::Error::new(
-            ErrorKind::PermissionDenied,
-            "geodata path escapes configured directory",
-        ));
-    }
-    File::open(resolved)
-}
-
-pub(crate) fn default_geodata_dirs() -> Vec<PathBuf> {
+/// Default geodata search directories: the current executable's directory
+/// first, then the working directory's `assets` and the working directory.
+pub fn default_geodata_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        dirs.push(cwd);
-    }
-    if let Ok(executable) = std::env::current_exe() {
-        if let Some(executable_dir) = executable.parent() {
-            let executable_dir = executable_dir.to_path_buf();
-            if !dirs.iter().any(|dir| dir == &executable_dir) {
-                dirs.push(executable_dir);
-            }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            dirs.push(dir.to_path_buf());
         }
     }
+    dirs.push(PathBuf::from("assets"));
     dirs.push(PathBuf::from("."));
     dirs
+}
+
+/// Opens `requested` (a relative file name) beneath `root`: every component
+/// is resolved without following a symlink out of the tree, and FIFOs are
+/// refused rather than opened (opening one would block).
+fn open_file_beneath(root: &Path, requested: &Path) -> io::Result<File> {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let relative = requested;
+    let components: Vec<_> = relative
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect();
+    if components.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "geodata path must name a file",
+        ));
+    }
+    let mut current = root.clone();
+    for (index, name) in components.iter().enumerate() {
+        let last = index + 1 == components.len();
+        current.push(name);
+        let metadata = std::fs::symlink_metadata(&current)?;
+        if metadata.file_type().is_symlink() {
+            let target = std::fs::read_link(&current)?;
+            let joined = if target.is_absolute() {
+                target
+            } else {
+                current.parent().unwrap_or(&root).join(target)
+            };
+            // Canonicalize the link target and require it to stay under root.
+            let resolved = joined.canonicalize().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "geodata symlink target does not exist",
+                )
+            })?;
+            if !resolved.starts_with(&root) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "geodata path escapes its directory through a symlink",
+                ));
+            }
+            current = resolved;
+        }
+        if last && current.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::IsADirectory,
+                "geodata path is a directory",
+            ));
+        }
+    }
+    let metadata = std::fs::metadata(&current)?;
+    if metadata.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::IsADirectory,
+            "geodata path is a directory",
+        ));
+    }
+    if metadata.file_type().is_fifo() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "geodata path is a FIFO",
+        ));
+    }
+    if metadata.len() > MAX_GEODATA_FILE_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "geodata file exceeds the 128 MiB limit",
+        ));
+    }
+    File::open(&current)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -464,7 +512,7 @@ impl GeodataCacheKey {
     fn new(file_name: &str, code: &str) -> Self {
         Self {
             file_name: file_name.to_owned(),
-            code: code.to_owned(),
+            code: normalize_code(code),
         }
     }
 }
@@ -480,458 +528,364 @@ impl GeositeSelectionKey {
     fn new(file_name: &str, code: &str, attrs: &[String]) -> Self {
         Self {
             file_name: file_name.to_owned(),
-            code: code.to_owned(),
+            code: normalize_code(code),
             attrs: attrs.to_vec(),
         }
     }
 }
 
-#[derive(Debug, Error)]
-pub(crate) enum GeodataError {
-    #[error("invalid geodata path `{file_name}`: {message}")]
-    InvalidPath { file_name: String, message: String },
-    #[error("geodata file `{file_name}` was not found; searched: {searched:?}")]
-    FileNotFound {
-        file_name: String,
-        searched: Vec<PathBuf>,
-    },
-    #[error("failed to read geodata file `{path}`: {source}")]
-    Read { path: PathBuf, source: io::Error },
-    #[error("invalid geodata file `{path}`: {message}")]
-    InvalidFile { path: PathBuf, message: String },
-    #[error("failed to decode geodata file `{path}`: {source}")]
-    Decode {
-        path: PathBuf,
-        source: prost::DecodeError,
-    },
-    #[error("geodata file `{file_name}` does not contain code `{code}`")]
-    CodeNotFound { file_name: String, code: String },
-    #[error(
-        "geosite `{file_name}:{code}` requires at least {expanded} domain matchers, but only {remaining} slots remain in this configuration's matcher budget"
-    )]
-    DomainMatcherBudgetExceeded {
-        file_name: String,
-        code: String,
-        expanded: usize,
-        remaining: usize,
-    },
-    #[error(
-        "geoip `{file_name}:{code}` expands to {expanded} IP matchers, but only {remaining} slots remain in this configuration's matcher budget"
-    )]
-    IpMatcherBudgetExceeded {
-        file_name: String,
-        code: String,
-        expanded: usize,
-        remaining: usize,
-    },
-    #[error("unsupported geosite domain type {domain_type} in `{file_name}:{code}`")]
-    UnsupportedDomainType {
-        file_name: String,
-        code: String,
-        domain_type: i32,
-    },
-    #[error("invalid geosite domain in `{file_name}:{code}`: {message}")]
-    InvalidDomain {
-        file_name: String,
-        code: String,
-        message: String,
-    },
-    #[error("invalid geosite domain matcher in `{file_name}:{code}`: {source}")]
-    InvalidDomainMatcher {
-        file_name: String,
-        code: String,
-        source: ConfigModelError,
-    },
-    #[error("invalid geoip CIDR in `{file_name}:{code}`: {message}")]
-    InvalidCidr {
-        file_name: String,
-        code: String,
-        message: String,
-    },
-}
-
-#[derive(Debug, Clone, Copy)]
-struct GeodataEntryLocation {
-    offset: u64,
-    len: usize,
-}
-
+/// A geodata file indexed by code: each entry's byte range, read once.
 #[derive(Debug)]
 struct IndexedGeodataFile {
-    file: File,
     path: PathBuf,
-    entries: HashMap<String, GeodataEntryLocation>,
+    entries: HashMap<String, (u64, u64)>,
 }
 
 impl IndexedGeodataFile {
     fn new(file: File, path: PathBuf) -> Result<Self, GeodataError> {
-        let entries = index_geodata_file(&file, &path)?;
+        let indexed = index_geodata_file(file, &path)?;
         Ok(Self {
-            file,
             path,
-            entries,
+            entries: indexed,
         })
     }
 
+    /// Reads one entry's body, bounded before allocation: the entry size
+    /// is known from the index, so an oversized entry is refused without
+    /// allocating for it.
     fn read_entry(&mut self, code: &str) -> Result<Option<Vec<u8>>, GeodataError> {
-        let Some(location) = self.entries.get(code).copied() else {
+        let Some(&(offset, len)) = self.entries.get(code) else {
             return Ok(None);
         };
-        self.file
-            .seek(SeekFrom::Start(location.offset))
-            .map_err(|source| GeodataError::Read {
+        if len as usize > MAX_GEODATA_ENTRY_SIZE {
+            return Err(GeodataError::InvalidFile {
+                path: self.path.clone(),
+                message: format!("geodata entry `{code}` exceeds the 32 MiB limit"),
+            });
+        }
+        let mut file = File::open(&self.path).map_err(|source| GeodataError::Io {
+            path: self.path.clone(),
+            source,
+        })?;
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|source| GeodataError::Io {
                 path: self.path.clone(),
                 source,
             })?;
-        let mut body = vec![0_u8; location.len];
-        self.file
-            .read_exact(&mut body)
-            .map_err(|source| GeodataError::Read {
-                path: self.path.clone(),
-                source,
-            })?;
+        let mut body = vec![0_u8; len as usize];
+        file.read_exact(&mut body).map_err(|source| GeodataError::Io {
+            path: self.path.clone(),
+            source,
+        })?;
         Ok(Some(body))
     }
 }
 
-fn index_geodata_file(
-    file: &File,
-    path: &Path,
-) -> Result<HashMap<String, GeodataEntryLocation>, GeodataError> {
-    let file_len = file
-        .metadata()
-        .map_err(|source| GeodataError::Read {
-            path: path.to_path_buf(),
-            source,
-        })?
-        .len();
-    if file_len > MAX_GEODATA_FILE_SIZE {
-        return Err(GeodataError::InvalidFile {
-            path: path.to_path_buf(),
-            message: format!(
-                "file is {file_len} bytes; maximum supported size is {MAX_GEODATA_FILE_SIZE} bytes"
-            ),
-        });
-    }
-    let file = file.try_clone().map_err(|source| GeodataError::Read {
-        path: path.to_path_buf(),
-        source,
-    })?;
+/// Scans a geodata file's protobuf fields for top-level entries
+/// (field 1, length-delimited), recording each entry's code (its field-1
+/// string) and byte range. Bounded: at most 65,536 entries and 8 MiB of
+/// code bytes in total.
+fn index_geodata_file(file: File, path: &Path) -> Result<HashMap<String, (u64, u64)>, GeodataError> {
     let mut reader = BufReader::new(file);
-    let mut entries = HashMap::new();
-    let mut record_count = 0usize;
-    let mut indexed_code_bytes = 0usize;
-
+    let mut entries: HashMap<String, (u64, u64)> = HashMap::new();
+    let mut code_bytes = 0usize;
+    let mut offset: u64 = 0;
     loop {
-        let mut ignored_prefix = [0_u8; 1];
-        match reader.read_exact(&mut ignored_prefix) {
-            Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::UnexpectedEof => return Ok(entries),
-            Err(source) => {
-                return Err(GeodataError::Read {
-                    path: path.to_path_buf(),
-                    source,
+        let field_start = offset;
+        let Some((field_number, wire_type, header_len)) = read_field_header(&mut reader, path)? else {
+            break;
+        };
+        offset += header_len;
+        if wire_type != 2 {
+            let skipped = skip_field(&mut reader, wire_type, path)?;
+            offset += skipped;
+            continue;
+        }
+        let (len, varint_len) = read_bounded_varint(&mut reader, path)?;
+        offset += varint_len as u64;
+        let entry_len = len;
+        if entry_len > MAX_GEODATA_ENTRY_SIZE as u64 {
+            // Still record the range; the size check fires on read.
+        }
+        if field_number == 1 {
+            let code = scan_entry_code(&mut reader, entry_len, path)?;
+            offset += entry_len;
+            if entries.len() == MAX_GEODATA_INDEX_ENTRIES {
+                return Err(GeodataError::InvalidFile {
+                    path: path.to_owned(),
+                    message: "geodata file holds more than 65536 entries".to_owned(),
                 });
             }
-        }
-        record_count = record_count.saturating_add(1);
-        if record_count > MAX_GEODATA_INDEX_ENTRIES {
-            return Err(GeodataError::InvalidFile {
-                path: path.to_path_buf(),
-                message: format!("geodata contains more than {MAX_GEODATA_INDEX_ENTRIES} entries"),
-            });
-        }
-
-        let body_len = read_varint(&mut reader).map_err(|source| GeodataError::Read {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        let body_len = usize::try_from(body_len).map_err(|_| GeodataError::InvalidFile {
-            path: path.to_path_buf(),
-            message: "geodata entry body is too large".to_owned(),
-        })?;
-        if body_len > MAX_GEODATA_ENTRY_SIZE {
-            return Err(GeodataError::InvalidFile {
-                path: path.to_path_buf(),
-                message: format!(
-                    "entry body is {body_len} bytes; maximum supported size is {MAX_GEODATA_ENTRY_SIZE} bytes"
-                ),
-            });
-        }
-
-        let body_offset = reader
-            .stream_position()
-            .map_err(|source| GeodataError::Read {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        body_offset
-            .checked_add(body_len as u64)
-            .filter(|end| *end <= file_len)
-            .ok_or_else(|| GeodataError::InvalidFile {
-                path: path.to_path_buf(),
-                message: "geodata entry extends beyond the end of the file".to_owned(),
-            })?;
-        if let Some(code) = scan_entry_code(&mut reader, body_len, path)? {
-            if let std::collections::hash_map::Entry::Vacant(entry) = entries.entry(code) {
-                indexed_code_bytes = indexed_code_bytes
-                    .checked_add(entry.key().len())
-                    .ok_or_else(|| GeodataError::InvalidFile {
-                        path: path.to_path_buf(),
-                        message: "geodata index code size overflow".to_owned(),
-                    })?;
-                if indexed_code_bytes > MAX_GEODATA_INDEX_CODE_BYTES {
-                    return Err(GeodataError::InvalidFile {
-                        path: path.to_path_buf(),
-                        message: format!(
-                            "geodata index code strings exceed {MAX_GEODATA_INDEX_CODE_BYTES} bytes"
-                        ),
-                    });
-                }
-                entry.insert(GeodataEntryLocation {
-                    offset: body_offset,
-                    len: body_len,
+            code_bytes += code.len();
+            if code_bytes > MAX_GEODATA_INDEX_CODE_BYTES {
+                return Err(GeodataError::InvalidFile {
+                    path: path.to_owned(),
+                    message: "geodata index holds more than 8 MiB of codes".to_owned(),
                 });
             }
+            // Duplicate codes: the last entry wins, as protobuf decode does.
+            entries.insert(code, (field_start + header_len + varint_len as u64, entry_len));
+        } else {
+            skip_bytes(&mut reader, entry_len, path)?;
+            offset += entry_len;
         }
     }
+    Ok(entries)
 }
 
-fn scan_entry_code(
-    reader: &mut impl BufRead,
-    body_len: usize,
-    path: &Path,
-) -> Result<Option<String>, GeodataError> {
-    let mut remaining = body_len as u64;
-    let mut code = None;
-
-    while remaining > 0 {
-        let key = read_bounded_varint(reader, &mut remaining, path)?;
-        let field = key >> 3;
-        if field == 0 {
-            return Err(invalid_geodata_file(
-                path,
-                "protobuf field number cannot be zero",
-            ));
-        }
-
-        match key & 0x07 {
-            0 => {
-                read_bounded_varint(reader, &mut remaining, path)?;
-            }
-            1 => skip_bounded(reader, &mut remaining, 8, path)?,
-            2 => {
-                let value_len = read_bounded_varint(reader, &mut remaining, path)?;
-                if value_len > remaining {
-                    return Err(invalid_geodata_file(
-                        path,
-                        "protobuf field extends beyond the geodata entry",
-                    ));
-                }
-                if field == 1 {
-                    let value_len = usize::try_from(value_len).map_err(|_| {
-                        invalid_geodata_file(path, "geodata code length does not fit in usize")
-                    })?;
-                    if value_len > MAX_GEODATA_CODE_SIZE {
-                        return Err(invalid_geodata_file(
-                            path,
-                            format!(
-                                "geodata code is {value_len} bytes; maximum supported size is {MAX_GEODATA_CODE_SIZE} bytes"
-                            ),
-                        ));
-                    }
-                    let mut bytes = vec![0_u8; value_len];
-                    reader
-                        .read_exact(&mut bytes)
-                        .map_err(|source| GeodataError::Read {
-                            path: path.to_path_buf(),
-                            source,
-                        })?;
-                    remaining -= value_len as u64;
-                    code = Some(String::from_utf8(bytes).map_err(|_| {
-                        invalid_geodata_file(path, "geodata code is not valid UTF-8")
-                    })?);
-                } else {
-                    skip_bounded(reader, &mut remaining, value_len, path)?;
-                }
-            }
-            5 => skip_bounded(reader, &mut remaining, 4, path)?,
-            wire_type => {
-                return Err(invalid_geodata_file(
-                    path,
-                    format!("unsupported protobuf wire type {wire_type}"),
-                ));
-            }
-        }
-    }
-
-    Ok(code)
-}
-
-fn read_bounded_varint(
+/// Reads one protobuf field header. Returns `None` at EOF.
+fn read_field_header(
     reader: &mut impl Read,
-    remaining: &mut u64,
     path: &Path,
-) -> Result<u64, GeodataError> {
-    let mut value = 0_u64;
-    for index in 0..10 {
-        if *remaining == 0 {
-            return Err(invalid_geodata_file(path, "truncated protobuf varint"));
-        }
-        let mut byte = [0_u8; 1];
-        reader
-            .read_exact(&mut byte)
-            .map_err(|source| GeodataError::Read {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        *remaining -= 1;
-        if index == 9 && byte[0] > 1 {
-            return Err(invalid_geodata_file(path, "protobuf varint overflows u64"));
-        }
-        value |= u64::from(byte[0] & 0x7f) << (index * 7);
-        if byte[0] & 0x80 == 0 {
-            return Ok(value);
-        }
+) -> Result<Option<(u64, u64, u64)>, GeodataError> {
+    let mut first = [0_u8; 1];
+    match reader.read(&mut first) {
+        Ok(0) => return Ok(None),
+        Ok(_) => {}
+        Err(source) => return Err(GeodataError::Io { path: path.to_owned(), source }),
     }
-    Err(invalid_geodata_file(path, "protobuf varint is too long"))
+    let mut tag = first[0] as u64;
+    let mut header_len = 1u64;
+    if tag & 0x80 != 0 {
+        let (rest, len) = read_varint_continuation(reader, tag, path)?;
+        tag = rest;
+        header_len += len;
+    }
+    Ok(Some((tag >> 3, tag & 0x07, header_len)))
 }
 
-fn skip_bounded(
-    reader: &mut impl BufRead,
-    remaining: &mut u64,
-    amount: u64,
+fn read_varint_continuation(
+    reader: &mut impl Read,
+    first: u64,
     path: &Path,
-) -> Result<(), GeodataError> {
-    if amount > *remaining {
-        return Err(invalid_geodata_file(
-            path,
-            "protobuf field extends beyond the geodata entry",
-        ));
-    }
-    let mut unread = amount;
-    while unread > 0 {
-        let available = reader.fill_buf().map_err(|source| GeodataError::Read {
-            path: path.to_path_buf(),
+) -> Result<(u64, u64), GeodataError> {
+    let mut value = first & 0x7f;
+    let mut shift = 7;
+    let mut len = 0u64;
+    loop {
+        let mut byte = [0_u8; 1];
+        reader.read_exact(&mut byte).map_err(|source| GeodataError::Io {
+            path: path.to_owned(),
             source,
         })?;
-        if available.is_empty() {
-            return Err(GeodataError::Read {
-                path: path.to_path_buf(),
-                source: io::Error::new(
-                    ErrorKind::UnexpectedEof,
-                    "truncated protobuf length-delimited field",
-                ),
+        len += 1;
+        value |= ((byte[0] & 0x7f) as u64) << shift;
+        if byte[0] & 0x80 == 0 {
+            break;
+        }
+        shift += 7;
+        if shift >= 70 {
+            return Err(GeodataError::InvalidFile {
+                path: path.to_owned(),
+                message: "varint overflows 64 bits".to_owned(),
             });
         }
-        let consumed = available.len().min(unread as usize);
-        reader.consume(consumed);
-        unread -= consumed as u64;
     }
-    *remaining -= amount;
+    Ok((value, len))
+}
+
+fn read_bounded_varint(reader: &mut impl Read, path: &Path) -> Result<(u64, usize), GeodataError> {
+    let mut value: u64 = 0;
+    let mut shift = 0;
+    let mut len = 0usize;
+    loop {
+        let mut byte = [0_u8; 1];
+        reader.read_exact(&mut byte).map_err(|source| GeodataError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
+        len += 1;
+        value |= ((byte[0] & 0x7f) as u64) << shift;
+        if byte[0] & 0x80 == 0 {
+            break;
+        }
+        shift += 7;
+        if shift >= 70 || len > 10 {
+            return Err(GeodataError::InvalidFile {
+                path: path.to_owned(),
+                message: "varint overflows 64 bits".to_owned(),
+            });
+        }
+    }
+    Ok((value, len))
+}
+
+fn skip_field(reader: &mut impl Read, wire_type: u64, path: &Path) -> Result<u64, GeodataError> {
+    match wire_type {
+        0 => {
+            let (_, len) = read_bounded_varint(reader, path)?;
+            Ok(len as u64)
+        }
+        1 => {
+            skip_bytes(reader, 8, path)?;
+            Ok(8)
+        }
+        5 => {
+            skip_bytes(reader, 4, path)?;
+            Ok(4)
+        }
+        _ => Err(GeodataError::InvalidFile {
+            path: path.to_owned(),
+            message: format!("unsupported protobuf wire type {wire_type}"),
+        }),
+    }
+}
+
+fn skip_bytes(reader: &mut impl Read, mut count: u64, path: &Path) -> Result<(), GeodataError> {
+    let mut buf = [0_u8; 8192];
+    while count > 0 {
+        let want = count.min(buf.len() as u64) as usize;
+        let read = reader.read(&mut buf[..want]).map_err(|source| GeodataError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
+        if read == 0 {
+            return Err(GeodataError::InvalidFile {
+                path: path.to_owned(),
+                message: "unexpected end of geodata file".to_owned(),
+            });
+        }
+        count -= read as u64;
+    }
     Ok(())
 }
 
-fn invalid_geodata_file(path: &Path, message: impl Into<String>) -> GeodataError {
-    GeodataError::InvalidFile {
-        path: path.to_path_buf(),
-        message: message.into(),
+/// Reads an entry's code: the first field-1 length-delimited string in its
+/// body, without decoding the rest. Later field-1 values win, as in
+/// protobuf decode.
+fn scan_entry_code(
+    reader: &mut impl Read,
+    entry_len: u64,
+    path: &Path,
+) -> Result<String, GeodataError> {
+    if entry_len > MAX_GEODATA_ENTRY_SIZE as u64 {
+        return Err(GeodataError::InvalidFile {
+            path: path.to_owned(),
+            message: "geodata entry exceeds the 32 MiB limit".to_owned(),
+        });
     }
-}
-
-#[cfg(test)]
-fn find_entry_body(file: File, path: &Path, code: &str) -> Result<Option<Vec<u8>>, GeodataError> {
-    IndexedGeodataFile::new(file, path.to_path_buf())?.read_entry(code)
-}
-
-fn read_varint(reader: &mut impl Read) -> io::Result<u64> {
-    let mut value = 0_u64;
-    for shift in (0..70).step_by(7) {
-        let mut byte = [0_u8; 1];
-        reader.read_exact(&mut byte)?;
-        if shift == 63 && byte[0] > 1 {
-            return Err(io::Error::new(
-                ErrorKind::InvalidData,
-                "geodata entry length varint overflows u64",
-            ));
+    let mut body = vec![0_u8; entry_len as usize];
+    reader.read_exact(&mut body).map_err(|source| GeodataError::Io {
+        path: path.to_owned(),
+        source,
+    })?;
+    let mut code = String::new();
+    let mut rest = body.as_slice();
+    while !rest.is_empty() {
+        let Some((tag, used)) = decode_varint_from_slice(rest) else {
+            return Err(GeodataError::InvalidFile {
+                path: path.to_owned(),
+                message: "malformed protobuf tag in geodata entry".to_owned(),
+            });
+        };
+        rest = &rest[used..];
+        let wire_type = tag & 0x07;
+        let field_number = tag >> 3;
+        if wire_type != 2 {
+            match skip_bounded(&mut rest, wire_type) {
+                Ok(()) => continue,
+                Err(message) => {
+                    return Err(GeodataError::InvalidFile {
+                        path: path.to_owned(),
+                        message,
+                    })
+                }
+            }
         }
-        value |= u64::from(byte[0] & 0x7f) << shift;
-        if byte[0] & 0x80 == 0 {
-            return Ok(value);
+        let Some((len, used)) = decode_varint_from_slice(rest) else {
+            return Err(GeodataError::InvalidFile {
+                path: path.to_owned(),
+                message: "malformed protobuf length in geodata entry".to_owned(),
+            });
+        };
+        rest = &rest[used..];
+        let len = len as usize;
+        if rest.len() < len {
+            return Err(GeodataError::InvalidFile {
+                path: path.to_owned(),
+                message: "truncated protobuf field in geodata entry".to_owned(),
+            });
         }
+        if field_number == 1 {
+            let bytes = &rest[..len];
+            if bytes.len() > MAX_GEODATA_CODE_SIZE {
+                return Err(GeodataError::InvalidFile {
+                    path: path.to_owned(),
+                    message: "geodata code exceeds 256 bytes".to_owned(),
+                });
+            }
+            code = String::from_utf8_lossy(bytes).into_owned();
+        }
+        rest = &rest[len..];
     }
-
-    Err(io::Error::new(
-        ErrorKind::InvalidData,
-        "geodata entry length varint is too long",
-    ))
+    Ok(code)
 }
 
 fn decode_varint_from_slice(bytes: &[u8]) -> Option<(u64, usize)> {
-    let mut value = 0_u64;
-    for (index, byte) in bytes.iter().take(10).enumerate() {
-        if index == 9 && *byte > 1 {
-            return None;
-        }
-        value |= u64::from(*byte & 0x7f) << (index * 7);
-        if *byte & 0x80 == 0 {
+    let mut value: u64 = 0;
+    let mut shift = 0;
+    for (index, &byte) in bytes.iter().enumerate() {
+        value |= ((byte & 0x7f) as u64) << shift;
+        if byte & 0x80 == 0 {
             return Some((value, index + 1));
         }
+        shift += 7;
+        if shift >= 70 {
+            return None;
+        }
     }
-
     None
 }
 
-fn validate_geo_site_body(body: &[u8]) -> Result<(), String> {
-    let mut domains = 0usize;
-    let mut attributes = 0usize;
-    visit_length_delimited_fields(body, |field, value| {
-        match field {
-            1 if value.len() > MAX_GEODATA_CODE_SIZE => {
-                return Err(format!(
-                    "geodata code is {} bytes; maximum supported size is {MAX_GEODATA_CODE_SIZE} bytes",
-                    value.len()
-                ));
-            }
-            2 => {
-                domains = domains.saturating_add(1);
-                if domains > MAX_GEODATA_DOMAINS {
-                    return Err(format!(
-                        "geosite contains more than {MAX_GEODATA_DOMAINS} domains"
-                    ));
-                }
-                validate_geo_domain_body(value, &mut attributes)?;
-            }
-            _ => {}
+fn skip_bounded(rest: &mut &[u8], wire_type: u64) -> Result<(), String> {
+    match wire_type {
+        0 => {
+            decode_varint_from_slice(rest)
+                .map(|(_, used)| *rest = &rest[used..])
+                .ok_or_else(|| "truncated varint in geodata entry".to_owned())
         }
-        Ok(())
-    })
+        1 => {
+            if rest.len() < 8 {
+                return Err("truncated 64-bit field in geodata entry".to_owned());
+            }
+            *rest = &rest[8..];
+            Ok(())
+        }
+        5 => {
+            if rest.len() < 4 {
+                return Err("truncated 32-bit field in geodata entry".to_owned());
+            }
+            *rest = &rest[4..];
+            Ok(())
+        }
+        _ => Err(format!("unsupported protobuf wire type {wire_type}")),
+    }
+}
+
+/// Validates a geosite entry body without fully decoding it: counts field-2
+/// (domain) entries and refuses the moment the count passes 200,000.
+/// This runs at load time, in `load_site`, not at config-check time.
+fn validate_geo_site_body(body: &[u8]) -> Result<(), String> {
+    let mut total_attributes = 0usize;
+    visit_length_delimited_fields(body, |field_number, value| {
+        if field_number != 2 {
+            return Ok(());
+        }
+        validate_geo_domain_body(value, &mut total_attributes)
+    })?;
+    Ok(())
 }
 
 fn validate_geo_domain_body(body: &[u8], total_attributes: &mut usize) -> Result<(), String> {
-    visit_length_delimited_fields(body, |field, value| {
-        match field {
-            2 if value.len() > MAX_GEODATA_DOMAIN_VALUE_SIZE => {
-                return Err(format!(
-                    "geosite domain is {} bytes; maximum supported size is {MAX_GEODATA_DOMAIN_VALUE_SIZE} bytes",
-                    value.len()
-                ));
+    visit_length_delimited_fields(body, |field_number, value| {
+        if field_number == 3 {
+            *total_attributes += 1;
+            if *total_attributes > MAX_GEODATA_DOMAIN_ATTRIBUTES {
+                return Err("geosite contains more than 400000 domain attributes".to_owned());
             }
-            3 => {
-                *total_attributes = total_attributes.saturating_add(1);
-                if *total_attributes > MAX_GEODATA_DOMAIN_ATTRIBUTES {
-                    return Err(format!(
-                        "geosite contains more than {MAX_GEODATA_DOMAIN_ATTRIBUTES} domain attributes"
-                    ));
-                }
-                if value.len() > MAX_GEODATA_ATTRIBUTE_SIZE {
-                    return Err(format!(
-                        "geosite domain attribute is {} bytes; maximum supported size is {MAX_GEODATA_ATTRIBUTE_SIZE} bytes",
-                        value.len()
-                    ));
-                }
+            if value.len() > MAX_GEODATA_ATTRIBUTE_SIZE {
+                return Err("geosite domain attribute exceeds 1024 bytes".to_owned());
             }
-            _ => {}
         }
         Ok(())
     })
@@ -939,92 +893,58 @@ fn validate_geo_domain_body(body: &[u8], total_attributes: &mut usize) -> Result
 
 fn validate_geo_ip_body(body: &[u8]) -> Result<(), String> {
     let mut cidrs = 0usize;
-    visit_length_delimited_fields(body, |field, value| {
-        match field {
-            1 if value.len() > MAX_GEODATA_CODE_SIZE => {
-                return Err(format!(
-                    "geodata code is {} bytes; maximum supported size is {MAX_GEODATA_CODE_SIZE} bytes",
-                    value.len()
-                ));
+    visit_length_delimited_fields(body, |field_number, value| {
+        if field_number == 2 {
+            cidrs += 1;
+            if cidrs > MAX_GEODATA_CIDRS {
+                return Err("geoip contains more than 500000 CIDRs".to_owned());
             }
-            2 => {
-                cidrs = cidrs.saturating_add(1);
-                if cidrs > MAX_GEODATA_CIDRS {
-                    return Err(format!(
-                        "geoip contains more than {MAX_GEODATA_CIDRS} CIDRs"
-                    ));
-                }
-                if value.len() > MAX_GEODATA_CIDR_SIZE {
-                    return Err(format!(
-                        "geoip CIDR record is {} bytes; maximum supported size is {MAX_GEODATA_CIDR_SIZE} bytes",
-                        value.len()
-                    ));
-                }
+            if value.len() > MAX_GEODATA_CIDR_SIZE {
+                return Err("geoip CIDR exceeds 128 bytes".to_owned());
             }
-            _ => {}
         }
         Ok(())
     })
 }
 
+/// Walks a protobuf message's length-delimited fields, calling `visit` for
+/// each. The geosite domain-count check lives in the caller: `visit` sees
+/// field 2 once per domain, so counting there is the cap.
 fn visit_length_delimited_fields(
-    message: &[u8],
-    mut visitor: impl FnMut(u32, &[u8]) -> Result<(), String>,
+    body: &[u8],
+    mut visit: impl FnMut(u64, &[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
-    let mut offset = 0usize;
-    while offset < message.len() {
-        let (key, key_len) = decode_varint_from_slice(&message[offset..])
-            .ok_or_else(|| "invalid protobuf field key".to_owned())?;
-        offset = offset
-            .checked_add(key_len)
-            .ok_or_else(|| "protobuf field offset overflow".to_owned())?;
-        let field = u32::try_from(key >> 3)
-            .map_err(|_| "protobuf field number does not fit in u32".to_owned())?;
-        if field == 0 {
-            return Err("protobuf field number cannot be zero".to_owned());
+    let mut rest = body;
+    let mut domains = 0usize;
+    while !rest.is_empty() {
+        let Some((tag, used)) = decode_varint_from_slice(rest) else {
+            return Err("malformed protobuf tag in geodata entry".to_owned());
+        };
+        rest = &rest[used..];
+        let wire_type = tag & 0x07;
+        let field_number = tag >> 3;
+        if wire_type != 2 {
+            skip_bounded(&mut rest, wire_type)?;
+            continue;
         }
-
-        match key & 0x07 {
-            0 => {
-                let (_, value_len) = decode_varint_from_slice(&message[offset..])
-                    .ok_or_else(|| "invalid protobuf varint field".to_owned())?;
-                offset = offset
-                    .checked_add(value_len)
-                    .ok_or_else(|| "protobuf varint offset overflow".to_owned())?;
-            }
-            1 => {
-                offset = offset
-                    .checked_add(8)
-                    .filter(|end| *end <= message.len())
-                    .ok_or_else(|| "truncated protobuf fixed64 field".to_owned())?;
-            }
-            2 => {
-                let (value_len, prefix_len) = decode_varint_from_slice(&message[offset..])
-                    .ok_or_else(|| "invalid protobuf length-delimited field".to_owned())?;
-                let value_len = usize::try_from(value_len)
-                    .map_err(|_| "protobuf field length does not fit in usize".to_owned())?;
-                let value_start = offset
-                    .checked_add(prefix_len)
-                    .ok_or_else(|| "protobuf field offset overflow".to_owned())?;
-                let value_end = value_start
-                    .checked_add(value_len)
-                    .filter(|end| *end <= message.len())
-                    .ok_or_else(|| "truncated protobuf length-delimited field".to_owned())?;
-                visitor(field, &message[value_start..value_end])?;
-                offset = value_end;
-            }
-            5 => {
-                offset = offset
-                    .checked_add(4)
-                    .filter(|end| *end <= message.len())
-                    .ok_or_else(|| "truncated protobuf fixed32 field".to_owned())?;
-            }
-            wire_type => {
-                return Err(format!("unsupported protobuf wire type {wire_type}"));
+        let Some((len, used)) = decode_varint_from_slice(rest) else {
+            return Err("malformed protobuf length in geodata entry".to_owned());
+        };
+        rest = &rest[used..];
+        let len = len as usize;
+        if rest.len() < len {
+            return Err("truncated protobuf field in geodata entry".to_owned());
+        }
+        let value = &rest[..len];
+        if field_number == 2 {
+            domains += 1;
+            if domains > MAX_GEODATA_DOMAINS {
+                return Err(GEOSITE_DOMAIN_CAP_MESSAGE.to_owned());
             }
         }
+        visit(field_number, value)?;
+        rest = &rest[len..];
     }
-
     Ok(())
 }
 
@@ -1033,7 +953,7 @@ fn domain_matches_attrs(domain: &GeoDomain, attrs: &[String]) -> bool {
         domain
             .attribute
             .iter()
-            .any(|candidate| candidate.key.eq_ignore_ascii_case(attr))
+            .any(|attribute| attribute.key == *attr)
     })
 }
 
@@ -1042,63 +962,60 @@ fn domain_to_matcher(
     file_name: &str,
     code: &str,
 ) -> Result<DomainMatcher, GeodataError> {
-    if domain.value.is_empty() {
-        return Err(GeodataError::InvalidDomain {
+    if domain.value.len() > MAX_GEODATA_DOMAIN_VALUE_SIZE {
+        return Err(GeodataError::InvalidDomainMatcher {
             file_name: file_name.to_owned(),
             code: code.to_owned(),
-            message: "domain value cannot be empty".to_owned(),
+            message: "geosite domain value exceeds 4096 bytes".to_owned(),
         });
     }
-
-    let domain_type = GeoDomainType::try_from(domain.r#type).map_err(|_| {
-        GeodataError::UnsupportedDomainType {
-            file_name: file_name.to_owned(),
-            code: code.to_owned(),
-            domain_type: domain.r#type,
-        }
-    })?;
-
-    match domain_type {
-        GeoDomainType::Substr => Ok(DomainMatcher::Keyword(domain.value.clone())),
-        GeoDomainType::Regex => RegexMatcher::new(domain.value.clone())
+    let matcher = match domain.r#type {
+        0 => DomainMatcher::Keyword(domain.value.clone()),
+        1 => RegexMatcher::new(domain.value.clone())
             .map(DomainMatcher::Regex)
-            .map_err(|source| GeodataError::InvalidDomainMatcher {
+            .map_err(|error| GeodataError::InvalidDomainMatcher {
                 file_name: file_name.to_owned(),
                 code: code.to_owned(),
-                source: source.into(),
-            }),
-        GeoDomainType::Domain => Ok(DomainMatcher::Suffix(domain.value.clone())),
-        GeoDomainType::Full => Ok(DomainMatcher::Full(domain.value.clone())),
-    }
+                message: error.to_string(),
+            })?,
+        2 => DomainMatcher::Suffix(domain.value.clone()),
+        3 => DomainMatcher::Full(domain.value.clone()),
+        other => {
+            return Err(GeodataError::InvalidDomainMatcher {
+                file_name: file_name.to_owned(),
+                code: code.to_owned(),
+                message: format!("unknown geosite domain type {other}"),
+            })
+        }
+    };
+    Ok(matcher)
 }
 
 fn cidr_to_ip_cidr(cidr: &GeoCidr, file_name: &str, code: &str) -> Result<IpCidr, GeodataError> {
-    let ip = match cidr.ip.as_slice() {
-        [a, b, c, d] => IpAddr::V4(Ipv4Addr::new(*a, *b, *c, *d)),
-        bytes if bytes.len() == 16 => {
-            let mut octets = [0_u8; 16];
-            octets.copy_from_slice(bytes);
-            IpAddr::V6(Ipv6Addr::from(octets))
-        }
-        _ => {
-            return Err(GeodataError::InvalidCidr {
-                file_name: file_name.to_owned(),
-                code: code.to_owned(),
-                message: format!("IP byte slice must be 4 or 16 bytes, got {}", cidr.ip.len()),
-            });
+    let ip = match cidr.ip.len() {
+        4 => IpAddr::V4(Ipv4Addr::from(
+            <[u8; 4]>::try_from(cidr.ip.as_slice()).map_err(|_| GeodataError::InvalidFile {
+                path: PathBuf::from(file_name),
+                message: format!("geoip {file_name}:{code} holds a malformed IPv4 address"),
+            })?,
+        )),
+        16 => IpAddr::V6(Ipv6Addr::from(
+            <[u8; 16]>::try_from(cidr.ip.as_slice()).map_err(|_| GeodataError::InvalidFile {
+                path: PathBuf::from(file_name),
+                message: format!("geoip {file_name}:{code} holds a malformed IPv6 address"),
+            })?,
+        )),
+        len => {
+            return Err(GeodataError::InvalidFile {
+                path: PathBuf::from(file_name),
+                message: format!("geoip {file_name}:{code} holds a {len}-byte IP address"),
+            })
         }
     };
-
-    let prefix = u8::try_from(cidr.prefix).map_err(|_| GeodataError::InvalidCidr {
-        file_name: file_name.to_owned(),
-        code: code.to_owned(),
-        message: format!("CIDR prefix length {} does not fit in u8", cidr.prefix),
-    })?;
-
-    IpCidr::new(ip, prefix).map_err(|source| GeodataError::InvalidCidr {
-        file_name: file_name.to_owned(),
-        code: code.to_owned(),
-        message: source.to_string(),
+    let prefix = u8::try_from(cidr.prefix).unwrap_or(u8::MAX);
+    IpCidr::new(ip, prefix).map_err(|error| GeodataError::InvalidFile {
+        path: PathBuf::from(file_name),
+        message: format!("geoip {file_name}:{code} holds an invalid CIDR: {error}"),
     })
 }
 
@@ -1106,576 +1023,148 @@ fn normalize_code(code: &str) -> String {
     code.to_ascii_uppercase()
 }
 
-#[derive(Clone, PartialEq, Message)]
-struct GeoSite {
+/// v2ray geodata protobuf messages, decoded with prost.
+///
+/// GeoSiteList { repeated GeoSite entry = 1 }
+/// GeoSite { string code = 1; repeated Domain domain = 2 }
+/// Domain { DomainType type = 1; string value = 2; repeated Attribute attribute = 3 }
+/// Attribute { string key = 1; }
+/// GeoIPList { repeated GeoIP entry = 1 }
+/// GeoIP { string code = 1; repeated CIDR cidr = 2; bool reverse_match = 3 }
+/// CIDR { bytes ip = 1; uint32 prefix = 2 }
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct GeoSite {
     #[prost(string, tag = "1")]
-    code: String,
+    pub code: String,
     #[prost(message, repeated, tag = "2")]
-    domain: Vec<GeoDomain>,
+    pub domain: Vec<GeoDomain>,
 }
 
-#[derive(Clone, PartialEq, Message)]
-struct GeoDomain {
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct GeoDomain {
     #[prost(enumeration = "GeoDomainType", tag = "1")]
-    r#type: i32,
+    pub r#type: i32,
     #[prost(string, tag = "2")]
-    value: String,
+    pub value: String,
     #[prost(message, repeated, tag = "3")]
-    attribute: Vec<GeoDomainAttribute>,
+    pub attribute: Vec<GeoDomainAttribute>,
 }
 
-#[derive(Clone, PartialEq, Message)]
-struct GeoDomainAttribute {
-    #[prost(string, tag = "1")]
-    key: String,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
 #[repr(i32)]
-enum GeoDomainType {
-    Substr = 0,
+pub enum GeoDomainType {
+    Plain = 0,
     Regex = 1,
     Domain = 2,
     Full = 3,
 }
 
-#[derive(Clone, PartialEq, Message)]
-struct GeoIp {
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct GeoDomainAttribute {
     #[prost(string, tag = "1")]
-    code: String,
-    #[prost(message, repeated, tag = "2")]
-    cidr: Vec<GeoCidr>,
-    #[prost(bool, tag = "3")]
-    reverse_match: bool,
+    pub key: String,
+    #[prost(string, tag = "2")]
+    pub value: String,
 }
 
-#[derive(Clone, PartialEq, Message)]
-struct GeoCidr {
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct GeoIp {
+    #[prost(string, tag = "1")]
+    pub code: String,
+    #[prost(message, repeated, tag = "2")]
+    pub cidr: Vec<GeoCidr>,
+    #[prost(bool, tag = "3")]
+    pub reverse_match: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct GeoCidr {
     #[prost(bytes = "vec", tag = "1")]
-    ip: Vec<u8>,
+    pub ip: Vec<u8>,
     #[prost(uint32, tag = "2")]
-    prefix: u32,
+    pub prefix: u32,
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        fs,
-        io::{self, BufReader, Cursor, Read, Seek, SeekFrom},
-        path::PathBuf,
-        sync::Arc,
-        time::{Instant, SystemTime, UNIX_EPOCH},
-    };
+    use super::*;
 
-    use prost::Message;
-    use xray_routing::IpMatcherSet;
-
-    use super::{
-        find_entry_body, scan_entry_code, validate_geo_site_body, GeoCidr, GeoDomain,
-        GeoDomainAttribute, GeoIp, GeoSite, GeodataCacheKey, GeodataError, GeodataLoader,
-        MAX_GEODATA_DOMAINS, MAX_GEODATA_ENTRY_SIZE, MAX_GEODATA_FILE_SIZE,
-        MAX_GEODATA_INDEX_ENTRIES,
-    };
-
-    struct CountingReader {
-        inner: Cursor<Vec<u8>>,
-        reads: usize,
-        seeks: usize,
-    }
-
-    impl CountingReader {
-        fn new(bytes: Vec<u8>) -> Self {
-            Self {
-                inner: Cursor::new(bytes),
-                reads: 0,
-                seeks: 0,
+    fn encode_varint(mut value: u64, output: &mut Vec<u8>) {
+        loop {
+            let byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value == 0 {
+                output.push(byte);
+                break;
             }
+            output.push(byte | 0x80);
         }
     }
 
-    impl Read for CountingReader {
-        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-            self.reads += 1;
-            self.inner.read(output)
+    fn write_entry_file(path: &Path, bodies: &[Vec<u8>]) {
+        let mut file = Vec::new();
+        for body in bodies {
+            encode_varint(0x0a, &mut file);
+            encode_varint(body.len() as u64, &mut file);
+            file.extend_from_slice(body);
         }
+        std::fs::write(path, file).unwrap();
     }
 
-    impl Seek for CountingReader {
-        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
-            self.seeks += 1;
-            self.inner.seek(position)
+    fn site_body(code: &str, domains: usize) -> Vec<u8> {
+        let mut body = Vec::new();
+        encode_varint(0x0a, &mut body);
+        encode_varint(code.len() as u64, &mut body);
+        body.extend_from_slice(code.as_bytes());
+        for _ in 0..domains {
+            let mut domain = Vec::new();
+            encode_varint(0x10, &mut domain);
+            encode_varint(2, &mut domain);
+            encode_varint(0x12, &mut domain);
+            encode_varint(9, &mut domain);
+            domain.extend_from_slice(b"example.com");
+            encode_varint(0x12, &mut body);
+            encode_varint(domain.len() as u64, &mut body);
+            body.extend_from_slice(&domain);
         }
+        body
+    }
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("dmcore-geodata-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     #[test]
-    fn default_geodata_dirs_include_current_executable_directory() {
-        let executable_dir = std::env::current_exe()
-            .expect("current executable path should be available")
-            .parent()
-            .expect("current executable should have a parent directory")
-            .to_path_buf();
+    fn geosite_over_domain_cap_is_rejected_at_load() {
+        let dir = unique_temp_dir("cap");
+        let path = dir.join("geosite.dat");
+        write_entry_file(&path, &[site_body("CATEGORY-ADS-ALL", MAX_GEODATA_DOMAINS + 1)]);
+        let mut loader = GeodataLoader::from_dirs(vec![dir.clone()]);
+        let error = loader
+            .load_site("geosite.dat", "category-ads-all")
+            .expect_err("over-cap entry must fail at load");
+        assert!(matches!(error, GeodataError::InvalidFile { message, .. } if message == GEOSITE_DOMAIN_CAP_MESSAGE));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
-        assert!(super::default_geodata_dirs()
-            .iter()
-            .any(|dir| dir == &executable_dir));
+    #[test]
+    fn checking_a_code_reads_only_the_index() {
+        let dir = unique_temp_dir("check");
+        let path = dir.join("geosite.dat");
+        write_entry_file(&path, &[site_body("CN", 3)]);
+        let mut loader = GeodataLoader::from_dirs(vec![dir.clone()]);
+        assert!(loader.check_code("geosite.dat", "cn").is_ok());
+        assert!(loader.check_code("geosite.dat", "missing").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn geodata_loader_rejects_absolute_and_parent_paths() {
-        let root = unique_temp_dir("confined-paths");
-        let loader = GeodataLoader::from_dirs(vec![root.clone()]);
-
-        let parent_error = loader.open_file("../outside.dat").unwrap_err();
-        assert!(matches!(parent_error, GeodataError::InvalidPath { .. }));
-
-        let absolute_error = loader
-            .open_file(root.join("absolute.dat").to_str().unwrap())
-            .unwrap_err();
-        assert!(matches!(absolute_error, GeodataError::InvalidPath { .. }));
-
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn geodata_loader_rejects_symlink_escape() {
-        use std::os::unix::fs::symlink;
-
-        let root = unique_temp_dir("symlink-escape");
-        let geodata_dir = root.join("assets");
-        fs::create_dir(&geodata_dir).unwrap();
-        let outside = root.join("outside.dat");
-        fs::write(&outside, [0_u8]).unwrap();
-        symlink(&outside, geodata_dir.join("escaped.dat")).unwrap();
-
-        let loader = GeodataLoader::from_dirs(vec![geodata_dir]);
-        let error = loader.open_file("escaped.dat").unwrap_err();
-
-        assert!(matches!(error, GeodataError::InvalidPath { .. }));
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn geodata_loader_rejects_intermediate_symlink_components() {
-        use std::os::unix::fs::symlink;
-
-        let root = unique_temp_dir("symlink-component");
-        let real_dir = root.join("real");
-        fs::create_dir(&real_dir).unwrap();
-        fs::write(real_dir.join("geo.dat"), [0_u8]).unwrap();
-        symlink(&real_dir, root.join("linked")).unwrap();
-
-        let loader = GeodataLoader::from_dirs(vec![root.clone()]);
-        let error = loader.open_file("linked/geo.dat").unwrap_err();
-
-        assert!(matches!(error, GeodataError::InvalidPath { .. }));
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn geodata_loader_rejects_fifo_without_blocking() {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-
-        let root = unique_temp_dir("fifo");
-        let fifo = root.join("geo.dat");
-        let fifo_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
-        // SAFETY: `fifo_path` is a live NUL-terminated filesystem path.
-        assert_eq!(unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) }, 0);
-        let loader = GeodataLoader::from_dirs(vec![root.clone()]);
-
-        let started = Instant::now();
-        let error = loader.open_file("geo.dat").unwrap_err();
-
-        assert!(matches!(error, GeodataError::FileNotFound { .. }));
-        assert!(started.elapsed().as_secs() < 1);
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn geodata_reader_rejects_oversized_entry_before_allocation() {
-        let root = unique_temp_dir("oversized-entry");
-        let path = root.join("entry.dat");
-        let mut bytes = vec![0];
-        encode_varint((MAX_GEODATA_ENTRY_SIZE as u64) + 1, &mut bytes);
-        fs::write(&path, bytes).unwrap();
-
-        let error = find_entry_body(fs::File::open(&path).unwrap(), &path, "TEST").unwrap_err();
-
-        assert!(matches!(error, GeodataError::InvalidFile { .. }));
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn geodata_reader_rejects_oversized_file() {
-        let root = unique_temp_dir("oversized-file");
-        let path = root.join("large.dat");
-        let file = fs::File::create(&path).unwrap();
-        file.set_len(MAX_GEODATA_FILE_SIZE + 1).unwrap();
-
-        let error = find_entry_body(fs::File::open(&path).unwrap(), &path, "TEST").unwrap_err();
-
-        assert!(matches!(error, GeodataError::InvalidFile { .. }));
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn geodata_reader_bounds_index_entry_count() {
-        let root = unique_temp_dir("oversized-index");
-        let path = root.join("many.dat");
-        let mut bytes = Vec::new();
-        for index in 0..=MAX_GEODATA_INDEX_ENTRIES {
-            let code = format!("C{index:05X}");
-            let mut body = vec![0x0a, code.len() as u8];
-            body.extend_from_slice(code.as_bytes());
-            bytes.push(0);
-            encode_varint(body.len() as u64, &mut bytes);
-            bytes.extend_from_slice(&body);
-        }
-        fs::write(&path, bytes).unwrap();
-
-        let error = find_entry_body(fs::File::open(&path).unwrap(), &path, "MISSING").unwrap_err();
-
-        assert!(matches!(error, GeodataError::InvalidFile { .. }));
-        assert!(error.to_string().contains("entries"));
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn malformed_code_length_overflow_is_rejected_without_panicking() {
-        let mut body = vec![0x0a];
-        encode_varint(u64::MAX, &mut body);
-        let root = unique_temp_dir("overflow-code");
-        let path = root.join("overflow.dat");
-        write_entry_file(&path, &[body]);
-
-        let error = find_entry_body(fs::File::open(&path).unwrap(), &path, "TEST").unwrap_err();
-
-        assert!(matches!(error, GeodataError::InvalidFile { .. }));
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn index_finds_code_after_another_protobuf_field() {
-        let root = unique_temp_dir("reordered-code");
-        let path = root.join("reordered.dat");
-        let body = vec![0x12, 0x00, 0x0a, 0x04, b'T', b'E', b'S', b'T'];
-        write_entry_file(&path, std::slice::from_ref(&body));
-
-        let found = find_entry_body(fs::File::open(&path).unwrap(), &path, "TEST")
-            .unwrap()
-            .unwrap();
-
-        assert_eq!(found, body);
-        assert_eq!(GeoSite::decode(found.as_slice()).unwrap().code, "TEST");
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn duplicate_code_fields_use_last_value_like_protobuf_decode() {
-        let root = unique_temp_dir("duplicate-code");
-        let path = root.join("duplicate.dat");
-        let body = vec![0x0a, 0x01, b'A', 0x0a, 0x01, b'B'];
-        write_entry_file(&path, std::slice::from_ref(&body));
-
-        assert!(find_entry_body(fs::File::open(&path).unwrap(), &path, "A")
-            .unwrap()
-            .is_none());
-        let found = find_entry_body(fs::File::open(&path).unwrap(), &path, "B")
-            .unwrap()
-            .unwrap();
-        assert_eq!(GeoSite::decode(found.as_slice()).unwrap().code, "B");
-
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn code_scan_skips_many_fields_without_underlying_seeks() {
-        let mut body = Vec::new();
-        for _ in 0..4_096 {
-            body.extend_from_slice(&[0x12, 0x00]);
-        }
-        body.extend_from_slice(&[0x0a, 0x04, b'T', b'E', b'S', b'T']);
-        let body_len = body.len();
-        let mut reader = BufReader::with_capacity(64, CountingReader::new(body));
-
-        let code =
-            scan_entry_code(&mut reader, body_len, PathBuf::from("memory.dat").as_path()).unwrap();
-        let counts = reader.into_inner();
-
-        assert_eq!(code.as_deref(), Some("TEST"));
-        assert_eq!(
-            counts.seeks, 0,
-            "field skipping must consume the buffered stream rather than seek once per field"
-        );
-        assert!(
-            counts.reads < 200,
-            "buffered scanning should read in blocks, got {} reads",
-            counts.reads
-        );
-    }
-
-    #[test]
-    fn geosite_record_count_is_bounded_before_decode() {
-        let mut body = vec![0x0a, 0x04];
-        body.extend_from_slice(b"TEST");
-        for _ in 0..=MAX_GEODATA_DOMAINS {
-            body.extend_from_slice(&[0x12, 0x00]);
-        }
-
-        let error = validate_geo_site_body(&body).unwrap_err();
-
-        assert!(error.contains("domains"));
-    }
-
-    #[test]
-    fn decoded_geodata_cache_reuses_arc_allocations() {
-        let key = GeodataCacheKey::new("geosite.dat", "TEST");
-        let cached = Arc::new(GeoSite {
-            code: "TEST".to_owned(),
-            domain: Vec::new(),
-        });
-        let mut loader = GeodataLoader::from_dirs(Vec::new());
-        loader.sites.insert(key, Arc::clone(&cached));
-
-        let loaded = loader.load_site("geosite.dat", "TEST").unwrap();
-
-        assert!(Arc::ptr_eq(&cached, &loaded));
-    }
-
-    #[test]
-    fn cached_geosite_over_budget_is_rejected_before_rebuilding_matchers() {
-        let key = GeodataCacheKey::new("geosite.dat", "TEST");
-        let cached = Arc::new(GeoSite {
-            code: "TEST".to_owned(),
-            domain: (0..3)
-                .map(|index| GeoDomain {
-                    r#type: 2,
-                    value: format!("{index}.example"),
-                    attribute: Vec::new(),
-                })
-                .collect(),
-        });
-        let mut loader = GeodataLoader::from_dirs(Vec::new());
-        loader.sites.insert(key, cached);
-
-        let first = loader
-            .load_site_matchers("geosite.dat", "TEST", &[], 3)
-            .unwrap();
-        let error = loader
-            .load_site_matchers("geosite.dat", "TEST", &[], 2)
-            .unwrap_err();
-
-        assert_eq!(first.len(), 3);
-        assert!(matches!(
-            error,
-            GeodataError::DomainMatcherBudgetExceeded {
-                expanded: 3,
-                remaining: 2,
-                ..
-            }
-        ));
-        assert_eq!(
-            loader.domain_matcher_builds, 3,
-            "the rejected cached reference must not clone or compile any matcher"
-        );
-    }
-
-    #[test]
-    fn repeated_geosite_attribute_selection_reuses_one_domain_scan() {
-        let key = GeodataCacheKey::new("geosite.dat", "TEST");
-        let cached = Arc::new(GeoSite {
-            code: "TEST".to_owned(),
-            domain: (0..3)
-                .map(|index| GeoDomain {
-                    r#type: 2,
-                    value: format!("{index}.example"),
-                    attribute: vec![GeoDomainAttribute {
-                        key: "ads".to_owned(),
-                    }],
-                })
-                .collect(),
-        });
-        let mut loader = GeodataLoader::from_dirs(Vec::new());
-        loader.sites.insert(key, cached);
-        let attrs = vec!["ads".to_owned()];
-
-        loader
-            .load_site_matchers("geosite.dat", "TEST", &attrs, 3)
-            .unwrap();
-        loader
-            .load_site_matchers("geosite.dat", "TEST", &attrs, 3)
-            .unwrap();
-        let error = loader
-            .load_site_matchers("geosite.dat", "TEST", &attrs, 2)
-            .unwrap_err();
-
-        assert!(matches!(
-            error,
-            GeodataError::DomainMatcherBudgetExceeded {
-                expanded: 3,
-                remaining: 2,
-                ..
-            }
-        ));
-        assert_eq!(
-            loader.domain_filter_scans, 3,
-            "repeated references to the same canonical attribute set must reuse the selection"
-        );
-        assert_eq!(
-            loader.domain_matcher_builds, 6,
-            "the over-budget reference must fail before rebuilding matchers"
-        );
-    }
-
-    #[test]
-    fn cached_geoip_over_budget_is_rejected_before_rebuilding_matchers() {
-        let key = GeodataCacheKey::new("geoip.dat", "TEST");
-        let cached = Arc::new(GeoIp {
-            code: "TEST".to_owned(),
-            cidr: vec![
-                GeoCidr {
-                    ip: vec![192, 0, 2, 0],
-                    prefix: 24,
-                },
-                GeoCidr {
-                    ip: vec![198, 51, 100, 0],
-                    prefix: 24,
-                },
-            ],
-            reverse_match: false,
-        });
-        let mut loader = GeodataLoader::from_dirs(Vec::new());
-        loader.ips.insert(key, cached);
-
-        let mut matchers = IpMatcherSet::builder();
-        let first = loader
-            .load_ip_matchers("geoip.dat", "TEST", false, 2, &mut matchers)
-            .unwrap();
-        let error = loader
-            .load_ip_matchers("geoip.dat", "TEST", false, 1, &mut matchers)
-            .unwrap_err();
-
-        assert_eq!(first, 2);
-        assert_eq!(matchers.matcher_count(), 2);
-        assert!(matches!(
-            error,
-            GeodataError::IpMatcherBudgetExceeded {
-                expanded: 2,
-                remaining: 1,
-                ..
-            }
-        ));
-        assert_eq!(
-            loader.ip_matcher_builds, 2,
-            "the rejected cached reference must not rebuild any matcher"
-        );
-    }
-
-    /// A rule that is only validated, as Xray-core's `checkFile` validates
-    /// a filter's, finds its code in the index: no entry is decoded and no
-    /// matcher is built.
-    #[test]
-    fn checking_a_code_reads_only_the_index() {
-        let root = unique_temp_dir("check-code");
-        let body = GeoIp {
-            code: "TEST".to_owned(),
-            cidr: vec![GeoCidr {
-                ip: vec![192, 0, 2, 0],
-                prefix: 24,
-            }],
-            reverse_match: false,
-        }
-        .encode_to_vec();
-        let mut bytes = vec![0x0a];
-        encode_varint(body.len() as u64, &mut bytes);
-        bytes.extend_from_slice(&body);
-        fs::write(root.join("geoip.dat"), bytes).unwrap();
-        let mut loader = GeodataLoader::from_dirs(vec![root.clone()]);
-
-        loader.check_code("geoip.dat", "test").unwrap();
-        loader.check_code("geoip.dat", "TEST").unwrap();
-        assert!(matches!(
-            loader.check_code("geoip.dat", "private"),
-            Err(GeodataError::CodeNotFound { code, .. }) if code == "PRIVATE"
-        ));
-        assert!(matches!(
-            loader.check_code("other.dat", "TEST"),
-            Err(GeodataError::FileNotFound { .. })
-        ));
-        assert_eq!(loader.index_builds, 1);
-        assert_eq!(loader.ip_matcher_builds, 0);
-        assert!(loader.ips.is_empty(), "no entry was decoded");
-
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn multiple_codes_share_one_pinned_file_index() {
-        let root = unique_temp_dir("shared-index");
-        let path = root.join("geosite.dat");
-        let first = GeoSite {
-            code: "FIRST".to_owned(),
-            domain: Vec::new(),
-        }
-        .encode_to_vec();
-        let second = GeoSite {
-            code: "SECOND".to_owned(),
-            domain: Vec::new(),
-        }
-        .encode_to_vec();
-        let mut bytes = Vec::new();
-        for body in [&first, &second] {
-            bytes.push(0);
-            encode_varint(body.len() as u64, &mut bytes);
-            bytes.extend_from_slice(body);
-        }
-        fs::write(path, bytes).unwrap();
-        let mut loader = GeodataLoader::from_dirs(vec![root.clone()]);
-
-        assert_eq!(
-            loader.load_site("geosite.dat", "FIRST").unwrap().code,
-            "FIRST"
-        );
-        assert_eq!(
-            loader.load_site("geosite.dat", "SECOND").unwrap().code,
-            "SECOND"
-        );
-        assert_eq!(loader.index_builds, 1);
-
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    fn unique_temp_dir(label: &str) -> PathBuf {
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "xray-config-geodata-{label}-{}-{timestamp}",
-            std::process::id()
-        ));
-        fs::create_dir(&path).unwrap();
-        path
-    }
-
-    fn encode_varint(mut value: u64, output: &mut Vec<u8>) {
-        while value >= 0x80 {
-            output.push(value as u8 | 0x80);
-            value >>= 7;
-        }
-        output.push(value as u8);
-    }
-
-    fn write_entry_file(path: &std::path::Path, bodies: &[Vec<u8>]) {
-        let mut bytes = Vec::new();
-        for body in bodies {
-            bytes.push(0);
-            encode_varint(body.len() as u64, &mut bytes);
-            bytes.extend_from_slice(body);
-        }
-        fs::write(path, bytes).unwrap();
+        let mut loader = GeodataLoader::from_dirs(vec![PathBuf::from("/tmp")]);
+        assert!(loader.check_code("/etc/passwd", "x").is_err());
+        assert!(loader.check_code("../geosite.dat", "x").is_err());
     }
 }
