@@ -2,17 +2,37 @@ use std::{fmt, io, net::SocketAddr, sync::Arc};
 
 use tokio::io::AsyncWriteExt;
 
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use rand::rngs::OsRng;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::Mutex;
+
+use crate::grpc::{
+    GrpcCarrierDialer as FlatGrpcCarrierDialer, GrpcConfig, GrpcTransport as FlatGrpcTransport,
+};
 use crate::happy_eyeballs::{
     connect_tcp_dual_stack_with_peer, connect_tcp_happy_eyeballs_with_peer,
 };
-use crate::stream::{connect_httpupgrade, connect_websocket, TransportLayer};
+use crate::kcp::KcpConfig;
+use crate::quic::{connect_quic, quinn_client_config, H3Congestion, H3QuicConfig};
 use crate::utls_tls::TlsAlpnPolicy;
+use crate::websocket::{connect_httpupgrade, connect_websocket, HttpUpgradeConfig, WebSocketConfig};
+use crate::xdrive::{keep_alive_for, XdriveTransport};
+use crate::xhttp::{
+    generate_session_id, XhttpCarrierDialer as FlatXhttpCarrierDialer, XhttpConfig,
+    XhttpEndpoint, XhttpHttpVersion as FlatXhttpHttpVersion, XhttpMode, XhttpRange,
+    XhttpTransport as FlatXhttpTransport, XhttpXmuxConfig, XmuxPool as FlatXmuxPool,
+};
 use crate::{
     canonicalize_socket_addr, connect_tcp_stream, connect_tcp_target, BoxedTransportStream,
     ConnectorConfig, HappyEyeballsConfig, RealityRuntimeEngine, RealityTlsEngine, RecordResolver,
     ResolvedTcpConnector, RouteProbe, RustlsRealityTlsSessionProvider, SocketOptions,
     SocketOptionsProtector, SocketOptionsReport, SocketProtector, SystemRecordResolver,
-    SystemRouteProbe, TlsClientConfig, TlsConnector, TransportError,
+    SystemRouteProbe, TlsClientConfig, TlsConnector, TransportError, TransportStream,
 };
 use xray_routing::{Target, TargetAddr};
 
@@ -482,10 +502,11 @@ impl TransportDialer {
                 grpc.open_stream(self, config, original_target, candidates, happy_eyeballs)
                     .await
             }
-            TransportLayer::Xhttp(xhttp) => xhttp
-                .open_stream(self, config, original_target, candidates, happy_eyeballs)
-                .await
-                .map_err(|error| TransportError::Xhttp(error.to_string())),
+            TransportLayer::Xhttp(xhttp) => {
+                xhttp
+                    .open_stream(self, config, original_target, candidates, happy_eyeballs)
+                    .await
+            }
             TransportLayer::Kcp(kcp) => {
                 self.connect_kcp(config, kcp, original_target, candidates)
                     .await
@@ -939,6 +960,686 @@ fn no_resolved_candidates_error(target: &Target) -> TransportError {
             io::ErrorKind::InvalidInput,
             format!("no resolved TCP candidates for {ip}:{}", target.port),
         )),
+    }
+}
+
+// --- Transport layer -------------------------------------------------------
+// Moved from the deleted `stream/` tree. The variants now hold the flat
+// transports, and the pooled gRPC/XHTTP handles live here beside the
+// dialer that fills them.
+
+/// The transport layered over the security layer. `Raw` is a no-op.
+///
+/// Deliberately **not** named `StreamTransport`: `xray_config::StreamTransport`
+/// is the parsed config shape, this is the dial-ready one with the host
+/// precedence already resolved.
+///
+/// The upgrade transports wrap one socket. [`Grpc`](Self::Grpc) and
+/// [`Xhttp`](Self::Xhttp) instead retain connection pools, so their next
+/// logical flow may need no new socket at all. There is therefore no method
+/// here that blindly applies a layer to one stream — the variants are
+/// dispatched by
+/// [`TransportDialer::connect_stream`](TransportDialer::connect_stream),
+/// which is where "does this call need a socket" can be answered per variant.
+#[derive(Debug, Clone)]
+pub enum TransportLayer {
+    Raw,
+    WebSocket(WebSocketConfig),
+    HttpUpgrade(HttpUpgradeConfig),
+    Grpc(GrpcTransport),
+    Xhttp(XhttpTransport),
+    /// mKCP: its own UDP socket per stream, with TLS on top when configured.
+    Kcp(Arc<KcpConfig>),
+    /// XDRIVE: each stream a session in a storage; neither the security
+    /// layer nor the server address applies to the stream itself.
+    Xdrive(XdriveTransport),
+}
+
+/// Which wire engine a stream security + configured ALPN list selects.
+/// This follows Xray's configured-list decision; it is not an ALPN
+/// fallback ladder. The variant names are the old `stream::xhttp` ones
+/// (`Http1`/`Http2`/`Http3`), not the flat engine's (`H1`/`H2`/`H3`):
+/// the core wave matches on them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XhttpHttpVersion {
+    Http1,
+    Http2,
+    Http3,
+}
+
+impl XhttpHttpVersion {
+    fn to_flat(self) -> FlatXhttpHttpVersion {
+        match self {
+            Self::Http1 => FlatXhttpHttpVersion::H1,
+            Self::Http2 => FlatXhttpHttpVersion::H2,
+            Self::Http3 => FlatXhttpHttpVersion::H3,
+        }
+    }
+}
+
+/// Xray's signed, config-build-normalized xmux policy.
+///
+/// The ranges deliberately remain signed: a value selected as zero or less
+/// disables that bound upstream. An entirely omitted/all-zero JSON object is
+/// converted by the config parser to [`Self::default`], matching Xray's
+/// `SplitHTTPConfig.Build`; explicit non-default negative values must not be
+/// silently reinterpreted as defaults here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XhttpXmuxPolicy {
+    pub max_concurrency: XhttpRange,
+    pub max_connections: XhttpRange,
+    pub c_max_reuse_times: XhttpRange,
+    pub h_max_request_times: XhttpRange,
+    pub h_max_reusable_secs: XhttpRange,
+    pub h_keep_alive_period_secs: i64,
+}
+
+impl Default for XhttpXmuxPolicy {
+    fn default() -> Self {
+        Self {
+            max_concurrency: XhttpRange { from: 0, to: 0 },
+            max_connections: XhttpRange::exact(3),
+            c_max_reuse_times: XhttpRange { from: 0, to: 0 },
+            h_max_request_times: XhttpRange { from: 600, to: 900 },
+            h_max_reusable_secs: XhttpRange {
+                from: 1_800,
+                to: 3_000,
+            },
+            h_keep_alive_period_secs: 0,
+        }
+    }
+}
+
+impl XhttpXmuxPolicy {
+    /// Draw the flat pool config once, the way the old XmuxManager drew
+    /// its ranges at construction.
+    fn to_flat_config(&self) -> XhttpXmuxConfig {
+        let mut rng = OsRng;
+        XhttpXmuxConfig {
+            max_concurrency: self.max_concurrency.normalize().draw(&mut rng) as i64,
+            max_connections: self.max_connections.normalize().draw(&mut rng) as i64,
+            max_reuse_times: self.c_max_reuse_times.normalize().draw(&mut rng) as i64,
+            max_request_times: self.h_max_request_times.normalize().draw(&mut rng) as i64,
+            max_reusable_secs: self.h_max_reusable_secs.normalize().draw(&mut rng) as i64,
+            keep_alive_period_secs: self.h_keep_alive_period_secs,
+        }
+    }
+}
+
+/// Independently resolved endpoint used when opening a split XHTTP flow.
+pub struct XhttpConnectTarget<'a> {
+    pub connector: &'a ConnectorConfig,
+    pub target: &'a Target,
+    pub candidates: &'a [SocketAddr],
+    pub happy_eyeballs: Option<&'a HappyEyeballsConfig>,
+}
+
+/// The dial-ready gRPC transport: its settings, and the flat pooled
+/// transport its flows share. One [`GrpcTransport`] belongs to one
+/// outbound, which has one destination and one set of stream settings,
+/// so the outbound *is* the key and the pool collapses to a single slot.
+///
+/// **The pool is behind an `Arc` and that is load-bearing.**
+/// [`TransportLayer`] is `Clone`, and the cached router clones an
+/// outbound out of its `OnceLock` for every session it routes, so a pool
+/// that deep-copied would hand each flow a private one — every flow
+/// dialling, which is the opposite of a pool.
+#[derive(Debug, Clone)]
+pub struct GrpcTransport {
+    config: GrpcConfig,
+    pool: Arc<Mutex<Option<Arc<FlatGrpcTransport>>>>,
+}
+
+impl GrpcTransport {
+    pub fn new(config: GrpcConfig) -> Self {
+        Self {
+            config,
+            pool: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// The settings this transport dials with.
+    ///
+    /// **`pub` because the test that needs it is in another crate**, and no
+    /// narrower visibility crosses that: `xray-core-rs`'s own `#[cfg(test)]`
+    /// module resolves a `grpcSettings` block into one of these and reads back
+    /// what it resolved.
+    #[doc(hidden)]
+    pub fn config(&self) -> &GrpcConfig {
+        &self.config
+    }
+
+    /// Whether two handles would dial into the same pooled connection.
+    ///
+    /// Two `GrpcTransport`s resolved from identical config are *not* one
+    /// pool. `Arc::ptr_eq` answers it, and this wrapper is what lets it be
+    /// asked from outside the crate without making the pool type public.
+    #[doc(hidden)]
+    pub fn shares_pool_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.pool, &other.pool)
+    }
+
+    /// Whether the pool is holding a flat transport it would hand the next
+    /// flow. A point-in-time answer, and only useful as one: nothing may
+    /// act on it, because the connection can die between the question and
+    /// the use.
+    pub async fn holds_a_live_connection(&self) -> bool {
+        self.pool.lock().await.is_some()
+    }
+
+    pub(crate) async fn open_stream(
+        &self,
+        dialer: &TransportDialer,
+        connector: &ConnectorConfig,
+        original_target: &Target,
+        candidates: &[SocketAddr],
+        happy_eyeballs: Option<&HappyEyeballsConfig>,
+    ) -> Result<BoxedTransportStream, TransportError> {
+        let flat = {
+            let mut pool = self.pool.lock().await;
+            match &*pool {
+                Some(flat) => Arc::clone(flat),
+                None => {
+                    let flat = Arc::new(FlatGrpcTransport::new(Arc::new(GrpcCarrierDialer {
+                        dialer: dialer.clone(),
+                        connector: connector.clone(),
+                        target: original_target.clone(),
+                        candidates: candidates.to_vec(),
+                        happy_eyeballs: happy_eyeballs.copied(),
+                    })));
+                    *pool = Some(Arc::clone(&flat));
+                    flat
+                }
+            }
+        };
+        let stream = flat.open_stream(&self.config, original_target).await?;
+        Ok(Box::new(stream))
+    }
+}
+
+/// How the flat gRPC transport gets a fresh carrier (already past
+/// TLS/REALITY), through this dialer's protected, happy-eyeballs path.
+/// Xray supplies grpc-go's five-second `MinConnectTimeout` for one shared
+/// attempt, so a blackholed security or h2 handshake does not pin every
+/// flow behind the operating system's TCP timeout.
+struct GrpcCarrierDialer {
+    dialer: TransportDialer,
+    connector: ConnectorConfig,
+    target: Target,
+    candidates: Vec<SocketAddr>,
+    happy_eyeballs: Option<HappyEyeballsConfig>,
+}
+
+#[async_trait]
+impl FlatGrpcCarrierDialer for GrpcCarrierDialer {
+    async fn dial(&self) -> Result<BoxedTransportStream, TransportError> {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            self.dialer.connect_resolved_with_alpn_policy(
+                &self.connector,
+                &self.target,
+                &self.candidates,
+                self.happy_eyeballs.as_ref(),
+                TlsAlpnPolicy::Http2,
+            ),
+        )
+        .await
+        .map_err(|_| TransportError::Grpc("gRPC cold dial timed out after 5s".to_owned()))?
+    }
+}
+
+/// A dial-ready XHTTP transport shared by every logical stream of one
+/// outbound.
+///
+/// The flat session it dials is one logical stream, and the flat pool
+/// below is consulted on every open: it holds nothing reusable yet (see
+/// [`Self::open_stream`]), but the slot is where a future flat
+/// new-stream-on-a-pooled-connection API plugs in.
+#[derive(Clone)]
+pub struct XhttpTransport {
+    config: XhttpConfig,
+    endpoint: XhttpEndpoint,
+    http_version: XhttpHttpVersion,
+    /// Shared: every H3 dial takes its own copy.
+    h3_quic: Arc<H3QuicConfig>,
+    xmux: Arc<FlatXmuxPool>,
+    h2_keep_alive: Option<Duration>,
+}
+
+impl fmt::Debug for XhttpTransport {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("XhttpTransport")
+            .field("config", &self.config)
+            .field("endpoint", &self.endpoint)
+            .field("http_version", &self.http_version)
+            .field("h3_quic", &self.h3_quic)
+            .finish_non_exhaustive()
+    }
+}
+
+impl XhttpTransport {
+    pub fn new(
+        config: XhttpConfig,
+        endpoint: XhttpEndpoint,
+        http_version: XhttpHttpVersion,
+        xmux_policy: XhttpXmuxPolicy,
+    ) -> Result<Self, TransportError> {
+        Self::new_with_h3_quic(
+            config,
+            endpoint,
+            http_version,
+            xmux_policy,
+            H3QuicConfig::default(),
+        )
+    }
+
+    pub fn new_with_h3_quic(
+        config: XhttpConfig,
+        endpoint: XhttpEndpoint,
+        http_version: XhttpHttpVersion,
+        xmux_policy: XhttpXmuxPolicy,
+        mut h3_quic: H3QuicConfig,
+    ) -> Result<Self, TransportError> {
+        if http_version == XhttpHttpVersion::Http3
+            && h3_quic.keep_alive_interval.is_none()
+            && xmux_policy.h_keep_alive_period_secs == 0
+        {
+            h3_quic.keep_alive_interval = Some(Duration::from_secs(10));
+        }
+        if http_version == XhttpHttpVersion::Http3
+            && matches!(h3_quic.congestion, H3Congestion::Brutal { .. })
+        {
+            // Xray's XHTTP dialer has no case for it and panics on dial.
+            return Err(TransportError::Xhttp(
+                "brutal congestion needs a Hysteria endpoint".to_owned(),
+            ));
+        }
+        Ok(Self {
+            config,
+            endpoint,
+            http_version,
+            h3_quic: Arc::new(h3_quic),
+            xmux: Arc::new(FlatXmuxPool::new(&xmux_policy.to_flat_config())),
+            h2_keep_alive: keep_alive_for(xmux_policy.h_keep_alive_period_secs),
+        })
+    }
+
+    /// The settings this transport dials with.
+    #[doc(hidden)]
+    pub fn config(&self) -> &XhttpConfig {
+        &self.config
+    }
+
+    /// Read-only seam for parser-to-runtime compatibility tests. The HTTP
+    /// engine is selected while the outbound is compiled, before any socket
+    /// exists, so exposing that decision avoids inferring it from network I/O.
+    #[doc(hidden)]
+    pub fn http_version(&self) -> XhttpHttpVersion {
+        self.http_version
+    }
+
+    /// Read-only seam for verifying the effective scheme and authority after
+    /// XHTTP host, TLS/REALITY SNI, and destination fallbacks are resolved.
+    #[doc(hidden)]
+    pub fn endpoint(&self) -> &XhttpEndpoint {
+        &self.endpoint
+    }
+
+    /// Effective HTTP/2 read-idle/PING cadence retained for the H2 lifecycle
+    /// layer. `None` is the explicit negative-value disable sentinel; zero in
+    /// config becomes Xray's Chrome-like 45-second default.
+    #[doc(hidden)]
+    pub fn h2_keep_alive_period(&self) -> Option<Duration> {
+        self.h2_keep_alive
+    }
+
+    #[doc(hidden)]
+    pub fn h3_quic_config(&self) -> &H3QuicConfig {
+        &self.h3_quic
+    }
+
+    /// Opens a logical flow through the existing protected/resolved dial path.
+    ///
+    /// Arguments are cloned only when a client slot actually needs a new
+    /// socket. Keeping them out of [`Self::new`] lets the outbound retain this
+    /// transport (and its xmux state) before DNS candidates and a per-attempt
+    /// connector are available.
+    ///
+    /// The flat pool is consulted first, but a flat session is one logical
+    /// stream: once its downlink ends it cannot open another, so nothing is
+    /// ever released back into it. Every open therefore dials a fresh
+    /// session until the flat engine grows a new-stream-on-a-pooled-connection
+    /// API. Each flow still works; the reuse the old XmuxManager gave H2/H3
+    /// connections is the deferred part, not the dial.
+    pub(crate) async fn open_stream(
+        &self,
+        dialer: &TransportDialer,
+        connector: &ConnectorConfig,
+        original_target: &Target,
+        candidates: &[SocketAddr],
+        happy_eyeballs: Option<&HappyEyeballsConfig>,
+    ) -> Result<BoxedTransportStream, TransportError> {
+        if let Some(pooled) = self.xmux.acquire().await {
+            return Ok(Box::new(pooled));
+        }
+        self.open_session(
+            dialer,
+            connector,
+            original_target,
+            candidates,
+            happy_eyeballs,
+            None,
+        )
+        .await
+        .map(Box::new)
+    }
+
+    /// Opens a logical flow whose GET uses an independently configured pool
+    /// and carrier. Both resolved targets retain the same host dialer.
+    /// Opens the upload leg through `dialer` and the download leg, with its
+    /// own transport, through `down_dialer`.
+    pub async fn open_split_stream(
+        &self,
+        dialer: &TransportDialer,
+        upload: XhttpConnectTarget<'_>,
+        download: &Self,
+        down_dialer: &TransportDialer,
+        down: XhttpConnectTarget<'_>,
+    ) -> Result<BoxedTransportStream, TransportError> {
+        if self.config.mode == XhttpMode::StreamOne {
+            return Err(TransportError::Xhttp(
+                "XHTTP stream-one cannot use an independent download transport".to_owned(),
+            ));
+        }
+        // One id for both legs: the server pairs an upload with its
+        // download by it.
+        let session_id = generate_session_id(&self.config.session_id, &mut OsRng);
+        let up = self
+            .open_session(
+                dialer,
+                upload.connector,
+                upload.target,
+                upload.candidates,
+                upload.happy_eyeballs,
+                Some(&session_id),
+            )
+            .await?;
+        let down_session = download
+            .open_session(
+                down_dialer,
+                down.connector,
+                down.target,
+                down.candidates,
+                down.happy_eyeballs,
+                Some(&session_id),
+            )
+            .await?;
+        Ok(Box::new(SplitXhttpStream {
+            read: down_session,
+            write: up,
+        }))
+    }
+
+    /// One flat session, on this transport's own config and endpoint.
+    /// `session_id` forces the id (split downloads); `None` draws one.
+    async fn open_session(
+        &self,
+        dialer: &TransportDialer,
+        connector: &ConnectorConfig,
+        original_target: &Target,
+        candidates: &[SocketAddr],
+        happy_eyeballs: Option<&HappyEyeballsConfig>,
+        session_id: Option<&str>,
+    ) -> Result<FlatXhttpTransport, TransportError> {
+        if self.http_version == XhttpHttpVersion::Http3 {
+            return self
+                .open_h3_session(dialer, connector, candidates, session_id)
+                .await;
+        }
+        let alpn_policy = match self.http_version {
+            XhttpHttpVersion::Http1 => TlsAlpnPolicy::Http1Upgrade,
+            XhttpHttpVersion::Http2 => TlsAlpnPolicy::HttpClient,
+            XhttpHttpVersion::Http3 => unreachable!("H3 dials above"),
+        };
+        let carrier = Arc::new(XhttpCarrierDialer {
+            dialer: dialer.clone(),
+            connector: connector.clone(),
+            target: original_target.clone(),
+            candidates: candidates.to_vec(),
+            happy_eyeballs: happy_eyeballs.copied(),
+            alpn_policy,
+        });
+        let tls = matches!(
+            connector,
+            ConnectorConfig::Tls(_) | ConnectorConfig::Reality(_)
+        );
+        let host = self.endpoint.authority.clone();
+        match session_id {
+            Some(id) => {
+                FlatXhttpTransport::connect_with_session_id(
+                    self.config.clone(),
+                    host,
+                    self.http_version.to_flat(),
+                    tls,
+                    carrier,
+                    id,
+                )
+                .await
+            }
+            None => {
+                FlatXhttpTransport::connect(
+                    self.config.clone(),
+                    host,
+                    self.http_version.to_flat(),
+                    tls,
+                    carrier,
+                )
+                .await
+            }
+        }
+    }
+
+    /// One flat H3 session over a QUIC connection to the first candidate
+    /// that answers. UDP masks and port-hopping fail closed here: the flat
+    /// QUIC dial binds its own socket, and the masked carrier that would
+    /// wrap it is deferred in this wave. `realm` is the exception — its
+    /// introduced socket is built the way MASQUE builds its own.
+    async fn open_h3_session(
+        &self,
+        dialer: &TransportDialer,
+        connector: &ConnectorConfig,
+        candidates: &[SocketAddr],
+        session_id: Option<&str>,
+    ) -> Result<FlatXhttpTransport, TransportError> {
+        let quic = &self.h3_quic;
+        let material = dialer.h3_dial_material(connector, quic.chrome_parrot)?;
+        if quic.udp_hop.is_active()
+            || quic.udp_noise.is_some()
+            || quic.udp_header_custom.is_some()
+            || quic.udp_sudoku.is_some()
+            || quic.udp_xdns.is_some()
+            || quic.udp_xicmp.is_some()
+            || quic.udp_salamander.is_some()
+        {
+            return Err(TransportError::Xhttp(
+                "XHTTP H3 with a UDP mask or port-hopping needs the masked QUIC carrier, deferred in DMcore 0.11".to_owned(),
+            ));
+        }
+        let quic_config = quic.to_quic_config(&material.server_name, b"h3")?;
+        let client_config = quinn_client_config(material.tls_config.clone(), &quic_config)?;
+        let host = self.endpoint.authority.clone();
+        let config = self.config.clone();
+        if let Some(realm) = &quic.udp_realm {
+            let env = dialer.realm_env();
+            let udp = crate::realm::RealmUdp::open(realm.family, material.socket_protector.as_deref())
+                .map_err(|error| TransportError::Xhttp(error.to_string()))?;
+            let peer = crate::realm::establish(&udp, realm, &env)
+                .await
+                .map_err(|error| TransportError::Xhttp(error.to_string()))?;
+            let socket = udp
+                .into_std()
+                .map_err(|error| TransportError::Xhttp(error.to_string()))?;
+            let endpoint = quinn::Endpoint::new(
+                quinn::EndpointConfig::default(),
+                None,
+                socket,
+                Arc::new(quinn::TokioRuntime),
+            )
+            .map_err(|error| TransportError::Xhttp(error.to_string()))?;
+            endpoint.set_default_client_config(client_config);
+            let connection = endpoint
+                .connect(peer, &material.server_name)
+                .map_err(|error| TransportError::Xhttp(error.to_string()))?
+                .await
+                .map_err(|error| TransportError::Xhttp(error.to_string()))?;
+            keep_quic_endpoint_alive(endpoint, &connection);
+            return self
+                .connect_h3_session(config, host, connection, session_id)
+                .await;
+        }
+        let mut last_error = None;
+        for candidate in candidates {
+            match connect_quic(
+                *candidate,
+                &material.server_name,
+                client_config.clone(),
+                material.socket_protector.as_deref(),
+            )
+            .await
+            {
+                Ok(quic_conn) => {
+                    let endpoint = quic_conn.endpoint().clone();
+                    let connection = quic_conn.inner().clone();
+                    keep_quic_endpoint_alive(endpoint, &connection);
+                    return self
+                        .connect_h3_session(config, host, connection, session_id)
+                        .await;
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            TransportError::Xhttp("no resolved candidates for XHTTP H3".to_owned())
+        }))
+    }
+
+    async fn connect_h3_session(
+        &self,
+        config: XhttpConfig,
+        host: String,
+        connection: quinn::Connection,
+        session_id: Option<&str>,
+    ) -> Result<FlatXhttpTransport, TransportError> {
+        match session_id {
+            Some(id) => {
+                FlatXhttpTransport::connect_h3_with_session_id(config, host, connection, id).await
+            }
+            None => FlatXhttpTransport::connect_h3(config, host, connection).await,
+        }
+    }
+}
+
+/// How the flat XHTTP engine gets a fresh carrier (already past
+/// TLS/REALITY), through this dialer's protected, happy-eyeballs path.
+struct XhttpCarrierDialer {
+    dialer: TransportDialer,
+    connector: ConnectorConfig,
+    target: Target,
+    candidates: Vec<SocketAddr>,
+    happy_eyeballs: Option<HappyEyeballsConfig>,
+    alpn_policy: TlsAlpnPolicy,
+}
+
+#[async_trait]
+impl FlatXhttpCarrierDialer for XhttpCarrierDialer {
+    async fn dial(&self) -> Result<BoxedTransportStream, TransportError> {
+        self.dialer
+            .connect_resolved_with_alpn_policy(
+                &self.connector,
+                &self.target,
+                &self.candidates,
+                self.happy_eyeballs.as_ref(),
+                self.alpn_policy,
+            )
+            .await
+    }
+}
+
+/// A quinn connection dies with its endpoint's socket, and the flat H3
+/// session keeps only the connection. Hold the endpoint in a task until
+/// the connection closes, so the session outlives the dial.
+fn keep_quic_endpoint_alive(endpoint: quinn::Endpoint, connection: &quinn::Connection) {
+    let watch = connection.clone();
+    tokio::spawn(async move {
+        let _endpoint = endpoint;
+        watch.closed().await;
+    });
+}
+
+/// One logical XHTTP stream whose legs dial independently: reads come
+/// from the download leg, writes go to the upload leg. The legs share
+/// one session id (see [`XhttpTransport::open_split_stream`]); each
+/// leg's other direction stays idle.
+struct SplitXhttpStream {
+    read: FlatXhttpTransport,
+    write: FlatXhttpTransport,
+}
+
+impl AsyncRead for SplitXhttpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.read).poll_read(cx, output)
+    }
+}
+
+impl AsyncWrite for SplitXhttpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        input: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.write).poll_write(cx, input)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.write).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.write).poll_shutdown(cx)
+    }
+}
+
+impl TransportStream for SplitXhttpStream {
+    fn poll_read_direct(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.read).poll_read_direct(cx, output)
+    }
+
+    fn poll_write_direct(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        input: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.write).poll_write_direct(cx, input)
+    }
+
+    fn poll_flush_direct(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.write).poll_flush_direct(cx)
+    }
+
+    fn poll_shutdown_direct(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.write).poll_shutdown_direct(cx)
     }
 }
 
