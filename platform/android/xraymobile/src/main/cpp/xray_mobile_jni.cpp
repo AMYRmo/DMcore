@@ -1,7 +1,10 @@
 #include <jni.h>
 #include <pthread.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -1633,6 +1636,463 @@ Java_org_xrayrust_mobile_XrayCore_nativeStats(JNIEnv *env, jobject, jlong handle
   env->SetLongArrayRegion(array, 0, value_count, values);
   return array;
 } XRAY_JNI_CATCH_RETURN(env, nullptr)
+
+// --- Aether (ABI 1.19) ------------------------------------------------------
+// The vendored Aether core (WARP/MASQUE, v2.4.0) driven in-process through
+// the xray_aether_* FFI. These are static methods: the Aether job registry
+// is global, not tied to one XrayCoreHandle, so none of them takes a core
+// handle. Every wrapper requires ABI minor >= 19 and the AETHER capability
+// bit; a library without them throws IllegalStateException instead of
+// calling a missing symbol.
+
+bool ensure_aether_available(JNIEnv *env) {
+  if (!ensure_supported_ffi_abi(env)) {
+    return false;
+  }
+  if (xray_ffi_version_minor() < 19 ||
+      (xray_ffi_capabilities() & XRAY_FFI_CAPABILITY_AETHER) == 0) {
+    jclass exception_class = env->FindClass("java/lang/IllegalStateException");
+    if (exception_class != nullptr) {
+      env->ThrowNew(
+          exception_class,
+          "in-process Aether requires xray FFI ABI 1.19");
+    }
+    return false;
+  }
+  return true;
+}
+
+using AetherJsonFunction =
+    std::function<XrayStatus(char *, size_t, size_t *, XrayError **)>;
+
+jstring aether_snapshot_json(
+    JNIEnv *env,
+    const AetherJsonFunction &snapshot,
+    const char *invalid_length_message) {
+  size_t required = 0;
+  XrayError *error = nullptr;
+  XrayStatus status = snapshot(nullptr, 0, &required, &error);
+  if (!check_status(env, status, error)) {
+    return nullptr;
+  }
+
+  std::vector<char> buffer(required + 1, '\0');
+  size_t written = 0;
+  status = snapshot(buffer.data(), buffer.size(), &written, &error);
+  if (!check_status(env, status, error)) {
+    return nullptr;
+  }
+  if (written > required) {
+    throw_illegal_argument(env, invalid_length_message);
+    return nullptr;
+  }
+  return utf8_to_jstring(env, std::string_view(buffer.data(), written));
+}
+
+using AetherJobStartFunction =
+    std::function<XrayStatus(uint64_t *, XrayError **)>;
+
+jlong aether_start_job(JNIEnv *env, const AetherJobStartFunction &start) {
+  uint64_t job_id = 0;
+  XrayError *error = nullptr;
+  XrayStatus status = start(&job_id, &error);
+  if (!check_status(env, status, error)) {
+    return 0;
+  }
+  return static_cast<jlong>(job_id);
+}
+
+using AetherVoidFunction = std::function<XrayStatus(XrayError **)>;
+
+void aether_run_void(JNIEnv *env, const AetherVoidFunction &run) {
+  XrayError *error = nullptr;
+  XrayStatus status = run(&error);
+  check_status(env, status, error);
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_xrayrust_mobile_XrayCore_nativeAetherVersion(JNIEnv *env, jclass) try {
+  if (!ensure_aether_available(env)) {
+    return nullptr;
+  }
+  return aether_snapshot_json(
+      env,
+      [](char *buffer, size_t buffer_len, size_t *written, XrayError **error) {
+        return xray_aether_version(buffer, buffer_len, written, error);
+      },
+      "xray returned an invalid aether version length");
+} XRAY_JNI_CATCH_RETURN(env, nullptr)
+
+// Starts the whole Aether pipeline from a JSON array of CLI-arg strings —
+// the exact CLI the app already builds (AetherArgs) — and returns the job
+// id. Poll the job for {"state":"closed"} on a clean exit,
+// {"state":"stopped"} on cancel, or an error result on failure. One
+// session at a time; starting a second fails with InvalidArgument.
+extern "C" JNIEXPORT jlong JNICALL
+Java_org_xrayrust_mobile_XrayCore_nativeAetherCoreStart(
+    JNIEnv *env, jclass, jstring arguments_json) try {
+  if (!ensure_aether_available(env)) {
+    return 0;
+  }
+
+  std::string utf8_arguments;
+  if (!jstring_to_utf8(env, arguments_json, &utf8_arguments)) {
+    return 0;
+  }
+  return aether_start_job(
+      env,
+      [&utf8_arguments](uint64_t *job_id, XrayError **error) {
+        return xray_aether_core_start(utf8_arguments.c_str(), job_id, error);
+      });
+} XRAY_JNI_CATCH_RETURN(env, 0)
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_xrayrust_mobile_XrayCore_nativeAetherJobPoll(
+    JNIEnv *env, jclass, jlong job_id) try {
+  if (!ensure_aether_available(env)) {
+    return nullptr;
+  }
+  if (job_id <= 0) {
+    throw_illegal_argument(env, "aether job id must be positive");
+    return nullptr;
+  }
+  const uint64_t id = static_cast<uint64_t>(job_id);
+  return aether_snapshot_json(
+      env,
+      [id](char *buffer, size_t buffer_len, size_t *written, XrayError **error) {
+        return xray_aether_job_poll(id, buffer, buffer_len, written, error);
+      },
+      "xray returned an invalid aether job poll length");
+} XRAY_JNI_CATCH_RETURN(env, nullptr)
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_xrayrust_mobile_XrayCore_nativeAetherJobCancel(
+    JNIEnv *env, jclass, jlong job_id) try {
+  if (!ensure_aether_available(env)) {
+    return;
+  }
+  if (job_id <= 0) {
+    throw_illegal_argument(env, "aether job id must be positive");
+    return;
+  }
+  const uint64_t id = static_cast<uint64_t>(job_id);
+  aether_run_void(env, [id](XrayError **error) {
+    return xray_aether_job_cancel(id, error);
+  });
+} XRAY_JNI_CATCH_VOID(env)
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_xrayrust_mobile_XrayCore_nativeAetherJobFree(
+    JNIEnv *env, jclass, jlong job_id) try {
+  if (!ensure_aether_available(env)) {
+    return;
+  }
+  if (job_id <= 0) {
+    throw_illegal_argument(env, "aether job id must be positive");
+    return;
+  }
+  const uint64_t id = static_cast<uint64_t>(job_id);
+  aether_run_void(env, [id](XrayError **error) {
+    return xray_aether_job_free(id, error);
+  });
+} XRAY_JNI_CATCH_VOID(env)
+
+// Opens (provisioning if needed) the identity at payload["path"] as a job;
+// the done result carries {"identity": <id>, "summary": {...}}.
+extern "C" JNIEXPORT jlong JNICALL
+Java_org_xrayrust_mobile_XrayCore_nativeAetherIdentityOpen(
+    JNIEnv *env, jclass, jstring payload_json) try {
+  if (!ensure_aether_available(env)) {
+    return 0;
+  }
+
+  std::string utf8_payload;
+  if (!jstring_to_utf8(env, payload_json, &utf8_payload)) {
+    return 0;
+  }
+  return aether_start_job(
+      env,
+      [&utf8_payload](uint64_t *job_id, XrayError **error) {
+        return xray_aether_identity_open(utf8_payload.c_str(), job_id, error);
+      });
+} XRAY_JNI_CATCH_RETURN(env, 0)
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_xrayrust_mobile_XrayCore_nativeAetherIdentitySummary(
+    JNIEnv *env, jclass, jlong identity_id) try {
+  if (!ensure_aether_available(env)) {
+    return nullptr;
+  }
+  if (identity_id <= 0) {
+    throw_illegal_argument(env, "aether identity id must be positive");
+    return nullptr;
+  }
+  const uint64_t id = static_cast<uint64_t>(identity_id);
+  return aether_snapshot_json(
+      env,
+      [id](char *buffer, size_t buffer_len, size_t *written, XrayError **error) {
+        return xray_aether_identity_summary(id, buffer, buffer_len, written, error);
+      },
+      "xray returned an invalid aether identity summary length");
+} XRAY_JNI_CATCH_RETURN(env, nullptr)
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_xrayrust_mobile_XrayCore_nativeAetherIdentityFree(
+    JNIEnv *env, jclass, jlong identity_id) try {
+  if (!ensure_aether_available(env)) {
+    return;
+  }
+  if (identity_id <= 0) {
+    throw_illegal_argument(env, "aether identity id must be positive");
+    return;
+  }
+  const uint64_t id = static_cast<uint64_t>(identity_id);
+  aether_run_void(env, [id](XrayError **error) {
+    return xray_aether_identity_free(id, error);
+  });
+} XRAY_JNI_CATCH_VOID(env)
+
+// Starts an endpoint scan as a job; the done result carries
+// {"endpoint": "ip:port"}. Cancellable mid-scan.
+extern "C" JNIEXPORT jlong JNICALL
+Java_org_xrayrust_mobile_XrayCore_nativeAetherScanStart(
+    JNIEnv *env, jclass, jlong identity_id, jstring payload_json) try {
+  if (!ensure_aether_available(env)) {
+    return 0;
+  }
+  if (identity_id <= 0) {
+    throw_illegal_argument(env, "aether identity id must be positive");
+    return 0;
+  }
+
+  std::string utf8_payload;
+  if (!jstring_to_utf8(env, payload_json, &utf8_payload)) {
+    return 0;
+  }
+  const uint64_t id = static_cast<uint64_t>(identity_id);
+  return aether_start_job(
+      env,
+      [id, &utf8_payload](uint64_t *job_id, XrayError **error) {
+        return xray_aether_scan_start(id, utf8_payload.c_str(), job_id, error);
+      });
+} XRAY_JNI_CATCH_RETURN(env, 0)
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_org_xrayrust_mobile_XrayCore_nativeAetherVerifyStart(
+    JNIEnv *env, jclass, jlong identity_id, jstring payload_json) try {
+  if (!ensure_aether_available(env)) {
+    return 0;
+  }
+  if (identity_id <= 0) {
+    throw_illegal_argument(env, "aether identity id must be positive");
+    return 0;
+  }
+
+  std::string utf8_payload;
+  if (!jstring_to_utf8(env, payload_json, &utf8_payload)) {
+    return 0;
+  }
+  const uint64_t id = static_cast<uint64_t>(identity_id);
+  return aether_start_job(
+      env,
+      [id, &utf8_payload](uint64_t *job_id, XrayError **error) {
+        return xray_aether_verify_start(id, utf8_payload.c_str(), job_id, error);
+      });
+} XRAY_JNI_CATCH_RETURN(env, 0)
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_org_xrayrust_mobile_XrayCore_nativeAetherTunnelStart(
+    JNIEnv *env, jclass, jlong identity_id, jstring payload_json) try {
+  if (!ensure_aether_available(env)) {
+    return 0;
+  }
+  if (identity_id <= 0) {
+    throw_illegal_argument(env, "aether identity id must be positive");
+    return 0;
+  }
+
+  std::string utf8_payload;
+  if (!jstring_to_utf8(env, payload_json, &utf8_payload)) {
+    return 0;
+  }
+  const uint64_t id = static_cast<uint64_t>(identity_id);
+  return aether_start_job(
+      env,
+      [id, &utf8_payload](uint64_t *job_id, XrayError **error) {
+        return xray_aether_tunnel_start(id, utf8_payload.c_str(), job_id, error);
+      });
+} XRAY_JNI_CATCH_RETURN(env, 0)
+
+// Starts a --register run as a job; the job exits when every requested
+// identity is saved. The caller must still verify the identity files.
+extern "C" JNIEXPORT jlong JNICALL
+Java_org_xrayrust_mobile_XrayCore_nativeAetherRegisterStart(
+    JNIEnv *env, jclass, jstring payload_json) try {
+  if (!ensure_aether_available(env)) {
+    return 0;
+  }
+
+  std::string utf8_payload;
+  if (!jstring_to_utf8(env, payload_json, &utf8_payload)) {
+    return 0;
+  }
+  return aether_start_job(
+      env,
+      [&utf8_payload](uint64_t *job_id, XrayError **error) {
+        return xray_aether_register_start(utf8_payload.c_str(), job_id, error);
+      });
+} XRAY_JNI_CATCH_RETURN(env, 0)
+
+// --- Zero Trust (deferred by the app, but not lost) -----------------------
+// Thin pass-throughs, like the FFI: the app exposes none of this today.
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_org_xrayrust_mobile_XrayCore_nativeAetherTeamSignIn(
+    JNIEnv *env, jclass, jstring payload_json) try {
+  if (!ensure_aether_available(env)) {
+    return 0;
+  }
+
+  std::string utf8_payload;
+  if (!jstring_to_utf8(env, payload_json, &utf8_payload)) {
+    return 0;
+  }
+  return aether_start_job(
+      env,
+      [&utf8_payload](uint64_t *job_id, XrayError **error) {
+        return xray_aether_team_sign_in(utf8_payload.c_str(), job_id, error);
+      });
+} XRAY_JNI_CATCH_RETURN(env, 0)
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_org_xrayrust_mobile_XrayCore_nativeAetherTeamCodeRequest(
+    JNIEnv *env, jclass, jstring payload_json) try {
+  if (!ensure_aether_available(env)) {
+    return 0;
+  }
+
+  std::string utf8_payload;
+  if (!jstring_to_utf8(env, payload_json, &utf8_payload)) {
+    return 0;
+  }
+  return aether_start_job(
+      env,
+      [&utf8_payload](uint64_t *job_id, XrayError **error) {
+        return xray_aether_team_code_request(utf8_payload.c_str(), job_id, error);
+      });
+} XRAY_JNI_CATCH_RETURN(env, 0)
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_org_xrayrust_mobile_XrayCore_nativeAetherTeamCodeResend(
+    JNIEnv *env, jclass, jlong session_id) try {
+  if (!ensure_aether_available(env)) {
+    return 0;
+  }
+  if (session_id <= 0) {
+    throw_illegal_argument(env, "aether team session id must be positive");
+    return 0;
+  }
+  const uint64_t id = static_cast<uint64_t>(session_id);
+  return aether_start_job(env, [id](uint64_t *job_id, XrayError **error) {
+    return xray_aether_team_code_resend(id, job_id, error);
+  });
+} XRAY_JNI_CATCH_RETURN(env, 0)
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_org_xrayrust_mobile_XrayCore_nativeAetherTeamCodeSubmit(
+    JNIEnv *env, jclass, jlong session_id, jstring code) try {
+  if (!ensure_aether_available(env)) {
+    return 0;
+  }
+  if (session_id <= 0) {
+    throw_illegal_argument(env, "aether team session id must be positive");
+    return 0;
+  }
+
+  std::string utf8_code;
+  if (!jstring_to_utf8(env, code, &utf8_code)) {
+    return 0;
+  }
+  const uint64_t id = static_cast<uint64_t>(session_id);
+  jlong job_id = aether_start_job(
+      env,
+      [id, &utf8_code](uint64_t *job, XrayError **error) {
+        return xray_aether_team_code_submit(id, utf8_code.c_str(), job, error);
+      });
+  std::fill(utf8_code.begin(), utf8_code.end(), '\0');
+  return job_id;
+} XRAY_JNI_CATCH_RETURN(env, 0)
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_xrayrust_mobile_XrayCore_nativeAetherTeamSessionFree(
+    JNIEnv *env, jclass, jlong session_id) try {
+  if (!ensure_aether_available(env)) {
+    return;
+  }
+  if (session_id <= 0) {
+    throw_illegal_argument(env, "aether team session id must be positive");
+    return;
+  }
+  const uint64_t id = static_cast<uint64_t>(session_id);
+  aether_run_void(env, [id](XrayError **error) {
+    return xray_aether_team_session_free(id, error);
+  });
+} XRAY_JNI_CATCH_VOID(env)
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_xrayrust_mobile_XrayCore_nativeAetherTeamTokenSet(
+    JNIEnv *env, jclass, jstring token) try {
+  if (!ensure_aether_available(env)) {
+    return;
+  }
+
+  std::string utf8_token;
+  if (!jstring_to_utf8(env, token, &utf8_token)) {
+    return;
+  }
+  aether_run_void(env, [&utf8_token](XrayError **error) {
+    return xray_aether_team_token_set(utf8_token.c_str(), error);
+  });
+  // The token is a secret; wipe the bridge copy once the call returns.
+  std::fill(utf8_token.begin(), utf8_token.end(), '\0');
+} XRAY_JNI_CATCH_VOID(env)
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_xrayrust_mobile_XrayCore_nativeAetherTeamTokenClear(
+    JNIEnv *env, jclass) try {
+  if (!ensure_aether_available(env)) {
+    return;
+  }
+  aether_run_void(env, [](XrayError **error) {
+    return xray_aether_team_token_clear(error);
+  });
+} XRAY_JNI_CATCH_VOID(env)
+
+// Sets a process environment variable for the in-process Aether core. The
+// spawned core used to get these from its own environment
+// (SSL_CERT_DIR for the Android CA directories, HOME/TMPDIR); the
+// in-process core reads the app process environment instead, so the app
+// sets them here before starting a job. Plain libc, independent of the
+// FFI version, so it is not gated on Aether availability.
+extern "C" JNIEXPORT void JNICALL
+Java_org_xrayrust_mobile_XrayCore_nativeAetherSetEnvironmentVariable(
+    JNIEnv *env, jclass, jstring name, jstring value) try {
+  std::string utf8_name;
+  std::string utf8_value;
+  if (!jstring_to_utf8(env, name, &utf8_name) ||
+      !jstring_to_utf8(env, value, &utf8_value)) {
+    return;
+  }
+  if (utf8_name.empty() || utf8_name.find('=') != std::string::npos) {
+    throw_illegal_argument(env, "environment variable name must not be empty or hold '='");
+    return;
+  }
+  if (setenv(utf8_name.c_str(), utf8_value.c_str(), 1) != 0) {
+    throw_illegal_argument(env, "environment variable could not be set");
+    return;
+  }
+} XRAY_JNI_CATCH_VOID(env)
+
 
 #undef XRAY_JNI_CATCH_VOID
 #undef XRAY_JNI_CATCH_RETURN
