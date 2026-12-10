@@ -139,6 +139,7 @@ pub use socket_options::{
 };
 pub use system_records::{is_domain_name, RecordResolver, SrvRecord, SystemRecordResolver};
 pub use tcp::{connect_tcp_stream, connect_tcp_target};
+pub(crate) use tcp::canonicalize_socket_addr;
 pub use tls::{plain_tls_client_hello_bytes, TlsConnector, WarpTls};
 pub use utls_profiles::draw_modern_fingerprint;
 pub use websocket::{
