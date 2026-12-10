@@ -19,7 +19,9 @@ use crate::happy_eyeballs::{
 };
 use crate::kcp::KcpConfig;
 use crate::quic::{H3Congestion, H3QuicConfig};
-use crate::quic_carrier::{connect_quic_transport_candidates, H3ConnectConfig};
+use crate::quic_carrier::{
+    connect_quic_transport_candidates, move_udp_carrier, CarrierSocket, H3ConnectConfig,
+};
 use crate::utls_tls::TlsAlpnPolicy;
 use crate::websocket::{connect_httpupgrade, connect_websocket, HttpUpgradeConfig, WebSocketConfig};
 use crate::xdrive::{keep_alive_for, XdriveTransport};
@@ -682,27 +684,60 @@ impl TransportDialer {
                 // Validate the complete TLS shape before the proxy or the
                 // platform socket performs any I/O.
                 let prepared = self.tls.prepare_stream(tls_config, alpn_policy)?;
-                let stream = self
-                    .connect_tcp_carrier(original_target, candidates, happy_eyeballs)
-                    .await?;
-                match alpn_policy {
-                    // The raw transport hands this TLS session to VLESS
-                    // itself, so it is the session Vision unwraps into direct
-                    // mode, as REALITY's is.
-                    TlsAlpnPolicy::Raw => {
-                        self.tls
-                            .connect_prepared_penetrating_stream(stream, prepared)
-                            .await
-                    }
-                    // HTTP framing sits between this session and VLESS, so
-                    // Vision never reaches it: there Vision requires VLESS
-                    // encryption, and Direct strips only that layer.
-                    TlsAlpnPolicy::HttpClient
-                    | TlsAlpnPolicy::Http1Upgrade
-                    | TlsAlpnPolicy::Http2 => {
-                        self.tls.connect_prepared_stream(stream, prepared).await
+                // The handshake runs per candidate, not once on a single
+                // TCP winner: a first address that accepts TCP but fails
+                // TLS (wrong SNI/cert, DPI RST after ClientHello) must not
+                // kill a dial whose second address would have worked.
+                // Socket-protection failures stay fatal, as in the QUIC
+                // candidate race: retrying unprotected would leak the
+                // handshake outside the caller's routing boundary. A
+                // chained dialer resolves names at its far end, so its
+                // candidates are one dial, not a loop.
+                if self.resolved_tcp_connector.is_some() || candidates.len() < 2 {
+                    let stream = self
+                        .connect_tcp_carrier(original_target, candidates, happy_eyeballs)
+                        .await?;
+                    return self
+                        .tls
+                        .connect_prepared_with_policy(stream, &prepared, alpn_policy)
+                        .await;
+                }
+                let mut last_error = None;
+                for candidate in candidates {
+                    let single = std::slice::from_ref(candidate);
+                    let stream = match self
+                        .connect_tcp_carrier(original_target, single, None)
+                        .await
+                    {
+                        Ok(stream) => stream,
+                        Err(error) if is_socket_protection_error(&error) => {
+                            return Err(error);
+                        }
+                        Err(error) => {
+                            last_error = Some(error);
+                            continue;
+                        }
+                    };
+                    match self
+                        .tls
+                        .connect_prepared_with_policy(stream, &prepared, alpn_policy)
+                        .await
+                    {
+                        Ok(secured) => return Ok(secured),
+                        Err(error) if is_socket_protection_error(&error) => {
+                            return Err(error);
+                        }
+                        Err(error) => {
+                            // The socket is dropped with the failed
+                            // handshake; the next candidate gets a fresh
+                            // one.
+                            last_error = Some(error);
+                        }
                     }
                 }
+                Err(last_error.unwrap_or_else(|| {
+                    no_resolved_candidates_error(original_target)
+                }))
             }
             ConnectorConfig::Reality(reality_config) => {
                 if self.resolved_tcp_connector.is_some() {
@@ -966,6 +1001,13 @@ fn no_resolved_candidates_error(target: &Target) -> TransportError {
     }
 }
 
+/// Whether an error is a socket-protection failure: such a failure is
+/// fatal to a candidate loop, because retrying unprotected would leak
+/// the handshake outside the caller's VPN routing boundary.
+fn is_socket_protection_error(error: &TransportError) -> bool {
+    matches!(error, TransportError::SocketProtection(_))
+}
+
 // --- Transport layer -------------------------------------------------------
 // Moved from the deleted `stream/` tree. The variants now hold the flat
 // transports, and the pooled gRPC/XHTTP handles live here beside the
@@ -1155,7 +1197,27 @@ impl GrpcTransport {
                 }
             }
         };
-        let stream = flat.open_stream(&self.config, original_target).await?;
+        let stream = match flat.open_stream(&self.config, original_target).await {
+            Ok(stream) => stream,
+            Err(error) => {
+                // The flat pool evicts a dead connection itself; when it
+                // did, this slot's flat transport is spent too, so drop
+                // it and let the next flow build a fresh one. A live
+                // connection (e.g. a rejected call) keeps its slot.
+                if !flat
+                    .holds_connection_for(&self.config.authority.to_string())
+                    .await
+                {
+                    let mut pool = self.pool.lock().await;
+                    if let Some(held) = &*pool {
+                        if Arc::ptr_eq(held, &flat) {
+                            *pool = None;
+                        }
+                    }
+                }
+                return Err(error);
+            }
+        };
         Ok(Box::new(stream))
     }
 }
@@ -1194,10 +1256,9 @@ impl FlatGrpcCarrierDialer for GrpcCarrierDialer {
 /// A dial-ready XHTTP transport shared by every logical stream of one
 /// outbound.
 ///
-/// The flat session it dials is one logical stream, and the flat pool
-/// below is consulted on every open: it holds nothing reusable yet (see
-/// [`Self::open_stream`]), but the slot is where a future flat
-/// new-stream-on-a-pooled-connection API plugs in.
+/// The xmux pool below is consulted on every open: it holds the H2/H3
+/// connections fresh sessions released into it, and a pooled connection
+/// opens a new stream per flow (see [`Self::open_stream`]).
 #[derive(Clone)]
 pub struct XhttpTransport {
     config: XhttpConfig,
@@ -1309,12 +1370,14 @@ impl XhttpTransport {
     /// transport (and its xmux state) before DNS candidates and a per-attempt
     /// connector are available.
     ///
-    /// The flat pool is consulted first, but a flat session is one logical
-    /// stream: once its downlink ends it cannot open another, so nothing is
-    /// ever released back into it. Every open therefore dials a fresh
-    /// session until the flat engine grows a new-stream-on-a-pooled-connection
-    /// API. Each flow still works; the reuse the old XmuxManager gave H2/H3
-    /// connections is the deferred part, not the dial.
+    /// The xmux pool is consulted first: a pooled H2/H3 connection opens
+    /// a fresh stream on itself, so a flow reuses the connection instead
+    /// of dialling fresh. A pooled connection whose new stream fails is
+    /// dead, so it is dropped from the pool and the open falls through
+    /// to a fresh session. A fresh session releases its connection into
+    /// the pool right after dialling (H1 has none to release), under the
+    /// xmux counters (`max_request_times`, `max_reusable_secs`, and the
+    /// pool capacity from `max_connections`/`max_concurrency`).
     pub(crate) async fn open_stream(
         &self,
         dialer: &TransportDialer,
@@ -1324,18 +1387,27 @@ impl XhttpTransport {
         happy_eyeballs: Option<&HappyEyeballsConfig>,
     ) -> Result<BoxedTransportStream, TransportError> {
         if let Some(pooled) = self.xmux.acquire().await {
-            return Ok(Box::new(pooled));
+            match pooled.open_new_stream().await {
+                Ok(transport) => return Ok(Box::new(transport)),
+                Err(_) => {
+                    self.xmux.drop_connection(&pooled).await;
+                }
+            }
         }
-        self.open_session(
-            dialer,
-            connector,
-            original_target,
-            candidates,
-            happy_eyeballs,
-            None,
-        )
-        .await
-        .map(|transport| Box::new(transport) as BoxedTransportStream)
+        let transport = self
+            .open_session(
+                dialer,
+                connector,
+                original_target,
+                candidates,
+                happy_eyeballs,
+                None,
+            )
+            .await?;
+        if let Some(shared) = transport.shared_connection() {
+            self.xmux.release(shared).await;
+        }
+        Ok(Box::new(transport))
     }
 
     /// Opens a logical flow whose GET uses an independently configured pool
@@ -1447,9 +1519,9 @@ impl XhttpTransport {
     /// that answers, dialed through the masked-QUIC carrier: UDP masks,
     /// port-hopping and `realm` are applied at dial time, and the
     /// connection's congestion controller is installed once the handshake
-    /// completes. In-flight hops (a fresh socket mid-connection) are not
-    /// started here: the flat H3 session owns no hop-task handle, so a
-    /// connection keeps the carrier it dialed with until it closes.
+    /// completes. The in-flight hop task is started here too: at every
+    /// `udphop` interval and on every network change the carrier moves
+    /// to a fresh socket, and the task is aborted when the session ends.
     async fn open_h3_session(
         &self,
         dialer: &TransportDialer,
@@ -1465,18 +1537,19 @@ impl XhttpTransport {
         }
         let quic = &self.h3_quic;
         let material = dialer.h3_dial_material(connector, quic.chrome_parrot)?;
+        let protector = material.socket_protector.clone();
         let connect_config = H3ConnectConfig {
             // The race overwrites this per candidate; the first is the
             // placeholder for the single-candidate path.
             remote_addr: candidates[0],
             server_name: material.server_name,
             tls_config: material.tls_config,
-            socket_protector: material.socket_protector,
+            socket_protector: protector.clone(),
             quic: quic.as_ref().clone(),
             realm: quic.udp_realm.as_ref().map(|_| dialer.realm_env()),
             network_changes: Some(dialer.network_changes().clone()),
         };
-        let (endpoint, connection, _, _) = connect_quic_transport_candidates(
+        let (endpoint, connection, _, wire_peer) = connect_quic_transport_candidates(
             connect_config,
             b"h3",
             candidates,
@@ -1484,7 +1557,19 @@ impl XhttpTransport {
         )
         .await
         .map_err(|error| TransportError::Xhttp(error.to_string()))?;
-        keep_quic_endpoint_alive(endpoint, &connection);
+        // `None` when the connection neither hops on an interval nor
+        // follows network changes (including a `realm`/`xdns`/`xicmp`
+        // carrier, whose next socket needs a new introduction).
+        let hop = move_udp_carrier(
+            &endpoint,
+            &connection,
+            quic.hop_carrier(),
+            protector,
+            wire_peer,
+            CarrierSocket::Streams,
+            Some(dialer.network_changes()),
+        );
+        keep_quic_endpoint_alive(endpoint, &connection, hop);
         self.connect_h3_session(
             self.config.clone(),
             self.endpoint.authority.clone(),
@@ -1538,12 +1623,20 @@ impl FlatXhttpCarrierDialer for XhttpCarrierDialer {
 
 /// A quinn connection dies with its endpoint's socket, and the flat H3
 /// session keeps only the connection. Hold the endpoint in a task until
-/// the connection closes, so the session outlives the dial.
-fn keep_quic_endpoint_alive(endpoint: quinn::Endpoint, connection: &quinn::Connection) {
+/// the connection closes, so the session outlives the dial; abort the
+/// in-flight hop task with it, so no task outlives the session it moves.
+fn keep_quic_endpoint_alive(
+    endpoint: quinn::Endpoint,
+    connection: &quinn::Connection,
+    hop: Option<tokio::task::JoinHandle<()>>,
+) {
     let watch = connection.clone();
     tokio::spawn(async move {
         let _endpoint = endpoint;
         watch.closed().await;
+        if let Some(hop) = hop {
+            hop.abort();
+        }
     });
 }
 
