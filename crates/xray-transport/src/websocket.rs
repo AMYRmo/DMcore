@@ -554,8 +554,13 @@ impl AsyncRead for WebSocketStream {
             }
             return Poll::Ready(Ok(()));
         }
-        let mut fill = Box::pin(self.fill_read_buffer());
-        match fill.as_mut().poll(cx) {
+        // Drive the fill future in its own scope and drop it before
+        // draining the read buffer: it borrows `self` mutably.
+        let filled = {
+            let mut fill = Box::pin(self.fill_read_buffer());
+            fill.as_mut().poll(cx)
+        };
+        match filled {
             Poll::Ready(Ok(0)) => Poll::Ready(Ok(())),
             Poll::Ready(Ok(_)) => {
                 let available = &self.read_buffer[self.read_offset..];
@@ -588,8 +593,13 @@ impl AsyncWrite for WebSocketStream {
         }
         // Heartbeat first, on the same poll, so a ping never waits behind
         // application data.
-        let mut ping = Box::pin(self.maybe_ping());
-        if let Poll::Ready(result) = ping.as_mut().poll(cx) {
+        // Drive the heartbeat future in its own scope and drop it before
+        // writing: it borrows `self` mutably, as does the write below.
+        let ping_result = {
+            let mut ping = Box::pin(self.maybe_ping());
+            ping.as_mut().poll(cx)
+        };
+        if let Poll::Ready(result) = ping_result {
             result?;
         } else {
             return Poll::Pending;
