@@ -1684,6 +1684,7 @@ impl UdpSession {
 /// server address, so an unknown method or a bad password encoding fails at
 /// config time, never at core start. Shadowsocks traffic is always AEAD
 /// encrypted, so there is no plaintext gate here.
+#[derive(Debug)]
 pub struct ShadowsocksOutbound {
     tag: String,
     server: TargetAddr,
