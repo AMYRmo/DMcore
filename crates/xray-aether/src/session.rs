@@ -21,8 +21,12 @@
 // process-global env vars (`AETHER_CONFIG`, `AETHER_SOCKS`, …), so two
 // concurrent sessions would fight over the same globals — and the app
 // itself is a singleton (`AetherEngine`). [`Session::start`] therefore
-// fails while another session is live; register/scan/identity jobs do
-// not take the guard, because they run without listeners.
+// fails while another session is live; a `--register` job takes the same
+// guard ([`register::register_start`]), because it too runs `parse_args`
+// → `run_with` on the same process-global env and would otherwise
+// rewrite a live session's vars mid-run. Scan/identity jobs do not take
+// the guard: they run without listeners and, since audit-1029, every
+// job-starting bridge function clears all `AETHER_*` vars first.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -49,12 +53,29 @@ pub enum JobState {
 #[derive(Debug)]
 pub struct Job {
     id: u64,
+    /// True when this job holds the single-session guard (a `--register`
+    /// job started through [`crate::register::register_start`]). The
+    /// guard is released when the job is freed or dropped, so a register
+    /// job can never wedge it; a session job never sets this, because
+    /// [`Session`] owns the guard itself.
+    holds_session_guard: bool,
 }
 
 impl Job {
     /// Wraps a job id the vendored core returned.
     pub fn new(id: u64) -> Self {
-        Job { id }
+        Job {
+            id,
+            holds_session_guard: false,
+        }
+    }
+
+    /// Wraps a job id for a job that took the single-session guard.
+    pub(crate) fn new_with_session_guard(id: u64) -> Self {
+        Job {
+            id,
+            holds_session_guard: true,
+        }
     }
 
     /// The vendored core's job id.
@@ -116,10 +137,23 @@ impl Job {
         bridge::job_cancel(self.id)
     }
 
-    /// Frees the job's registry slot (cancelling it first, as the
+    /// Frees a job's registry slot (cancelling it first, as the
     /// vendored core does). Consumes the job.
     pub fn free(self) -> Result<(), AetherError> {
         bridge::job_free(self.id)
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        // A register job holds the single-session guard for its lifetime;
+        // releasing it here (as well as on the free path, which consumes
+        // the job and drops it right after) keeps a dropped handle from
+        // wedging every later session. Session jobs never set the flag.
+        if self.holds_session_guard {
+            self.holds_session_guard = false;
+            SESSION_ACTIVE.store(false, Ordering::SeqCst);
+        }
     }
 }
 
@@ -127,6 +161,24 @@ impl Job {
 /// holding a lock across the session, keeps a crashed session from
 /// wedging the guard forever: [`Session::drop`] always releases it.
 static SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Tries to take the single-session guard for a `--register` job. A
+/// register job rewrites the same process-global `AETHER_*` vars a live
+/// session runs on, so it must never run beside one. Returns false while
+/// a session is live; the caller must not start the job then.
+pub(crate) fn try_take_register_guard() -> bool {
+    SESSION_ACTIVE
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+}
+
+/// Releases the single-session guard taken by
+/// [`try_take_register_guard`], for the paths where the job never
+/// started (bad argv, failed start). A started job's guard is released
+/// by [`Job::free`] / `Job`'s `Drop` instead.
+pub(crate) fn release_register_guard() {
+    SESSION_ACTIVE.store(false, Ordering::SeqCst);
+}
 
 /// One WARP session: a `core_start` job plus the single-session guard.
 ///
