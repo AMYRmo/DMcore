@@ -21,7 +21,7 @@ use std::{
 };
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use xray_routing::{Network, Target, TargetAddr};
+use xray_routing::{Target, TargetAddr};
 
 use crate::{BoxedStream, Outbound, OutboundError};
 use std::future::Future;
