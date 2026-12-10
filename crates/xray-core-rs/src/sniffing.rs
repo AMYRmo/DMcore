@@ -59,6 +59,13 @@ pub fn classify_first_payload(payload: &[u8]) -> SniffedDestination {
 /// Sniffs one stream: reads up to `SNIFF_MAX_BYTES` (with a timeout),
 /// classifies them, and returns the bytes alongside the result so the
 /// caller can replay them into the flow.
+///
+/// Reads loop until the buffered bytes settle the classification or the
+/// timeout fires (audit-1029 m26): a ClientHello split across TCP
+/// segments, or an HTTP head split across reads, used to yield no SNI /
+/// no Host because only the first read was inspected. Opaque traffic
+/// still returns after the first read — see
+/// [`sniffing_buffer_complete`].
 pub async fn sniff_stream<S>(
     stream: &mut S,
     config: &InboundSniffingConfig,
@@ -69,13 +76,24 @@ where
     if !config.enabled {
         return (Vec::new(), SniffedDestination::None);
     }
-    let mut buf = vec![0u8; SNIFF_MAX_BYTES];
-    let read = tokio::time::timeout(SNIFF_TIMEOUT, stream.read(&mut buf)).await;
-    let n = match read {
-        Ok(Ok(n)) => n,
-        _ => 0,
-    };
-    buf.truncate(n);
+    let deadline = std::time::Instant::now() + SNIFF_TIMEOUT;
+    let mut buf = Vec::new();
+    loop {
+        if buf.len() >= SNIFF_MAX_BYTES || sniffing_buffer_complete(&buf) {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let mut chunk = vec![0u8; (SNIFF_MAX_BYTES - buf.len()).min(2048)];
+        let read = tokio::time::timeout(remaining, stream.read(&mut chunk)).await;
+        match read {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => buf.extend_from_slice(&chunk[..n]),
+            _ => break,
+        }
+    }
     let mut destination = classify_first_payload(&buf);
     // Respect the exclusion lists: an excluded domain/IP sniffs to
     // nothing, so the flow routes by its original target.
@@ -85,6 +103,46 @@ where
         }
     }
     (buf, destination)
+}
+
+/// Whether the bytes buffered so far settle sniffing: either they hold
+/// a complete TLS record / HTTP head, or they can no longer be either
+/// (so an opaque first read returns at once instead of waiting out the
+/// whole sniff timeout). Shared with the TUN bridge, which peeks the
+/// same way over its stack -> bridge channel.
+pub fn sniffing_buffer_complete(buf: &[u8]) -> bool {
+    if buf.is_empty() {
+        return false;
+    }
+    if buf.len() >= 5 && buf[0] == 0x16 && buf[1] == 0x03 {
+        // TLS record: complete once the whole record arrived.
+        let record_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+        return buf.len() >= 5 + record_len;
+    }
+    if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+        // HTTP head: complete once the header terminator arrived.
+        return true;
+    }
+    // Not TLS (first bytes rule it out) and not HTTP yet: give up once
+    // the buffered prefix can no longer grow into a known HTTP method.
+    const HTTP_METHODS: [&[u8]; 8] = [
+        b"GET", b"POST", b"PUT", b"DELETE", b"HEAD", b"OPTIONS", b"PATCH", b"CONNECT",
+    ];
+    if buf.len() >= 2 && (buf[0] != 0x16 || buf[1] != 0x03) {
+        let could_be_http = HTTP_METHODS.iter().any(|method| {
+            // Still a prefix of a method, or a whole method followed by
+            // the request-line space ("GETX" is not HTTP: the byte after
+            // the method must be a space).
+            (buf.len() <= method.len() && method.starts_with(buf))
+                || (buf.len() > method.len()
+                    && buf.starts_with(*method)
+                    && buf[method.len()] == b' ')
+        });
+        if !could_be_http {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether the sniffed destination is one the config wants to override
@@ -191,7 +249,12 @@ pub fn parse_http_host(payload: &[u8]) -> Option<String> {
         if line.is_empty() {
             break;
         }
-        if let Some(value) = line.strip_prefix("Host:").or_else(|| line.strip_prefix("host:")) {
+        // Header names are case-insensitive (audit-1029 m26): "HOST:",
+        // "HoSt:" and "Host:" are the same header.
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("host") {
             let host = value.trim();
             let host = host.split(':').next().unwrap_or(host);
             if !host.is_empty() {
@@ -231,6 +294,35 @@ mod tests {
             classify_first_payload(payload),
             SniffedDestination::HttpHost("example.com".to_owned())
         );
+    }
+
+    #[test]
+    fn http_host_header_is_case_insensitive() {
+        // Header names are case-insensitive (audit-1029 m26).
+        for header in ["HOST:", "HoSt:", "host:"] {
+            let payload = format!("GET / HTTP/1.1\r\n{header} example.com\r\n\r\n");
+            assert_eq!(
+                classify_first_payload(payload.as_bytes()),
+                SniffedDestination::HttpHost("example.com".to_owned()),
+                "header {header} was not recognised"
+            );
+        }
+    }
+
+    #[test]
+    fn split_tls_record_is_not_complete_until_whole() {
+        // A ClientHello split across reads must not count as complete
+        // until the full record arrived (audit-1029 m26).
+        let partial = [0x16u8, 0x03, 0x03, 0x00, 0x10, 0x01];
+        assert!(!sniffing_buffer_complete(&partial));
+        let mut whole = partial.to_vec();
+        whole.resize(5 + 0x10, 0);
+        assert!(sniffing_buffer_complete(&whole));
+        // Opaque traffic settles after the first read.
+        assert!(sniffing_buffer_complete(b"\x00\x01\x02\x03"));
+        // A partial HTTP method keeps reading; a non-method gives up.
+        assert!(!sniffing_buffer_complete(b"GE"));
+        assert!(sniffing_buffer_complete(b"SSH-2.0-OpenSSH"));
     }
 
     #[test]
