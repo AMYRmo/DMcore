@@ -189,6 +189,11 @@ struct TcpFlowState {
     local: IpEndpoint,
     remote: IpEndpoint,
     opened_at: StdInstant,
+    /// SYN -> accept time, measured in `accept_ready_tcp_flows`
+    /// (audit-1029 m31: the flow summary used to hardcode this as 0).
+    /// Named `..._at_accept` because the `open_duration_ms(now)` method
+    /// below measures the total lifetime, not the open time.
+    open_duration_ms_at_accept: u64,
     first_byte_at: Option<StdInstant>,
     remote_read_bytes: u64,
     ms_to_64kib: u64,
@@ -201,11 +206,20 @@ struct TcpFlowState {
 }
 
 impl TcpFlowState {
-    fn new(local: IpEndpoint, remote: IpEndpoint, now: StdInstant) -> Self {
+    /// `open_duration_ms_at_accept` is the SYN -> accept time measured
+    /// by the caller (audit-1029 m31: the flow summary used to hardcode
+    /// this as 0).
+    fn new(
+        local: IpEndpoint,
+        remote: IpEndpoint,
+        now: StdInstant,
+        open_duration_ms_at_accept: u64,
+    ) -> Self {
         Self {
             local,
             remote,
             opened_at: now,
+            open_duration_ms_at_accept,
             first_byte_at: None,
             remote_read_bytes: 0,
             ms_to_64kib: 0,
@@ -395,13 +409,12 @@ impl TunStack {
     /// Feeds one host packet into the stack. ICMP echo is answered here,
     /// UDP is parsed and emitted as an event, TCP SYNs create listeners on
     /// demand and everything else goes to the smoltcp device.
+    ///
+    /// ICMP echo is answered *before* the admission gate (audit-1029
+    /// m38): admission only understands TCP/UDP, so gating first made
+    /// ping stop working the moment any admission policy was installed.
     pub async fn process_packet(&mut self, packet: Bytes) -> TunPacketOutcome {
         if !valid_tun_ip_packet(&packet) {
-            return TunPacketOutcome::Continue {
-                tcp_stack_dirty: false,
-            };
-        }
-        if self.admission.is_some() && !supported_packet(&packet) {
             return TunPacketOutcome::Continue {
                 tcp_stack_dirty: false,
             };
@@ -414,6 +427,11 @@ impl TunStack {
                         tcp_stack_dirty: false,
                     }
                 }
+            };
+        }
+        if self.admission.is_some() && !supported_packet(&packet) {
+            return TunPacketOutcome::Continue {
+                tcp_stack_dirty: false,
             };
         }
         if let Some(udp_packet) = parse_udp_packet(&packet) {
@@ -626,6 +644,22 @@ impl TunStack {
         }
     }
 
+    /// Same as [`Self::udp_port_unreachable`], but for a flow the driver
+    /// only knows by endpoints + payload (audit-1029 m37): the driver
+    /// rebuilds the host's UDP packet and answers it with ICMP port
+    /// unreachable, so the host app fails fast instead of waiting out
+    /// its own timeout. Oversize rebuilds are dropped silently.
+    pub async fn udp_port_unreachable_for(
+        &self,
+        source: IpEndpoint,
+        destination: IpEndpoint,
+        payload: &[u8],
+    ) {
+        if let Some(packet) = build_udp_packet(source, destination, payload) {
+            self.udp_port_unreachable(&packet).await;
+        }
+    }
+
     /// Mutable access to a TCP socket by handle, or `None` when the handle
     /// names no socket in the set. The vendored smoltcp `SocketSet::get_mut`
     /// returns `&mut T` directly and panics on an unknown handle, so the
@@ -810,8 +844,10 @@ impl TunStack {
             let open_ms = now.duration_since(syn_at).as_millis() as u64;
             self.tun
                 .record_tcp_open_timing(open_ms, remote.port == 443);
-            self.flows
-                .insert(handle, TcpFlowState::new(local, remote, syn_at));
+            self.flows.insert(
+                handle,
+                TcpFlowState::new(local, remote, syn_at, open_ms),
+            );
             self.events.push_back(TunStackEvent::TcpAccepted {
                 handle,
                 local,
@@ -886,7 +922,7 @@ impl TunStack {
                 outbound_tag: None,
                 closed: true,
                 duration_ms: state.open_duration_ms(now),
-                open_duration_ms: 0,
+                open_duration_ms: state.open_duration_ms_at_accept,
                 first_byte_duration_ms: state.first_byte_duration_ms(),
                 remote_read_bytes: state.remote_read_bytes,
                 ms_to_64kib: state.ms_to_64kib,
