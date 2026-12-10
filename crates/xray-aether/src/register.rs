@@ -100,7 +100,7 @@ impl RegisterKind {
             RegisterKind::Masque => vec![files.masque()],
             RegisterKind::GoolClassic => vec![files.wg(), files.wg_secondary()],
             RegisterKind::Mim => vec![files.masque(), files.masque_secondary()],
-            RegisterKind::Gool => vec![files.masque_gool()],
+            RegisterKind::Gool => vec![files.masque(), files.masque_gool()],
         }
     }
 }
@@ -292,11 +292,35 @@ pub struct RegisterOutcome {
 }
 
 /// Starts a registration as a job. The caller polls it (or uses
-/// [`register_wait`] / [`register_blocking`]).
+/// [`register_wait`] / [`register_blocking`]). Takes the single-session
+/// guard first: a `--register` run rewrites the same process-global
+/// `AETHER_*` vars a live session runs on, so it refuses while a session
+/// is live. The returned [`Job`] holds the guard until it is freed or
+/// dropped — except through the FFI, where the Rust handle is dropped
+/// right after the job id is taken, so there the guard is a start-time
+/// check and the caller (the app's `oneShotActive` serialisation) owns
+/// the exclusion for the job's lifetime.
 pub fn register_start(request: &RegisterRequest) -> Result<Job, AetherError> {
-    let argv = request.argv()?;
-    let id = bridge::core_start(&argv)?;
-    Ok(Job::new(id))
+    if !crate::session::try_take_register_guard() {
+        return Err(AetherError::InvalidArgument(
+            "an aether session is already running; a register job cannot run beside it"
+                .to_string(),
+        ));
+    }
+    let argv = match request.argv() {
+        Ok(argv) => argv,
+        Err(err) => {
+            crate::session::release_register_guard();
+            return Err(err);
+        }
+    };
+    match bridge::core_start(&argv) {
+        Ok(id) => Ok(Job::new_with_session_guard(id)),
+        Err(err) => {
+            crate::session::release_register_guard();
+            Err(err)
+        }
+    }
 }
 
 /// Waits for a registration job, up to `timeout`. The job must be in the
