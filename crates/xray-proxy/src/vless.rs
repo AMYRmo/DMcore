@@ -1581,6 +1581,36 @@ impl VlessOutbound {
             flow: self.flow.clone(),
         }
     }
+
+    /// Opens the Mux.Cool parent over an already-dialled carrier: the
+    /// request carries command Mux to `v1.mux.cool:9527` and no
+    /// destination — Mux frames carry each child's target. The core's
+    /// Mux pool calls this, not [`Outbound::wrap`]. Mirrors
+    /// [`Outbound::wrap`] except for the request: a Vision flow still
+    /// gets its Vision stream (TCP mux on Vision is rejected at
+    /// factory time by `check_mux`, but the UDP parent may be Vision).
+    pub fn wrap_mux<'a>(
+        &'a self,
+        mut carrier: BoxedStream,
+    ) -> Pin<Box<dyn Future<Output = io::Result<BoxedStream>> + Send + 'a>> {
+        Box::pin(async move {
+            let request = self.mux_request();
+            let header = Zeroizing::new(
+                encode_request_header(&request)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+            );
+            carrier.write_all(&header).await?;
+            carrier.flush().await?;
+            let response = VlessResponseStream::new(carrier);
+            if self.is_vision() {
+                let user_id = *self.user_id.as_bytes();
+                let vision = VisionStream::new(response, user_id, self.vision_seed);
+                Ok(Box::pin(vision) as BoxedStream)
+            } else {
+                Ok(Box::pin(response) as BoxedStream)
+            }
+        })
+    }
 }
 
 impl Outbound for VlessOutbound {
