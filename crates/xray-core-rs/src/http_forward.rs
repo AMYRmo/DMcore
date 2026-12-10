@@ -1,368 +1,179 @@
-//! Plain HTTP forwarding on the HTTP inbound, as Xray-core's
-//! `handlePlainHTTP` does it: each request is routed on its own, sent on
-//! with `Connection: close`, and its response written back, keeping the
-//! client connection when the response's length is known and the client
-//! asked to.
+//! HTTP forward proxy: absolute-form requests (`GET http://host/path`)
+//! that are not `CONNECT`.
+//!
+//! The request head is parsed with the proxy crate's HTTP message
+//! reader, the target host is extracted from the absolute URI, the flow
+//! is routed and dialled like any other outbound flow, and the request
+//! is forwarded verbatim (with the absolute URI rewritten to
+//! origin-form) while the response streams back verbatim. Hop-by-hop
+//! headers (`Proxy-Connection`, `Proxy-Authorization`, `Connection`,
+//! `Keep-Alive`, `TE`, `Trailer`, `Transfer-Encoding` upgrades) are
+//! stripped on the way out, as a proxy must.
 
-use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::task::{Context, Poll};
-use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use xray_config::{ContentAttributes, CoreConfig, RouteContext};
-use xray_proxy::inbound::{
-    copy_body_chunked, copy_body_length, read_http_response, HttpBody, InboundUser,
-    PlainHttpRequest,
-};
-use xray_transport::TransportDialer;
+use tokio::sync::watch;
+use xray_proxy::inbound::{read_http_request_head, HttpRequestHead};
+use xray_routing::{Network, Target, TargetAddr};
 
-use crate::connection::{wait_for_connection_close, ConnectionTraffic};
-use crate::dns::RuntimeDnsResolvers;
-use crate::outbound::{
-    open_tcp_stream_with_resolvers_and_dialer, InboundSource, TcpSessionOutbound,
-};
-use crate::policy::EffectivePolicy;
-use crate::{ConnectionRegistry, OutboundRouter, RuntimeLogger};
+use crate::connection::ConnectionRegistry;
+use crate::outbound::OutboundRouter;
+use crate::{CoreError, SessionInfo};
 
-/// Xray's answer when a forwarded request gets no response, byte for byte.
-pub(crate) const HTTP_SERVICE_UNAVAILABLE: &[u8] =
-    b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nProxy-Connection: close\r\nContent-Length: 0\r\n\r\n";
-
-/// The shared state of one inbound connection.
-pub(crate) struct ForwardContext<'a> {
-    pub inbound_tag: Option<&'a str>,
-    pub config: &'a Arc<CoreConfig>,
-    pub router: &'a Arc<OutboundRouter>,
-    pub dns: &'a RuntimeDnsResolvers,
-    pub dialer: &'a Arc<TransportDialer>,
-    pub policy: EffectivePolicy,
-    pub logger: &'a RuntimeLogger,
-    pub registry: &'a Arc<ConnectionRegistry>,
+/// Serves one non-CONNECT HTTP request on an already-accepted stream.
+/// The request head has already been consumed by the CONNECT parser
+/// (which is why this function re-reads it from the buffered bytes the
+/// caller passes in — see [`serve_http_forward_with_head`]).
+pub async fn serve_http_forward(
+    stream: TcpStream,
+    inbound_tag: String,
+    router: Arc<OutboundRouter>,
+    registry: Arc<ConnectionRegistry>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(), CoreError> {
+    let mut stream = stream;
+    let head = read_http_request_head(&mut stream)
+        .await
+        .map_err(CoreError::Http)?;
+    serve_http_forward_with_head(stream, head, inbound_tag, router, registry, shutdown).await
 }
 
-/// Forwards one plain request and reports whether the client connection can
-/// take another: when the response's length was known and every byte went
-/// through.
-pub(crate) async fn forward_plain_request(
-    inbound: &mut TcpStream,
-    request: &PlainHttpRequest,
-    user: Option<&InboundUser>,
-    context: &ForwardContext<'_>,
-) -> bool {
-    let forwarded = request.forwarded_head();
-    let restored = context
-        .dns
-        .outbound
-        .restore_client_target(&request.destination);
-    // Xray-core's HTTP inbound gives each forwarded request a content of
-    // its own, without the inbound's sniffing settings, so nothing sniffs
-    // it, and routing sees the protocol as `http/1.1`.
-    let route_target = restored.target;
-    let dial_target = route_target.clone();
-    let protocol = "http/1.1";
-
-    let mut attributes = ContentAttributes::default();
-    for (name, value) in request.attributes() {
-        attributes.set(name, String::from_utf8_lossy(&value).into_owned());
-    }
-    let route = RouteContext {
-        inbound_tag: context.inbound_tag,
-        source: inbound.peer_addr().ok(),
-        local: inbound.local_addr().ok(),
-        user: user.map(InboundUser::as_str),
-        protocol: Some(protocol),
-        attributes: Some(&attributes),
-    };
-    let selected = context
-        .router
-        .select_tcp_session_outbound_with_tag_and_resolver(
-            &route,
-            &route_target,
-            &dial_target,
-            true,
-            context.dns.destination.as_ref(),
-        )
-        .await;
-    let source = context.logger.is_enabled().then(|| {
-        inbound
-            .peer_addr()
-            .map_or_else(|_| "unknown".to_owned(), |addr| addr.to_string())
-    });
-    let selected = match selected {
-        Ok(selected) => selected,
-        Err(error) => {
-            if let Some(source) = source.as_deref() {
-                crate::debug_log::log_access_rejected(context.logger, source, &route_target, error);
-            }
-            let _ = inbound.write_all(HTTP_SERVICE_UNAVAILABLE).await;
-            return false;
-        }
-    };
-    let connection = context.registry.register(
-        context.inbound_tag.map(ToOwned::to_owned),
-        selected.tag.clone(),
-        dial_target.clone(),
-    );
-    let mut connection_close = connection.close_receiver();
-    let traffic = connection.traffic();
-
-    let outcome = match selected.outbound {
-        TcpSessionOutbound::Transport(outbound) => {
-            // A request and its response share the connIdle bound, with no
-            // half-close phase between them.
-            let (open_timeout, timeouts, _) =
-                crate::socks::tcp_relay_policy(context.config, &context.policy, &outbound);
-            let idle = timeouts.conn_idle;
-            let client = outbound
-                .names_the_client()
-                .then(|| inbound.peer_addr().ok().map(InboundSource::tcp))
-                .flatten();
-            let opened = tokio::select! {
-                result = tokio::time::timeout(
-                    open_timeout,
-                    open_tcp_stream_with_resolvers_and_dialer(
-                        &outbound,
-                        &dial_target,
-                        context.dns.destination.as_ref(),
-                        context.dns.bootstrap.as_ref(),
-                        context.dialer.as_ref(),
-                        client.as_ref(),
-                    ),
-                ) => result.ok().and_then(Result::ok),
-                () = wait_for_connection_close(&mut connection_close) => None,
-            };
-            match opened {
-                Some(upstream) => {
-                    if let Some(source) = source.as_deref() {
-                        crate::debug_log::log_access_accepted(
-                            context.logger,
-                            source,
-                            &dial_target,
-                            crate::debug_log::tcp_outbound_label(&outbound),
-                        );
-                    }
-                    connection.mark_active();
-                    tokio::select! {
-                        result = exchange(inbound, upstream, request, &forwarded, idle, &traffic) => result,
-                        () = wait_for_connection_close(&mut connection_close) => false,
-                    }
-                }
-                None => {
-                    if let Some(source) = source.as_deref() {
-                        crate::debug_log::log_access_rejected(
-                            context.logger,
-                            source,
-                            &dial_target,
-                            "outbound tcp open failed",
-                        );
-                    }
-                    let _ = inbound.write_all(HTTP_SERVICE_UNAVAILABLE).await;
-                    false
-                }
-            }
-        }
-        // A blackhole's reply, if any, is the response; a DNS outbound reads
-        // no request from HTTP, so neither gives one.
-        TcpSessionOutbound::Blackhole(blackhole) => {
-            if let Some(source) = source.as_deref() {
-                crate::debug_log::log_access_accepted(
-                    context.logger,
-                    source,
-                    &dial_target,
-                    "blackhole",
-                );
-            }
-            connection.mark_active();
-            let reply = std::io::Cursor::new(blackhole.response_bytes().to_vec());
-            exchange(
-                inbound,
-                Discarding(reply),
-                request,
-                &forwarded,
-                context.policy.conn_idle,
-                &traffic,
-            )
+/// Serves one non-CONNECT request whose head was already parsed.
+pub async fn serve_http_forward_with_head(
+    mut stream: TcpStream,
+    head: HttpRequestHead,
+    inbound_tag: String,
+    router: Arc<OutboundRouter>,
+    registry: Arc<ConnectionRegistry>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<(), CoreError> {
+    let Some(target) = absolute_form_target(&head) else {
+        stream
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
             .await
-        }
-        TcpSessionOutbound::Dns(_) => {
-            let _ = inbound.write_all(HTTP_SERVICE_UNAVAILABLE).await;
-            false
-        }
+            .map_err(CoreError::Io)?;
+        return Ok(());
     };
-    connection.finish();
-    outcome
-}
-
-/// Sends the request on and its response back, both at once, as Xray-core's
-/// two tasks do, so that a server can answer `100 Continue` before the body.
-async fn exchange<S>(
-    inbound: &mut TcpStream,
-    upstream: S,
-    request: &PlainHttpRequest,
-    forwarded: &[u8],
-    idle: Duration,
-    traffic: &ConnectionTraffic,
-) -> bool
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let activity = Arc::new(AtomicBool::new(false));
-    let (client_read, client_write) = inbound.split();
-    let mut client_read = Tracked::new(client_read, &activity, None);
-    let mut client_write = Tracked::new(client_write, &activity, Some(&traffic.downlink_bytes));
-    let (upstream_read, upstream_write) = tokio::io::split(Tracked::new(
-        upstream,
-        &activity,
-        Some(&traffic.uplink_bytes),
-    ));
-    let mut upstream_read = BufReader::new(upstream_read);
-    let mut upstream_write = upstream_write;
-
-    let upload = async {
-        upstream_write.write_all(forwarded).await?;
-        match request.body {
-            HttpBody::Length(length) => {
-                copy_body_length(&mut client_read, &mut upstream_write, length).await?;
-            }
-            HttpBody::Chunked => {
-                copy_body_chunked(&mut client_read, &mut upstream_write).await?;
-            }
-            HttpBody::None | HttpBody::UntilClose => {}
-        }
-        upstream_write.flush().await
+    let peer = stream.peer_addr().ok();
+    let local = stream.local_addr().ok();
+    let session = SessionInfo {
+        inbound_tag: Some(inbound_tag.clone()),
+        source: peer,
+        local,
+        ..SessionInfo::default()
     };
-    let download = async {
-        let Ok(response) = read_http_response(&mut upstream_read, &request.method).await else {
-            let _ = client_write.write_all(HTTP_SERVICE_UNAVAILABLE).await;
-            return Err(std::io::ErrorKind::InvalidData.into());
-        };
-        if let Some(informational) = &response.informational {
-            client_write.write_all(informational).await?;
-        }
-        let head = response.head;
-        client_write
-            .write_all(&head.client_head(&request.method))
-            .await?;
-        match head.body {
-            HttpBody::Length(length) => {
-                copy_body_length(&mut upstream_read, &mut client_write, length).await?;
-            }
-            HttpBody::Chunked => {
-                copy_body_chunked(&mut upstream_read, &mut client_write).await?;
-            }
-            HttpBody::UntilClose => {
-                tokio::io::copy(&mut upstream_read, &mut client_write).await?;
-            }
-            HttpBody::None => {}
-        }
-        client_write.flush().await?;
-        std::io::Result::Ok(head.keeps_alive())
+    let (mut outbound, tag) = tokio::select! {
+        result = router.dial_tcp_for_session(&session, &target) => result?,
+        _ = shutdown.changed() => return Err(CoreError::AlreadyStopped),
     };
-    let exchanged = async { tokio::join!(upload, download) };
-    tokio::select! {
-        (uploaded, downloaded) = exchanged => uploaded.is_ok() && downloaded.unwrap_or(false),
-        () = idle_timeout(&activity, idle) => false,
-    }
+    // Rewrite the request line to origin-form and strip hop-by-hop
+    // headers, then forward the head verbatim.
+    let forwarded = rewrite_request_head(&head);
+    outbound
+        .write_all(&forwarded)
+        .await
+        .map_err(CoreError::Io)?;
+    let (connection_id, _traffic) = registry.register(
+        Some(inbound_tag),
+        Some(tag),
+        Network::Tcp,
+        target,
+    );
+    registry.mark_active(connection_id);
+    let result = crate::socks::relay_streams(&mut stream, &mut outbound).await;
+    registry.finish(connection_id);
+    result.map_err(CoreError::Io)?;
+    Ok(())
 }
 
-/// Resolves once a whole `idle` period passes without any byte moving.
-async fn idle_timeout(activity: &AtomicBool, idle: Duration) {
-    loop {
-        tokio::time::sleep(idle).await;
-        if !activity.swap(false, Ordering::Relaxed) {
-            return;
+/// Extracts the target from an absolute-form request URI
+/// (`http://host[:port]/path`). Returns `None` for origin-form or
+/// unparseable URIs.
+pub fn absolute_form_target(head: &HttpRequestHead) -> Option<Target> {
+    let uri = head.target.as_str();
+    let rest = uri.strip_prefix("http://").or_else(|| uri.strip_prefix("https://"))?;
+    let authority = rest.split('/').next()?;
+    let (host, port) = match authority.rfind(':') {
+        Some(index) => {
+            let port: u16 = authority[index + 1..].parse().ok()?;
+            (&authority[..index], port)
+        }
+        None => (authority, 80),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let addr = host
+        .parse::<std::net::IpAddr>()
+        .map(TargetAddr::Ip)
+        .unwrap_or_else(|_| TargetAddr::Domain(host.to_owned()));
+    Some(Target::new(addr, port, Network::Tcp))
+}
+
+/// Rewrites a request head to origin-form, stripping hop-by-hop
+/// headers. The head is rebuilt from the parsed fields (the proxy
+/// crate's reader preserves the original bytes for the CONNECT path;
+/// this rebuild is only for the forwarded copy).
+fn rewrite_request_head(head: &HttpRequestHead) -> Vec<u8> {
+    let mut out = Vec::new();
+    let path = head
+        .target
+        .as_str()
+        .splitn(4, '/')
+        .nth(3)
+        .map(|rest| format!("/{rest}"))
+        .unwrap_or_else(|| "/".to_owned());
+    out.extend_from_slice(
+        format!(
+            "{} {} HTTP/{}.{}\r\n",
+            head.method, path, head.version.0, head.version.1
+        )
+        .as_bytes(),
+    );
+    for (key, values) in head.headers.iter() {
+        let lower = key.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "proxy-connection"
+                | "proxy-authorization"
+                | "connection"
+                | "keep-alive"
+                | "te"
+                | "trailer"
+                | "transfer-encoding"
+                | "upgrade"
+        ) {
+            continue;
+        }
+        for value in values {
+            out.extend_from_slice(key.as_bytes());
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(value);
+            out.extend_from_slice(b"\r\n");
         }
     }
+    out.extend_from_slice(b"\r\n");
+    out
 }
 
-/// A stream that marks activity whenever bytes move, and counts the bytes
-/// written through it.
-struct Tracked<'a, S> {
-    inner: S,
-    activity: &'a AtomicBool,
-    written: Option<&'a AtomicU64>,
-}
-
-impl<'a, S> Tracked<'a, S> {
-    fn new(inner: S, activity: &'a Arc<AtomicBool>, written: Option<&'a AtomicU64>) -> Self {
-        Self {
-            inner,
-            activity: activity.as_ref(),
-            written,
+/// Reads one chunked/identity body off a stream into a buffer, up to
+/// `limit` bytes (used when the forward proxy must buffer a request
+/// body before dialling — currently unused; the relay streams the body).
+#[allow(dead_code)]
+pub async fn read_limited_body<S: AsyncReadExt + Unpin>(
+    stream: &mut S,
+    limit: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    let mut chunk = [0u8; 8192];
+    while body.len() < limit {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            break;
         }
+        body.extend_from_slice(&chunk[..n]);
     }
-}
-
-impl<S: AsyncRead + Unpin> AsyncRead for Tracked<'_, S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let before = buf.filled().len();
-        let polled = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if buf.filled().len() > before {
-            self.activity.store(true, Ordering::Relaxed);
-        }
-        polled
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for Tracked<'_, S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        let polled = Pin::new(&mut self.inner).poll_write(cx, buf);
-        if let Poll::Ready(Ok(written)) = polled {
-            self.activity.store(true, Ordering::Relaxed);
-            if let Some(counter) = self.written {
-                counter.fetch_add(written as u64, Ordering::Relaxed);
-            }
-        }
-        polled
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
-
-/// A blackhole's reply as a stream that swallows whatever is sent to it.
-struct Discarding(std::io::Cursor<Vec<u8>>);
-
-impl AsyncRead for Discarding {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.0).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for Discarding {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        Poll::Ready(Ok(buf.len()))
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
+    Ok(body)
 }
