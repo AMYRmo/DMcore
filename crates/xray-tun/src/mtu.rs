@@ -13,8 +13,9 @@
 //!   than an error.
 //!
 //! A TUN inbound's JSON `settings.mtu` is not used; the MTU comes from the
-//! host through the FFI `xray_core_set_tun_mtu` call (ABI 1.16) or the CLI
-//! `--mtu` flag, and lands here.
+//! host through the FFI `xray_core_set_tun_mtu` call (ABI 1.16), the CLI
+//! `--mtu` flag, or the `XRAY_TUN_MTU` environment variable (audit-1029
+//! m33), and lands here.
 
 use thiserror::Error;
 
