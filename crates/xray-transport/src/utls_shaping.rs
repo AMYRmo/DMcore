@@ -1564,6 +1564,7 @@ mod tests {
             ech_config_list: None,
             ech_dialer_proxy: None,
             fingerprint: Some(fingerprint.to_owned()),
+            enable_session_resumption: None,
         };
         for _ in 0..256 {
             let record = crate::tls::plain_tls_client_hello_bytes(&config)
@@ -1645,6 +1646,7 @@ mod tests {
                 ech_config_list: None,
                 ech_dialer_proxy: None,
                 fingerprint: Some((*name).to_owned()),
+                enable_session_resumption: None,
             };
             match crate::tls::plain_tls_client_hello_bytes(&config) {
                 Ok(record) => {
@@ -1836,6 +1838,7 @@ mod tests {
                     ech_config_list: None,
                     ech_dialer_proxy: None,
                     fingerprint: Some((*name).to_owned()),
+                    enable_session_resumption: None,
                 };
                 let mut ech_lengths = HashSet::new();
                 for _ in 0..256 {
