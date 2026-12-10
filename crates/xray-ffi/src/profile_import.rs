@@ -1,14 +1,38 @@
+//! Offline, bounded profile import: turns one link (or pasted profile
+//! text) into a validated Xray JSON document. No runtime is created, no
+//! network or file access happens here, and the request is size-bounded
+//! before any of it is read.
+//!
+//! Link kinds are gated by capability + ABI: SOCKS 1.13, HTTP/HTTPS
+//! 1.14, VLESS 1.17 (see the header).
+
 use super::*;
 use xray_config::profile_import::{import_request, MAX_REQUEST_BYTES};
 
-/// Offline, bounded profile import. See the C header for the request/result
-/// schema, limits and capability requirements. Does not create a runtime.
+/// Imports one profile from a JSON request and writes the result JSON
+/// to the caller's buffer.
+///
+/// Request (UTF-8, at most 256 KiB):
+/// `{"format":"vless"|"http"|"socks"|"trojan"|"shadowsocks2022"|"vmess"|"hysteria2"|"wireguard",
+/// "text":"...","name":"...","dnsServers":["IP",...]}`; `name` and
+/// `dnsServers` are optional, source text at most 64 KiB.
+///
+/// Result (at most 256 KiB):
+/// `{"schemaVersion":1,"name":"...","serverAddress":"...","configJSON":"..."}`.
+/// The result contains credentials: the caller owns it and must wipe it.
+///
+/// Buffer semantics match the snapshot calls: `*written` is the result
+/// length excluding the trailing NUL, a null buffer is a size query, a
+/// short buffer reports `BufferTooSmall` and leaves the buffer
+/// untouched, other errors set `*written` to 0 and leave the buffer
+/// untouched. `request_json` is a readable byte span, not a
+/// NUL-terminated string.
 ///
 /// # Safety
-/// `request_json` points to `request_len` readable bytes. `buffer`, when nonnull,
-/// points to `buffer_len` writable bytes, disjoint from the request and `written`.
-/// `written` points to one writable `usize`. `error`, when nonnull, points to an
-/// initialized error slot following the usual FFI ownership contract.
+///
+/// `request_json` must point to `request_len` readable bytes,
+/// `buffer` must be null or point to `buffer_len` writable bytes, and
+/// `written` must point to a writable `usize`.
 #[no_mangle]
 pub unsafe extern "C" fn xray_profile_import_json(
     request_json: *const u8,
@@ -58,7 +82,8 @@ unsafe fn import_inner(
         }
         return XrayStatus::NullArgument;
     }
-    // Check the declared span limit before constructing a slice or reading it.
+    // Check the declared span limit before constructing a slice or
+    // reading it.
     if request_len > MAX_REQUEST_BYTES {
         unsafe {
             set_error(
@@ -89,8 +114,9 @@ unsafe fn import_inner(
             return XrayStatus::ConfigError;
         }
     };
-    // Core construction validates crypto identities and typed outbound policy.
-    // It does not start workers, listeners, DNS queries or protocol connections.
+    // Core construction validates crypto identities and typed outbound
+    // policy. It does not start workers, listeners, DNS queries or
+    // protocol connections.
     let valid = parse_xray_json(&profile.config_json)
         .ok()
         .is_some_and(|parsed| Core::new(parsed.config).is_ok());
@@ -106,14 +132,7 @@ unsafe fn import_inner(
     }
     match profile.to_json() {
         Ok(json) => unsafe {
-            write_utf8_output(
-                &json,
-                "imported profile",
-                buffer,
-                buffer_len,
-                written,
-                error,
-            )
+            write_utf8_output(&json, "imported profile", buffer, buffer_len, written, error)
         },
         Err(e) => {
             unsafe {
