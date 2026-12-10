@@ -230,6 +230,9 @@ async fn serve_socks_udp_associate(
     // datagrams arriving on the UDP socket are relayed; when it
     // closes (or the core stops), the association ends.
     let mut buf = vec![0u8; 65535];
+    // A named buffer: a temporary `[0u8; 1]` is dropped while the
+    // `select!` future still borrows it (E0716).
+    let mut probe = [0u8; 1];
     loop {
         tokio::select! {
             _ = shutdown.changed() => {
@@ -237,7 +240,7 @@ async fn serve_socks_udp_associate(
                     return Ok(());
                 }
             }
-            closed = stream.read(&mut [0u8; 1]) => {
+            closed = stream.read(&mut probe) => {
                 match closed {
                     Ok(0) => return Ok(()),
                     Ok(_) => {}
