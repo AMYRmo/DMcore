@@ -1,3 +1,7 @@
+//! One parser finding: a warning the config survives, or an error that
+//! rejects it. Errors carry the JSON path of the offending field so the
+//! caller never has to guess where a rejection came from.
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DiagnosticSeverity {
