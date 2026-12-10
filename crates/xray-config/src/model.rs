@@ -23,8 +23,14 @@ use xray_routing::{
 };
 pub use xray_routing::{
     DnsHostTarget, DnsIpFilter, DomainHostIndex, DomainMatcher, DomainMatcherSet, DomainNameMode,
-    IpMatcherSet, RegexMatcher,
+    IpMatcherSet, Network, RegexMatcher, TargetAddr,
 };
+// Canonical homes for the shared types (round 11): the routing crate
+// owns `Network`/`TargetAddr` and the proxy crate owns the freedom /
+// blackhole types, so the whole workspace agrees on one identity for
+// each instead of three near-identical copies.
+pub use xray_proxy::blackhole::BlackholeResponse;
+pub use xray_proxy::freedom::{FreedomRedirect, ProxyProtocolVersion};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigModelError {
@@ -856,11 +862,6 @@ impl Default for FreedomNoiseFamily {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProxyProtocolVersion {
-    V1,
-    V2,
-}
 
 /// One freedom `finalRules` entry: allow or block a destination, with an
 /// optional delay before the block lands.
@@ -960,13 +961,6 @@ pub fn deciding_final_rule(
     rules.iter().find(|rule| rule.applies(network, ip, port))
 }
 
-/// Freedom's `redirect`: the destination address, port, or both that every
-/// connection is sent to instead.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct FreedomRedirect {
-    pub address: Option<TargetAddr>,
-    pub port: Option<std::num::NonZeroU16>,
-}
 
 /// `proxySettings`: dial this outbound through another outbound.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1186,18 +1180,6 @@ pub struct BlackholeOutboundSettings {
     pub response: BlackholeResponse,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BlackholeResponse {
-    None,
-    Http,
-    Custom(Vec<u8>),
-}
-
-impl Default for BlackholeResponse {
-    fn default() -> Self {
-        Self::None
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireguardOutboundSettings {
@@ -2393,12 +2375,6 @@ impl Default for HappyEyeballsSettings {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum Network {
-    #[default]
-    Tcp,
-    Udp,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamSecurity {
@@ -2489,39 +2465,3 @@ impl RealityShortId {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum TargetAddr {
-    Ip(std::net::IpAddr),
-    Domain(String),
-}
-
-impl Default for TargetAddr {
-    fn default() -> Self {
-        Self::Domain(String::new())
-    }
-}
-
-impl TargetAddr {
-    pub fn from_str_or_ip(text: &str) -> Self {
-        match text.parse::<IpAddr>() {
-            Ok(ip) => Self::Ip(ip),
-            Err(_) => Self::Domain(text.to_owned()),
-        }
-    }
-
-    pub fn domain(&self) -> Option<&str> {
-        match self {
-            Self::Ip(_) => None,
-            Self::Domain(domain) => Some(domain),
-        }
-    }
-}
-
-impl fmt::Display for TargetAddr {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Ip(ip) => write!(f, "{ip}"),
-            Self::Domain(domain) => write!(f, "{domain}"),
-        }
-    }
-}
