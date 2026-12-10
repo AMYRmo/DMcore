@@ -1081,10 +1081,11 @@ impl ClientHelloCustomizer for CapturingCustomizer {
             Some(inner) => inner.build_client_hello_plan(context)?,
             None => None,
         };
+        let capture: Arc<dyn rustls::client::CapturesClientHello> =
+            Arc::clone(&self.capture);
         let plan = match plan.take() {
-            Some(plan) => plan.with_capture(Arc::clone(&self.capture)),
-            None => rustls::client::ClientHelloPlan::new()
-                .with_capture(Arc::clone(&self.capture)),
+            Some(plan) => plan.with_capture(&capture),
+            None => rustls::client::ClientHelloPlan::new().with_capture(&capture),
         };
         Ok(Some(plan))
     }
