@@ -889,3 +889,389 @@ async fn jumbo_mtu_queue_holds_the_bytes_of_a_1500_byte_queue_and_frees_them() {
             .unwrap();
     }
 }
+
+// ---- New in the 0.11.0 rewrite: MTU, profiles, fd pump, stack ---------
+
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::time::Duration;
+use xray_tun::{
+    supported_tun_mtu, DnsBootstrapMode, TunFdClosePolicy, TunFdConfig, TunFdPacketFormat,
+    TunFdRuntime, TunMtu, TunRuntimeProfile, TunStack, TunStackConfig, TunStackEvent,
+    TUN_MTU_DEFAULT, TUN_MTU_MAX, TUN_MTU_MIN,
+};
+
+#[test]
+fn mtu_range_and_clamp() {
+    assert_eq!(TUN_MTU_MIN, 1280);
+    assert_eq!(TUN_MTU_MAX, 9000);
+    assert_eq!(TUN_MTU_DEFAULT, 1500);
+    assert!(TunMtu::new(1279).is_err());
+    assert!(TunMtu::new(9001).is_err());
+    assert_eq!(TunMtu::new(1500).unwrap().get(), 1500);
+    assert_eq!(supported_tun_mtu(100), 1280);
+    assert_eq!(supported_tun_mtu(1500), 1500);
+    assert_eq!(supported_tun_mtu(99999), 9000);
+}
+
+#[test]
+fn runtime_profiles_size_queues() {
+    let mtu = TunMtu::new(1500).unwrap();
+    let low = TunRuntimeProfile::LowMemory.tun_queue_options(mtu);
+    assert_eq!((low.inbound_queue_depth, low.outbound_queue_depth), (256, 512));
+    let through = TunRuntimeProfile::Throughput.tun_queue_options(mtu);
+    assert_eq!(
+        (through.inbound_queue_depth, through.outbound_queue_depth),
+        (2048, 8192)
+    );
+    let mobile = TunRuntimeProfile::Mobile.tun_queue_options(mtu);
+    assert_eq!(
+        (mobile.inbound_queue_depth, mobile.outbound_queue_depth),
+        (1024, 4096)
+    );
+    assert_eq!(
+        TunRuntimeProfile::LowMemory.dns_limits().max_concurrent_operations,
+        8
+    );
+    assert_eq!(
+        TunRuntimeProfile::Throughput
+            .dns_limits()
+            .max_concurrent_operations,
+        64
+    );
+    assert_eq!(DnsBootstrapMode::default(), DnsBootstrapMode::System);
+}
+
+#[tokio::test]
+async fn fd_pump_moves_raw_ip_packets_both_ways_over_a_borrowed_fd() {
+    let (mut host, core_side) = UnixStream::pair().unwrap();
+    let tun = Arc::new(TunEndpoint::new(TunConfig {
+        mtu: 1500,
+        queue_depth: 8,
+    }));
+    // Borrowed: the pump must never close `core_side`'s original fd.
+    let runtime = TunFdRuntime::start(
+        TunFdConfig::new(
+            core_side.as_raw_fd_for_test(),
+            TunFdPacketFormat::RawIp,
+            TunFdClosePolicy::Borrowed,
+        ),
+        Arc::clone(&tun),
+    )
+    .unwrap();
+
+    // Host -> core: a minimal IPv4 packet.
+    let inbound = vec![0x45, 0, 0, 20, 0, 0, 0, 0, 64, 17, 0, 0, 198, 18, 0, 2, 8, 8, 8, 8];
+    host.write_all(&inbound).unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(2), tun.poll_inbound())
+        .await
+        .expect("packet must arrive")
+        .unwrap();
+    assert_eq!(got.as_ref(), inbound.as_slice());
+
+    // Core -> host: the pump writes the packet back out verbatim.
+    let outbound = Bytes::from_static(&[0x45, 0, 0, 20, 0, 0, 0, 0, 64, 6, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    tun.push_outbound(outbound.clone()).await.unwrap();
+    host.set_nonblocking(true).unwrap();
+    let mut buf = [0u8; 64];
+    let mut read = 0;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        match host.read(&mut buf[read..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                read += n;
+                if read >= outbound.len() {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err(e) => panic!("host read failed: {e}"),
+        }
+    }
+    assert_eq!(&buf[..read], outbound.as_ref());
+
+    runtime.stop().await;
+    // The borrowed fd still belongs to the caller: dropping our side is fine
+    // and the original is untouched by the pump (no close by the core).
+    drop(core_side);
+}
+
+// `UnixStream::as_raw_fd` is std; this helper keeps the test's intent clear.
+trait AsRawFdForTest {
+    fn as_raw_fd_for_test(&self) -> std::os::unix::io::RawFd;
+}
+
+impl AsRawFdForTest for UnixStream {
+    fn as_raw_fd_for_test(&self) -> std::os::unix::io::RawFd {
+        use std::os::unix::io::AsRawFd;
+        self.as_raw_fd()
+    }
+}
+
+fn internet_checksum(data: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    let mut chunks = data.chunks_exact(2);
+    for chunk in &mut chunks {
+        sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    }
+    if let Some(&byte) = chunks.remainder().first() {
+        sum += u32::from(byte) << 8;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn tcp_checksum(source: [u8; 4], dest: [u8; 4], tcp: &[u8]) -> u16 {
+    let mut pseudo = Vec::with_capacity(12 + tcp.len());
+    pseudo.extend_from_slice(&source);
+    pseudo.extend_from_slice(&dest);
+    pseudo.extend_from_slice(&[0, 6]);
+    pseudo.extend_from_slice(&(tcp.len() as u16).to_be_bytes());
+    pseudo.extend_from_slice(tcp);
+    internet_checksum(&pseudo)
+}
+
+fn udp_checksum(source: [u8; 4], dest: [u8; 4], udp: &[u8]) -> u16 {
+    let mut pseudo = Vec::with_capacity(12 + udp.len());
+    pseudo.extend_from_slice(&source);
+    pseudo.extend_from_slice(&dest);
+    pseudo.extend_from_slice(&[0, 17]);
+    pseudo.extend_from_slice(&(udp.len() as u16).to_be_bytes());
+    pseudo.extend_from_slice(udp);
+    let sum = internet_checksum(&pseudo);
+    if sum == 0 {
+        u16::MAX
+    } else {
+        sum
+    }
+}
+
+/// Builds an IPv4 packet with correct header checksum.
+fn ipv4_packet(protocol: u8, source: [u8; 4], dest: [u8; 4], payload: &[u8]) -> Bytes {
+    let total_len = 20 + payload.len();
+    let mut packet = vec![0; total_len];
+    packet[0] = 0x45;
+    packet[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    packet[8] = 64;
+    packet[9] = protocol;
+    packet[12..16].copy_from_slice(&source);
+    packet[16..20].copy_from_slice(&dest);
+    packet[20..].copy_from_slice(payload);
+    let checksum = internet_checksum(&packet[..20]);
+    packet[10..12].copy_from_slice(&checksum.to_be_bytes());
+    Bytes::from(packet)
+}
+
+fn tcp_segment(
+    source_port: u16,
+    dest_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: &[u8],
+    source: [u8; 4],
+    dest: [u8; 4],
+) -> Vec<u8> {
+    let mut tcp = vec![0; 20 + payload.len()];
+    tcp[0..2].copy_from_slice(&source_port.to_be_bytes());
+    tcp[2..4].copy_from_slice(&dest_port.to_be_bytes());
+    tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+    tcp[8..12].copy_from_slice(&ack.to_be_bytes());
+    tcp[12] = 0x50;
+    tcp[13] = flags;
+    tcp[14..16].copy_from_slice(&65535u16.to_be_bytes());
+    tcp[20..].copy_from_slice(payload);
+    let checksum = tcp_checksum(source, dest, &tcp);
+    tcp[16..18].copy_from_slice(&checksum.to_be_bytes());
+    tcp
+}
+
+const CLIENT: [u8; 4] = [198, 18, 0, 2];
+const SERVER: [u8; 4] = [1, 2, 3, 4];
+
+#[tokio::test]
+async fn stack_answers_icmp_echo_at_the_packet_level() {
+    let tun = Arc::new(TunEndpoint::new(TunConfig {
+        mtu: 1500,
+        queue_depth: 8,
+    }));
+    let mut stack = TunStack::new(Arc::clone(&tun), TunStackConfig::default());
+
+    let mut icmp = vec![8, 0, 0, 0, 0x12, 0x34, 0, 1, b'p', b'i', b'n', b'g'];
+    let checksum = internet_checksum(&icmp);
+    icmp[2..4].copy_from_slice(&checksum.to_be_bytes());
+    let request = ipv4_packet(1, CLIENT, SERVER, &icmp);
+    stack.process_packet(request).await;
+    let reply = tokio::time::timeout(Duration::from_secs(1), tun.poll_outbound())
+        .await
+        .expect("echo reply must arrive")
+        .unwrap();
+    assert_eq!(reply[20], 0); // echo reply
+    assert_eq!(&reply[12..16], &SERVER);
+    assert_eq!(&reply[16..20], &CLIENT);
+    assert_eq!(internet_checksum(&reply[..20]), 0);
+    assert_eq!(internet_checksum(&reply[20..]), 0);
+}
+
+#[tokio::test]
+async fn stack_emits_udp_datagrams_and_replies() {
+    let tun = Arc::new(TunEndpoint::new(TunConfig {
+        mtu: 1500,
+        queue_depth: 8,
+    }));
+    let mut stack = TunStack::new(Arc::clone(&tun), TunStackConfig::default());
+
+    let mut udp = vec![0; 8 + 4];
+    udp[0..2].copy_from_slice(&1234u16.to_be_bytes());
+    udp[2..4].copy_from_slice(&53u16.to_be_bytes());
+    udp[4..6].copy_from_slice(&12u16.to_be_bytes());
+    udp[8..].copy_from_slice(b"dns!");
+    let checksum = udp_checksum(CLIENT, [8, 8, 8, 8], &udp);
+    udp[6..8].copy_from_slice(&checksum.to_be_bytes());
+    let packet = ipv4_packet(17, CLIENT, [8, 8, 8, 8], &udp);
+    stack.process_packet(packet).await;
+
+    let events = stack.drain_events();
+    assert_eq!(events.len(), 1);
+    let (source, destination, payload) = match &events[0] {
+        TunStackEvent::UdpDatagram {
+            source,
+            destination,
+            payload,
+        } => (*source, *destination, payload.clone()),
+        other => panic!("expected UdpDatagram, got {other:?}"),
+    };
+    assert_eq!(source.port, 1234);
+    assert_eq!(destination.port, 53);
+    assert_eq!(payload.as_ref(), b"dns!");
+
+    stack
+        .udp_reply(destination, source, b"resp")
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(1), tun.poll_outbound())
+        .await
+        .expect("udp reply must arrive")
+        .unwrap();
+    // Reply is a UDP packet back to the client with the payload.
+    assert_eq!(reply[9], 17);
+    assert_eq!(&reply[12..16], &[8, 8, 8, 8]);
+    assert_eq!(&reply[16..20], &CLIENT);
+    assert_eq!(&reply[28..], b"resp");
+}
+
+#[tokio::test]
+async fn stack_blocks_udp_443_when_configured() {
+    let tun = Arc::new(TunEndpoint::new(TunConfig {
+        mtu: 1500,
+        queue_depth: 8,
+    }));
+    let mut config = TunStackConfig::default();
+    config.block_udp443 = true;
+    let mut stack = TunStack::new(Arc::clone(&tun), config);
+
+    let mut udp = vec![0; 8 + 4];
+    udp[0..2].copy_from_slice(&1234u16.to_be_bytes());
+    udp[2..4].copy_from_slice(&443u16.to_be_bytes());
+    udp[4..6].copy_from_slice(&12u16.to_be_bytes());
+    udp[8..].copy_from_slice(b"quic");
+    let checksum = udp_checksum(CLIENT, SERVER, &udp);
+    udp[6..8].copy_from_slice(&checksum.to_be_bytes());
+    let packet = ipv4_packet(17, CLIENT, SERVER, &udp);
+    stack.process_packet(packet).await;
+
+    assert!(stack.drain_events().is_empty());
+    let stats = tun.stats().await;
+    assert_eq!(stats.udp_quic_blocked_packets, 1);
+    assert_eq!(stats.dropped_packets, 1);
+    assert!(tun.poll_udp_quic_blocked_event().is_some());
+}
+
+#[tokio::test]
+async fn stack_completes_a_tcp_handshake_and_moves_bytes() {
+    let tun = Arc::new(TunEndpoint::new(TunConfig {
+        mtu: 1500,
+        queue_depth: 64,
+    }));
+    let mut stack = TunStack::new(Arc::clone(&tun), TunStackConfig::default());
+
+    // SYN from the client.
+    let syn = tcp_segment(12345, 443, 1000, 0, 0x02, &[], CLIENT, SERVER);
+    stack
+        .process_packet(ipv4_packet(6, CLIENT, SERVER, &syn))
+        .await;
+    stack.drive().await.unwrap();
+
+    // SYN-ACK back from the stack.
+    let syn_ack = tokio::time::timeout(Duration::from_secs(1), tun.poll_outbound())
+        .await
+        .expect("syn-ack must arrive")
+        .unwrap();
+    assert_eq!(syn_ack[9], 6);
+    assert_eq!(syn_ack[33], 0x12); // SYN+ACK
+    let server_seq = u32::from_be_bytes([syn_ack[24], syn_ack[25], syn_ack[26], syn_ack[27]]);
+    assert_eq!(
+        u32::from_be_bytes([syn_ack[28], syn_ack[29], syn_ack[30], syn_ack[31]]),
+        1001
+    );
+
+    // ACK completes the handshake.
+    let ack = tcp_segment(12345, 443, 1001, server_seq + 1, 0x10, &[], CLIENT, SERVER);
+    stack
+        .process_packet(ipv4_packet(6, CLIENT, SERVER, &ack))
+        .await;
+    stack.drive().await.unwrap();
+
+    let events = stack.drain_events();
+    let handle = events.iter().find_map(|event| match event {
+        TunStackEvent::TcpAccepted {
+            handle,
+            local,
+            remote,
+        } => {
+            assert_eq!(local.port, 443);
+            assert_eq!(remote.port, 12345);
+            Some(*handle)
+        }
+        _ => None,
+    });
+    let handle = handle.expect("TcpAccepted must fire");
+
+    // Client -> stack data.
+    let data = tcp_segment(
+        12345,
+        443,
+        1001,
+        server_seq + 1,
+        0x18,
+        b"hello",
+        CLIENT,
+        SERVER,
+    );
+    stack
+        .process_packet(ipv4_packet(6, CLIENT, SERVER, &data))
+        .await;
+    stack.drive().await.unwrap();
+    let mut buf = [0u8; 64];
+    let read = stack.tcp_recv(handle, &mut buf);
+    assert_eq!(&buf[..read], b"hello");
+
+    // Stack -> client data.
+    let written = stack.tcp_send(handle, b"world").unwrap();
+    assert_eq!(written, 5);
+    stack.drive().await.unwrap();
+    let outbound = tokio::time::timeout(Duration::from_secs(1), tun.poll_outbound())
+        .await
+        .expect("reply segment must arrive")
+        .unwrap();
+    assert!(outbound.windows(5).any(|w| w == b"world"));
+
+    stack.tcp_close(handle);
+    stack.drive().await.unwrap();
+}
