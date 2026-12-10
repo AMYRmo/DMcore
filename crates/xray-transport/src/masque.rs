@@ -313,9 +313,9 @@ fn ascii_authority(authority: &str) -> Option<String> {
 }
 
 // ---- Capsules --------------------------------------------------------------
-//!
-//! CONNECT-IP capsules (RFC 9484) in the HTTP capsule protocol (RFC 9297),
-//! as Xray-core v26.10.31's `connectip/capsule.go` writes and reads them.
+//
+// CONNECT-IP capsules (RFC 9484) in the HTTP capsule protocol (RFC 9297),
+// as Xray-core v26.10.31's `connectip/capsule.go` writes and reads them.
 
 const CAPSULE_DATAGRAM: u64 = 0;
 const CAPSULE_ADDRESS_ASSIGN: u64 = 1;
@@ -978,9 +978,9 @@ mod capsule_tests {
 }
 
 // ---- Packets ---------------------------------------------------------------
-//!
-//! IP packets in CONNECT-IP datagrams, as Xray-core v26.10.31's
-//! `connectip/conn.go` and `connectip/icmp.go` treat them.
+//
+// IP packets in CONNECT-IP datagrams, as Xray-core v26.10.31's
+// `connectip/conn.go` and `connectip/icmp.go` treat them.
 
 const IPV4_HEADER: usize = 20;
 const IPV6_HEADER: usize = 40;
@@ -1353,10 +1353,10 @@ mod packet_tests {
 }
 
 // ---- WARP -----------------------------------------------------------------
-//!
-//! Cloudflare WARP's MASQUE flavour, as Xray-core v26.10.31's `warp.go`
-//! sets it up: the device authenticates with a certificate made for its
-//! key at each dial, and the endpoint is known by its key.
+//
+// Cloudflare WARP's MASQUE flavour, as Xray-core v26.10.31's `warp.go`
+// sets it up: the device authenticates with a certificate made for its
+// key at each dial, and the endpoint is known by its key.
 
 /// What `masqueSettings.warp` gives a dial.
 #[derive(Clone)]
@@ -1582,10 +1582,10 @@ mod warp_tests {
 }
 
 // ---- Tunnel ---------------------------------------------------------------
-//!
-//! One CONNECT-IP tunnel after its request was accepted, as Xray-core
-//! v26.10.31's `connectip.Conn` and `masque.Conn` run it on a client: the
-//! capsule stream, address assignment and the packets in datagrams.
+//
+// One CONNECT-IP tunnel after its request was accepted, as Xray-core
+// v26.10.31's `connectip.Conn` and `masque.Conn` run it on a client: the
+// capsule stream, address assignment and the packets in datagrams.
 
 /// Xray's `maxQueuedCapsules`: control capsules waiting to be written, and
 /// address updates waiting to be read.
@@ -2540,11 +2540,11 @@ mod session_tests {
 }
 
 // ---- HTTP/2 dial -----------------------------------------------------------
-//!
-//! CONNECT-IP over HTTP/2, as Xray-core v26.10.31's `dialHTTP2` opens it
-//! with its own HTTP/2 client: one connection per tunnel, that client's
-//! SETTINGS and windows, extended CONNECT (RFC 8441) and the packets in
-//! DATAGRAM capsules on the request stream.
+//
+// CONNECT-IP over HTTP/2, as Xray-core v26.10.31's `dialHTTP2` opens it
+// with its own HTTP/2 client: one connection per tunnel, that client's
+// SETTINGS and windows, extended CONNECT (RFC 8441) and the packets in
+// DATAGRAM capsules on the request stream.
 
 /// Xray's HTTP/2 client SETTINGS and windows: `http2HeaderTableSize`,
 /// `http2StreamWindow`, `http2MaxHeaderListSize`, `http2ConnectionWindow`.
@@ -2863,11 +2863,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Watched<S> {
 }
 
 // ---- HTTP/3 dial -----------------------------------------------------------
-//!
-//! CONNECT-IP over HTTP/3, as Xray-core v26.10.31's `masque.Dial` opens it:
-//! one QUIC connection per tunnel, extended CONNECT and RFC 9297 datagrams.
-//! The QUIC dial goes through the flat QUIC module; see the module docs
-//! for what that cannot carry yet.
+//
+// CONNECT-IP over HTTP/3, as Xray-core v26.10.31's `masque.Dial` opens it:
+// one QUIC connection per tunnel, extended CONNECT and RFC 9297 datagrams.
+// The QUIC dial goes through the flat QUIC module; see the module docs
+// for what that cannot carry yet.
 
 /// quic-go's `http3` client limit on response headers, which it announces.
 const QUIC_GO_MAX_FIELD_SECTION_SIZE: u64 = 10 << 20;
