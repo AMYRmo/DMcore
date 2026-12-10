@@ -631,7 +631,7 @@ impl TunStack {
     /// returns `&mut T` directly and panics on an unknown handle, so the
     /// membership check happens first (a `let` binding, so the iterator's
     /// borrow ends before the mutable access).
-    fn tcp_socket_mut(&mut self, handle: TunSocketHandle) -> Option<&mut tcp::Socket<'_>> {
+    fn tcp_socket_mut(&mut self, handle: TunSocketHandle) -> Option<&mut tcp::Socket<'static>> {
         let alive = self.sockets.iter().any(|(h, _)| h == handle);
         if alive {
             Some(self.sockets.get_mut::<tcp::Socket>(handle))
