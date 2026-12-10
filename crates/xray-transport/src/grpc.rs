@@ -59,6 +59,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use futures_util::Future;
+
 use async_trait::async_trait;
 use bytes::Bytes;
 use http::uri::Authority;
@@ -380,6 +382,14 @@ pub struct GrpcTransport {
     connections: Mutex<HashMap<String, Arc<Mutex<GrpcConnection>>>>,
 }
 
+impl std::fmt::Debug for GrpcTransport {
+    // The carrier dialer is a bare trait object with no Debug bound, so the
+    // transport cannot derive Debug; the pool contents are not printed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GrpcTransport").finish_non_exhaustive()
+    }
+}
+
 impl GrpcTransport {
     pub fn new(dialer: Arc<dyn GrpcCarrierDialer>) -> Self {
         Self {
@@ -593,17 +603,17 @@ impl AsyncRead for GrpcStream {
 impl AsyncWrite for GrpcStream {
     fn poll_write(
         mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
+        _cx: &mut Context<'_>,
         input: &[u8],
     ) -> Poll<io::Result<usize>> {
         let hunk = Bytes::from(encode_hunk_mode(input, self.mode));
-        let mut send = Box::pin(self.send_stream.send_data(hunk, false));
-        match send.as_mut().poll(cx) {
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(input.len())),
-            Poll::Ready(Err(error)) => {
+        // `send_data` buffers synchronously in h2: there is no future to
+        // drive, so the result is matched directly.
+        match self.send_stream.send_data(hunk, false) {
+            Ok(()) => Poll::Ready(Ok(input.len())),
+            Err(error) => {
                 Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, error)))
             }
-            Poll::Pending => Poll::Pending,
         }
     }
 
