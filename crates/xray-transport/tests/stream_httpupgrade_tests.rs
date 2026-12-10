@@ -2,7 +2,7 @@ mod stream_httpupgrade_tests {
     use base64::Engine as _;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
-    use xray_transport::stream::{connect_httpupgrade, HttpUpgradeConfig};
+    use xray_transport::websocket::{connect_httpupgrade, HttpUpgradeConfig, PrefixedStream};
     use xray_transport::TransportError;
 
     async fn loopback() -> (TcpListener, std::net::SocketAddr) {
@@ -48,7 +48,7 @@ mod stream_httpupgrade_tests {
     /// asserting on the variant is stronger anyway, because it tells a
     /// rejection apart from an I/O failure that happened to abort the dial.
     fn expect_rejected(
-        result: Result<xray_transport::BoxedTransportStream, TransportError>,
+        result: Result<PrefixedStream, TransportError>,
         why: &str,
     ) {
         match result {
@@ -71,7 +71,7 @@ mod stream_httpupgrade_tests {
         let stream = TcpStream::connect(addr)
             .await
             .expect("the loopback connect must succeed");
-        connect_httpupgrade(Box::new(stream), &config("/ws?foo=bar"))
+        connect_httpupgrade(Box::new(stream), config("/ws?foo=bar"))
             .await
             .expect("the upgrade must succeed");
 
@@ -105,7 +105,7 @@ mod stream_httpupgrade_tests {
         let recorded = serve_once(listener, ACCEPTED);
 
         let stream = TcpStream::connect(addr).await.expect("connect");
-        connect_httpupgrade(Box::new(stream), &config("/a b/日本%?x#y!'()"))
+        connect_httpupgrade(Box::new(stream), config("/a b/日本%?x#y!'()"))
             .await
             .expect("the upgrade must succeed");
 
@@ -125,7 +125,7 @@ mod stream_httpupgrade_tests {
         let recorded = serve_once(listener, ACCEPTED);
 
         let stream = TcpStream::connect(addr).await.expect("connect");
-        connect_httpupgrade(Box::new(stream), &config("/ws"))
+        connect_httpupgrade(Box::new(stream), config("/ws"))
             .await
             .expect("the upgrade must succeed");
 
@@ -156,7 +156,7 @@ mod stream_httpupgrade_tests {
                 ];
             }
             let stream = TcpStream::connect(addr).await.unwrap();
-            connect_httpupgrade(Box::new(stream), &settings)
+            connect_httpupgrade(Box::new(stream), settings.clone())
                 .await
                 .unwrap();
             let request = String::from_utf8(recorded.await.unwrap()).unwrap();
@@ -185,7 +185,7 @@ mod stream_httpupgrade_tests {
 
         let stream = TcpStream::connect(addr).await.expect("connect");
         expect_rejected(
-            connect_httpupgrade(Box::new(stream), &config("/ws")).await,
+            connect_httpupgrade(Box::new(stream), config("/ws")).await,
             "Xray compares the status as an exact string",
         );
     }
@@ -200,7 +200,7 @@ mod stream_httpupgrade_tests {
 
         let stream = TcpStream::connect(addr).await.expect("connect");
         expect_rejected(
-            connect_httpupgrade(Box::new(stream), &config("/ws")).await,
+            connect_httpupgrade(Box::new(stream), config("/ws")).await,
             "httpupgrade compares Connection exactly, unlike WebSocket",
         );
     }
@@ -214,7 +214,7 @@ mod stream_httpupgrade_tests {
         );
 
         let stream = TcpStream::connect(addr).await.expect("connect");
-        let mut upgraded = connect_httpupgrade(Box::new(stream), &config("/ws"))
+        let mut upgraded = connect_httpupgrade(Box::new(stream), config("/ws"))
             .await
             .expect("the upgrade must succeed");
 
