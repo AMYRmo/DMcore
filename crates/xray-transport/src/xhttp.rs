@@ -628,7 +628,17 @@ pub fn generate_session_id<R: RngCore + ?Sized>(
     rng: &mut R,
 ) -> String {
     if config.table.is_empty() {
-        return uuid::Uuid::new_v4().to_string();
+        // Lowercase UUID v4, drawn from the caller's RNG (no uuid crate
+        // dependency in this crate): version 4, RFC 4122 variant.
+        let mut bytes = [0u8; 16];
+        rng.fill_bytes(&mut bytes);
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        return format!(
+            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+        );
     }
     let alphabet = expand_session_id_table(&config.table);
     if alphabet.is_empty() {
@@ -1084,10 +1094,10 @@ enum XhttpSession {
     /// bidirectional stream of `stream-one`; the split modes use
     /// `downlink` + `uplink` instead.
     H3 {
-        send_request: h3::client::SendRequest<h3_quinn::Connection, Bytes>,
-        downlink: Option<h3::client::RequestStream<h3_quinn::Connection, Bytes>>,
-        uplink: Option<h3::client::RequestStream<h3_quinn::Connection, Bytes>>,
-        duplex: Option<h3::client::RequestStream<h3_quinn::Connection, Bytes>>,
+        send_request: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+        downlink: Option<h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>>,
+        uplink: Option<h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>>,
+        duplex: Option<h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>>,
         config: XhttpConfig,
         host: String,
         session_id: Option<String>,
@@ -1186,11 +1196,11 @@ impl XhttpTransport {
                 request
                     .headers
                     .push(("Transfer-Encoding".to_owned(), "chunked".to_owned()));
-                conn.write_request_head(&request).await.map_err(TransportError::Xhttp)?;
+                conn.write_request_head(&request).await.map_err(|error| TransportError::Xhttp(error.to_string()))?;
                 let (status, _headers, kind) = conn
                     .read_response_head()
                     .await
-                    .map_err(TransportError::Xhttp)?;
+                    .map_err(|error| TransportError::Xhttp(error.to_string()))?;
                 if !(200..300).contains(&status) {
                     return Err(TransportError::Xhttp(format!(
                         "xhttp stream-one rejected with HTTP {status}"
@@ -1222,11 +1232,11 @@ impl XhttpTransport {
                 downlink
                     .write_request_head(&request)
                     .await
-                    .map_err(TransportError::Xhttp)?;
+                    .map_err(|error| TransportError::Xhttp(error.to_string()))?;
                 let (status, _headers, kind) = downlink
                     .read_response_head()
                     .await
-                    .map_err(TransportError::Xhttp)?;
+                    .map_err(|error| TransportError::Xhttp(error.to_string()))?;
                 if !(200..300).contains(&status) {
                     return Err(TransportError::Xhttp(format!(
                         "xhttp downlink rejected with HTTP {status}"
@@ -1389,7 +1399,7 @@ impl XhttpTransport {
             .await
             .map_err(|error| TransportError::Xhttp(error.to_string()))?;
         tokio::spawn(async move {
-            let _ = driver.await;
+            let _ = driver.wait_idle().await;
         });
         let mut rng = OsRng;
         let (downlink, uplink, duplex) = match config.mode {
@@ -2010,7 +2020,7 @@ async fn write_packet_h2(
 
 /// One packet-up POST over H3; the response is drained in the background.
 async fn write_packet_h3(
-    mut send_request: h3::client::SendRequest<h3_quinn::Connection, Bytes>,
+    mut send_request: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
     config: &XhttpConfig,
     host: &str,
     session_id: Option<&str>,
