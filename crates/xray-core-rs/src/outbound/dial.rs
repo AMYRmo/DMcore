@@ -176,12 +176,26 @@ pub async fn dial_security(
     stream: &StreamSettings,
     server: &Target,
 ) -> Result<BoxedTransportStream, CoreError> {
+    let candidates = resolve_server(&env.resolver, &server.addr, server.port).await?;
+    dial_security_with_candidates(env, stream, server, &candidates).await
+}
+
+/// Like [`dial_security`], but the socket addresses come from the
+/// caller instead of a fresh resolve: the async routing selection
+/// already resolved the flow domain, and the dial must not repeat
+/// the lookup (audit-1029 C4). `server` is still passed through
+/// for SNI/Host — only the addresses are pre-resolved.
+async fn dial_security_with_candidates(
+    env: &DialEnv,
+    stream: &StreamSettings,
+    server: &Target,
+    candidates: &[SocketAddr],
+) -> Result<BoxedTransportStream, CoreError> {
     let hint = server_hint(&server.addr);
     let connector = connector_config(&stream.security, &hint)?;
-    let candidates = resolve_server(&env.resolver, &server.addr, server.port).await?;
     let happy = happy_eyeballs(stream);
     env.dialer
-        .connect_resolved(&connector, server, &candidates, happy.as_ref())
+        .connect_resolved(&connector, server, candidates, happy.as_ref())
         .await
         .map_err(transport_error)
 }
@@ -194,6 +208,18 @@ pub async fn dial_carrier(
     server: &Target,
 ) -> Result<BoxedStream, CoreError> {
     let carrier = dial_security(env, stream, server).await?;
+    apply_transport(env, stream, server, carrier).await
+}
+
+/// Like [`dial_carrier`], but the socket addresses come from the
+/// caller (see [`dial_security_with_candidates`]).
+pub async fn dial_carrier_with_candidates(
+    env: &DialEnv,
+    stream: &StreamSettings,
+    server: &Target,
+    candidates: &[SocketAddr],
+) -> Result<BoxedStream, CoreError> {
+    let carrier = dial_security_with_candidates(env, stream, server, candidates).await?;
     apply_transport(env, stream, server, carrier).await
 }
 
