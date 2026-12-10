@@ -11,17 +11,17 @@
 //! in the flat modules:
 //!
 //! * [`TransportStream`] — a byte stream over `tokio::io::{AsyncRead,
-///   AsyncWrite}` with the direct-I/O hooks the relay and Vision need.
-/// * [`TransportConnector`] / [`TcpConnector`] — dial one target.
-/// * [`TransportDialer`] (`dialer`) — the full dialer: security +
-///   transport selection, candidate racing, chaining. It also owns
-///   [`TransportLayer`] and the pooled gRPC/XHTTP handles, which used to
-///   live in the deleted `stream/*` tree.
-/// * [`TlsConnector`] (`tls`) — TLS via the vendored shaped-rustls.
-/// * [`RealityTlsEngine`] / [`RealityTlsSessionProvider`]
-///   (`reality_connector`, `reality_rustls`) — REALITY.
-/// * [`websocket`], [`xhttp`], [`grpc`], [`quic`], [`kcp`], [`masque`],
-///   [`xdrive`] — the stream transports, as flat modules.
+//!   AsyncWrite}` with the direct-I/O hooks the relay and Vision need.
+//! * [`TransportConnector`] / [`TcpConnector`] — dial one target.
+//! * [`TransportDialer`] (`dialer`) — the full dialer: security +
+//!   transport selection, candidate racing, chaining. It also owns
+//!   [`TransportLayer`] and the pooled gRPC/XHTTP handles, which used to
+//!   live in the deleted `stream/*` tree.
+//! * [`TlsConnector`] (`tls`) — TLS via the vendored shaped-rustls.
+//! * [`RealityTlsEngine`] / [`RealityTlsSessionProvider`]
+//!   (`reality_connector`, `reality_rustls`) — REALITY.
+//! * [`websocket`], [`xhttp`], [`grpc`], [`quic`], [`kcp`], [`masque`],
+//!   [`xdrive`] — the stream transports, as flat modules.
 //! * [`mask`] — the unified FinalMask API (TCP fragment, UDP noise,
 //!   ClientHello fragmentation) over the `fragment` / `udp_noise`
 //!   primitives.
@@ -56,14 +56,14 @@ mod fragment;
 pub use fragment::{FragmentPackets, TcpFragmentConfig};
 mod dns;
 pub mod grpc;
-pub pub mod h1;
+pub mod h1;
 mod happy_eyeballs;
 pub mod header_custom;
-pub pub mod http_headers;
+pub mod http_headers;
 pub mod hysteria;
 pub mod kcp;
 pub mod mask;
-pub pub mod masquerade;
+pub mod masquerade;
 pub mod masque;
 mod memory_class;
 mod network_change;
