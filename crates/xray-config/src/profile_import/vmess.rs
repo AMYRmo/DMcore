@@ -4,7 +4,9 @@ use base64::{
     Engine,
 };
 use std::collections::BTreeMap;
+
 type Fields = BTreeMap<String, Zeroizing<String>>;
+
 // The common base64-JSON dialect is flat. A custom visitor rejects duplicate
 // fields instead of silently replacing credentials, and retains no Value tree.
 struct LinkFields(Fields);
@@ -39,11 +41,13 @@ impl<'de> Deserialize<'de> for LinkFields {
         de.deserialize_map(Visitor)
     }
 }
+
 fn take(fields: &mut Fields, key: &str, default: &str) -> Zeroizing<String> {
     fields
         .remove(key)
         .unwrap_or_else(|| Zeroizing::new(default.into()))
 }
+
 fn insert(fields: &mut Fields, key: &str, value: Zeroizing<String>) -> Result<(), ImportError> {
     if fields.insert(key.into(), value).is_some() {
         Err(ImportError::Duplicate)
@@ -51,12 +55,14 @@ fn insert(fields: &mut Fields, key: &str, value: Zeroizing<String>) -> Result<()
         Ok(())
     }
 }
+
 fn integer(text: &str) -> Result<u32, ImportError> {
     if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
         return Err(ImportError::Syntax);
     }
     text.parse().map_err(|_| ImportError::Syntax)
 }
+
 pub(super) fn import(text: &str, dns: &[String]) -> Result<ImportedProfile, ImportError> {
     let text = text.trim();
     if text.chars().any(|c| c.is_whitespace() || c.is_control()) {
