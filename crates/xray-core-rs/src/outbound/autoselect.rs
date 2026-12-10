@@ -79,6 +79,9 @@ pub const DEFAULT_MIN_DWELL: Duration = Duration::from_secs(60);
 /// inside 3 s still do not churn the selection. Startup grace is exempt,
 /// like failover.
 pub const RECOVERY_DWELL: Duration = Duration::from_secs(3);
+/// Failover switches (a live member dying) are capped at one per
+/// FAILOVER_DWELL (1.0.25 failover-storm fix); startup grace is exempt.
+pub const FAILOVER_DWELL: Duration = Duration::from_secs(10);
 pub const DEFAULT_MAX_ATTEMPTS: i32 = 3;
 pub const DEFAULT_MAX_REPLAY_BYTES: i32 = 64 * 1024;
 pub const DEFAULT_CONCURRENCY: i32 = 8;
