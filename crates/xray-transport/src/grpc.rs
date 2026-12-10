@@ -562,8 +562,14 @@ impl AsyncRead for GrpcStream {
             }
             return Poll::Ready(Ok(()));
         }
-        let mut data = Box::pin(self.recv_stream.data());
-        match data.as_mut().poll(cx) {
+        // Poll the receive future in its own scope and drop it before
+        // touching the decoder / read buffer: the future borrows
+        // `self.recv_stream`, so it must not stay alive across those uses.
+        let polled = {
+            let mut data = Box::pin(self.recv_stream.data());
+            data.as_mut().poll(cx)
+        };
+        match polled {
             Poll::Ready(Some(Ok(bytes))) => {
                 match self.decoder.feed(&bytes) {
                     Ok(payloads) => {
