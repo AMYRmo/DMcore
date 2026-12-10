@@ -49,7 +49,11 @@ use bytes::Bytes;
 use quinn::{ClientConfig as QuinnClientConfig, Connection as QuinnConnection, Endpoint};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::{SocketProtector, TransportError, TransportStream};
+use crate::quic_carrier::{quinn_varint, H3Error};
+use crate::quic_congestion::{
+    bbr_for_profile, BbrProfile, BrutalRate, Installed, STANDARD_RUNS_XRAY_BBR,
+};
+use crate::{memory_class, MemoryClass, SocketProtector, TransportError, TransportStream};
 
 /// Xray's initial receive windows when no overrides are set.
 pub const DEFAULT_QUIC_STREAM_RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
@@ -459,6 +463,16 @@ pub enum H3BbrProfile {
     Aggressive,
 }
 
+impl H3BbrProfile {
+    pub(crate) fn sender_profile(self) -> BbrProfile {
+        match self {
+            Self::Conservative => BbrProfile::Conservative,
+            Self::Standard => BbrProfile::Standard,
+            Self::Aggressive => BbrProfile::Aggressive,
+        }
+    }
+}
+
 /// The QUIC version an H3 dial speaks. V2 through the transport API fails
 /// closed before opening a socket, as [`QuicVersion::validate`] does.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -533,6 +547,19 @@ impl H3Congestion {
             Self::Reno | Self::ForceBrutal { .. } => None,
         }
     }
+
+    /// Whether the connection starts with quic-go's default sender and
+    /// switches once up.
+    pub(crate) fn switches(self) -> bool {
+        match self {
+            Self::BbrStandard => STANDARD_RUNS_XRAY_BBR,
+            Self::Reno => false,
+            Self::BbrConservative
+            | Self::BbrAggressive
+            | Self::Brutal { .. }
+            | Self::ForceBrutal { .. } => true,
+        }
+    }
 }
 
 /// UDP-hop policy for the QUIC carrier, Xray's `udphop` finalmask.
@@ -564,6 +591,11 @@ impl H3UdpHopConfig {
     /// Whether the hop changes anything at all.
     pub fn is_active(&self) -> bool {
         self.local || self.remote || self.remote_once
+    }
+
+    /// Whether it moves the connection on a timer.
+    pub fn hops_on_interval(&self) -> bool {
+        self.local || self.remote
     }
 }
 
@@ -654,6 +686,22 @@ impl Default for H3QuicConfig {
     }
 }
 
+const QUIC_V1: u32 = 0x0000_0001;
+
+/// Stable facts callers can log when selecting the phase-one H3 path.
+///
+/// The reported window sizes are the initial ones; `adaptive_receive_windows`
+/// says whether XHTTP downloads may grow them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct H3Diagnostics {
+    pub quic_version: u32,
+    pub congestion: &'static str,
+    pub stream_receive_window: u64,
+    pub connection_receive_window: u64,
+    pub adaptive_receive_windows: bool,
+    pub udp_hop: bool,
+}
+
 impl H3QuicConfig {
     /// The flat QUIC config this H3 dial starts with. Windows are clamped
     /// to `u32` (quinn's range); a maximum below its initial window fails
@@ -703,5 +751,227 @@ impl H3QuicConfig {
             debug: self.debug,
         };
         Ok(config)
+    }
+
+    /// Validates phase-one parity limits without opening a socket.
+    ///
+    /// The default reports initial 2 MiB/3 MiB receive windows. A maximum
+    /// below its initial window is rejected.
+    pub fn diagnostics(&self) -> Result<H3Diagnostics, H3Error> {
+        if let Some(noise) = &self.udp_noise {
+            noise.validate().map_err(H3Error::UdpSocket)?;
+        }
+        if self.udp_sudoku.is_some() {
+            self.hop_carrier().validate().map_err(|_| {
+                H3Error::UdpSocket(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "an invalid sudoku UDP mask",
+                ))
+            })?;
+        }
+        if self.udp_header_custom.is_some() {
+            self.hop_carrier().validate().map_err(|_| {
+                H3Error::UdpSocket(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "an invalid header-custom UDP mask, or one with udphop",
+                ))
+            })?;
+        }
+        if self.udp_xdns.is_some() {
+            self.hop_carrier().validate().map_err(|_| {
+                H3Error::UdpSocket(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "an invalid xdns UDP mask, or one with udphop or sudoku",
+                ))
+            })?;
+        }
+        if self.udp_xicmp.is_some() {
+            self.hop_carrier().validate().map_err(|_| {
+                H3Error::UdpSocket(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "an xicmp UDP mask with udphop, xdns, realm, header-custom or sudoku",
+                ))
+            })?;
+        }
+        if self.udp_realm.is_some() {
+            self.hop_carrier().validate().map_err(|_| {
+                H3Error::UdpSocket(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "an invalid realm UDP mask, or one with udphop, xdns or header-custom",
+                ))
+            })?;
+        }
+        if self.version != H3QuicVersion::V1 {
+            return Err(H3Error::UnsupportedQuicVersion {
+                requested: self.version,
+            });
+        }
+        if self
+            .max_stream_receive_window
+            .is_some_and(|maximum| maximum < self.initial_stream_receive_window)
+            || self
+                .max_connection_receive_window
+                .is_some_and(|maximum| maximum < self.initial_connection_receive_window)
+        {
+            return Err(H3Error::ReceiveWindowMaximumBelowInitial {
+                initial_stream: self.initial_stream_receive_window,
+                max_stream: self.max_stream_receive_window,
+                initial_connection: self.initial_connection_receive_window,
+                max_connection: self.max_connection_receive_window,
+            });
+        }
+        if self.udp_hop.is_active() {
+            self.hop_carrier()
+                .validate()
+                .map_err(|_| H3Error::InvalidUdpHop {
+                    port_count: self.udp_hop.ports.len(),
+                    interval_min: self.udp_hop.interval_min,
+                    interval_max: self.udp_hop.interval_max,
+                })?;
+        }
+        if self.debug {
+            return Err(H3Error::UnsupportedDebugLogging);
+        }
+
+        let congestion = match self.congestion {
+            H3Congestion::BbrStandard if STANDARD_RUNS_XRAY_BBR => "xray-bbr-standard",
+            H3Congestion::BbrStandard => "quinn-bbr-standard-approximation",
+            H3Congestion::BbrConservative => "xray-bbr-conservative",
+            H3Congestion::BbrAggressive => "xray-bbr-aggressive",
+            H3Congestion::Reno => "new-reno",
+            H3Congestion::ForceBrutal { bytes_per_second } if bytes_per_second > 0 => "brutal",
+            H3Congestion::Brutal { .. } => "brutal-if-negotiated",
+            requested => return Err(H3Error::UnsupportedCongestion { requested }),
+        };
+        quinn_varint(
+            "initialStreamReceiveWindow",
+            self.initial_stream_receive_window,
+        )?;
+        quinn_varint(
+            "initialConnectionReceiveWindow",
+            self.initial_connection_receive_window,
+        )?;
+        quinn_varint(
+            "maxIncomingStreams",
+            self.max_incoming_bidirectional_streams,
+        )?;
+
+        // The old dialer read this off the download window tuner; the tuner
+        // belonged to the deleted H3 client, so the same predicate is
+        // computed here from the configured maxima: a maximum above its
+        // initial window (or the class default above it) means the windows
+        // may grow.
+        let class = memory_class();
+        let max_stream = self.max_stream_receive_window.unwrap_or(match class {
+            MemoryClass::Standard => {
+                u64::from(DEFAULT_QUIC_MAX_STREAM_RECEIVE_WINDOW)
+                    .max(self.initial_stream_receive_window)
+            }
+            MemoryClass::Constrained => self.initial_stream_receive_window,
+        });
+        let max_connection =
+            self.max_connection_receive_window
+                .unwrap_or(match class {
+                    MemoryClass::Standard => {
+                        u64::from(DEFAULT_QUIC_MAX_CONNECTION_RECEIVE_WINDOW)
+                            .max(self.initial_connection_receive_window)
+                    }
+                    MemoryClass::Constrained => self.initial_connection_receive_window,
+                });
+        let adaptive_receive_windows = max_stream > self.initial_stream_receive_window
+            || max_connection > self.initial_connection_receive_window;
+
+        Ok(H3Diagnostics {
+            quic_version: QUIC_V1,
+            congestion,
+            stream_receive_window: self.initial_stream_receive_window,
+            connection_receive_window: self.initial_connection_receive_window,
+            adaptive_receive_windows,
+            udp_hop: self.udp_hop.hops_on_interval(),
+        })
+    }
+
+    /// The configuration a connection runs: with ChromeParrot, quic-go's
+    /// `populateConfig` replaces the idle timeout, the starting windows, the
+    /// incoming stream limit and the initial packet size with Chrome's, and
+    /// raises configured window ceilings to at least the starting windows.
+    pub(crate) fn populated(&self) -> std::borrow::Cow<'_, Self> {
+        use crate::chrome_parrot::{
+            INITIAL_CONNECTION_RECEIVE_WINDOW, INITIAL_PACKET_SIZE, INITIAL_STREAM_RECEIVE_WINDOW,
+            MAX_IDLE_TIMEOUT, MAX_INCOMING_STREAMS,
+        };
+        if !self.chrome_parrot {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut config = self.clone();
+        config.max_idle_timeout = MAX_IDLE_TIMEOUT;
+        config.initial_stream_receive_window = INITIAL_STREAM_RECEIVE_WINDOW;
+        config.initial_connection_receive_window = INITIAL_CONNECTION_RECEIVE_WINDOW;
+        config.max_stream_receive_window = config
+            .max_stream_receive_window
+            .map(|maximum| maximum.max(INITIAL_STREAM_RECEIVE_WINDOW));
+        config.max_connection_receive_window = config
+            .max_connection_receive_window
+            .map(|maximum| maximum.max(INITIAL_CONNECTION_RECEIVE_WINDOW));
+        config.max_incoming_bidirectional_streams = MAX_INCOMING_STREAMS;
+        config.initial_packet_size = Some(INITIAL_PACKET_SIZE);
+        std::borrow::Cow::Owned(config)
+    }
+
+    /// The carrier transforms this XHTTP connection applies itself: UDP hop,
+    /// Salamander, noise, a custom header and sudoku. Hysteria passes its own
+    /// carrier instead.
+    pub(crate) fn hop_carrier(&self) -> crate::hysteria::HysteriaCarrierConfig {
+        crate::hysteria::HysteriaCarrierConfig {
+            salamander_password: self
+                .udp_salamander
+                .as_ref()
+                .map(|salamander| salamander.password.clone()),
+            gecko: self
+                .udp_salamander
+                .as_ref()
+                .and_then(|salamander| salamander.gecko),
+            udp_hop: self.udp_hop.clone(),
+            noise: self.udp_noise.clone(),
+            header_custom: self.udp_header_custom.clone(),
+            sudoku: self.udp_sudoku.clone(),
+            xdns: self.udp_xdns.clone(),
+            realm: self.udp_realm.clone(),
+            xicmp: self.udp_xicmp.clone(),
+        }
+    }
+
+    /// What Xray's dialer installs once the connection is up, given the
+    /// receive rate a Hysteria server announced, if any. `None` keeps the
+    /// controller the connection started with.
+    pub(crate) fn installed_controller(
+        &self,
+        server_receive_rate: Option<u64>,
+    ) -> Option<Installed> {
+        let brutal = |bytes_per_second| {
+            Installed::Brutal(BrutalRate {
+                bytes_per_second,
+                disable_loss_compensation: self.brutal_disable_loss_compensation,
+            })
+        };
+        match self.congestion {
+            H3Congestion::Reno => None,
+            H3Congestion::BbrStandard => {
+                STANDARD_RUNS_XRAY_BBR.then(|| bbr_for_profile(BbrProfile::Standard))
+            }
+            H3Congestion::BbrConservative => Some(bbr_for_profile(BbrProfile::Conservative)),
+            H3Congestion::BbrAggressive => Some(bbr_for_profile(BbrProfile::Aggressive)),
+            H3Congestion::ForceBrutal { bytes_per_second } => Some(brutal(bytes_per_second)),
+            // Xray: Brutal at min(brutalUp, server rate) once both are known.
+            H3Congestion::Brutal {
+                up_bytes_per_second,
+                bbr_profile,
+            } => Some(match server_receive_rate.unwrap_or(0) {
+                rate if up_bytes_per_second > 0 && rate > 0 => {
+                    brutal(up_bytes_per_second.min(rate))
+                }
+                _ => bbr_for_profile(bbr_profile.sender_profile()),
+            }),
+        }
     }
 }
