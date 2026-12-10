@@ -65,6 +65,10 @@ pub struct TunStats {
     pub tcp_stack_to_remote_bytes: u64,
     pub tcp_remote_written_bytes: u64,
     pub tcp_remote_read_bytes: u64,
+    /// Bridge -> stack chunks the stack accepted only in part (audit-1029
+    /// C7). The driver keeps the unwritten tail and retries it; this
+    /// counts chunks that needed a retry. Zero is the healthy value.
+    pub tcp_partial_writes: u64,
     pub tcp_backpressure_events: u64,
     pub tcp_stack_to_remote_backpressure_events: u64,
     pub tcp_remote_to_stack_backpressure_events: u64,
@@ -243,6 +247,7 @@ pub struct TunEndpoint {
     tcp_stack_to_remote_bytes: AtomicU64,
     tcp_remote_written_bytes: AtomicU64,
     tcp_remote_read_bytes: AtomicU64,
+    tcp_partial_writes: AtomicU64,
     tcp_backpressure_events: AtomicU64,
     tcp_stack_to_remote_backpressure_events: AtomicU64,
     tcp_remote_to_stack_backpressure_events: AtomicU64,
@@ -354,6 +359,7 @@ impl TunEndpoint {
             tcp_stack_to_remote_bytes: AtomicU64::new(0),
             tcp_remote_written_bytes: AtomicU64::new(0),
             tcp_remote_read_bytes: AtomicU64::new(0),
+            tcp_partial_writes: AtomicU64::new(0),
             tcp_backpressure_events: AtomicU64::new(0),
             tcp_stack_to_remote_backpressure_events: AtomicU64::new(0),
             tcp_remote_to_stack_backpressure_events: AtomicU64::new(0),
@@ -525,6 +531,7 @@ impl TunEndpoint {
             tcp_stack_to_remote_bytes: self.tcp_stack_to_remote_bytes.load(Ordering::Relaxed),
             tcp_remote_written_bytes: self.tcp_remote_written_bytes.load(Ordering::Relaxed),
             tcp_remote_read_bytes: self.tcp_remote_read_bytes.load(Ordering::Relaxed),
+            tcp_partial_writes: self.tcp_partial_writes.load(Ordering::Relaxed),
             tcp_backpressure_events: self.tcp_backpressure_events.load(Ordering::Relaxed),
             tcp_stack_to_remote_backpressure_events: self
                 .tcp_stack_to_remote_backpressure_events
@@ -638,6 +645,22 @@ impl TunEndpoint {
     pub fn record_tcp_remote_read(&self, bytes: usize) {
         self.tcp_remote_read_bytes
             .fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    /// Records one partially-accepted bridge -> stack chunk (audit-1029
+    /// C7): the stack took fewer bytes than the driver offered, so the
+    /// driver kept the tail for the next pump instead of dropping it.
+    pub fn record_tcp_partial_write(&self) {
+        self.tcp_partial_writes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one UDP datagram dropped because the driver's UDP job
+    /// channel was full (audit-1029 m37). The counter lives on the
+    /// existing `udp_channel_dropped_packets` gauge, so a burst that
+    /// overflows the channel is visible in stats instead of silent.
+    pub fn record_udp_channel_dropped_packet(&self) {
+        self.udp_channel_dropped_packets
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_tcp_backpressure(&self) {
