@@ -69,6 +69,7 @@ pub async fn download_geodata(
         fingerprint: None,
         ech_config_list: None,
         ech_dialer_proxy: None,
+        enable_session_resumption: None,
     });
     let mut stream = tokio::time::timeout(
         GEODATA_DOWNLOAD_TIMEOUT,
