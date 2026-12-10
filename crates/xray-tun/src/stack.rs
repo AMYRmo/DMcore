@@ -360,7 +360,11 @@ impl TunStack {
     /// Advisory wait time before the next `drive()` call. `None` means no
     /// socket needs a timer — the driver waits on packet arrival instead.
     pub fn poll_delay(&mut self) -> Option<Duration> {
-        self.iface.poll_delay(SmolInstant::now(), &self.sockets)
+        // smoltcp's Duration is its own type; the vendored From impl
+        // converts at microsecond resolution (smoltcp's own granularity).
+        self.iface
+            .poll_delay(SmolInstant::now(), &self.sockets)
+            .map(std::time::Duration::from)
     }
 
     /// Drains the events `drive()` and `process_packet` queued.
@@ -452,13 +456,20 @@ impl TunStack {
                 tcp_stack_dirty: false,
             };
         }
-        if let Some(policy) = &self.admission {
+        if self.admission.is_some() {
+            // The flow id is allocated before borrowing the policy: the
+            // counter lives on `self`, so it cannot be advanced while the
+            // policy borrow is held.
             let flow = TunFlow {
                 id: self.next_flow_id(),
                 protocol: TCP_PROTOCOL,
                 source: endpoint_socket_addr(syn.source),
                 destination: endpoint_socket_addr(syn.destination),
             };
+            let policy = self
+                .admission
+                .as_ref()
+                .expect("admission policy checked above");
             if !policy
                 .admit(flow, self.admission_shutdown.clone())
                 .await
@@ -506,13 +517,18 @@ impl TunStack {
                     tcp_stack_dirty: false,
                 };
             }
-            if let Some(policy) = &self.admission {
+            if self.admission.is_some() {
+                // Flow id first: see the TCP site above for why.
                 let flow = TunFlow {
                     id: self.next_flow_id(),
                     protocol: UDP_PROTOCOL,
                     source: key.source,
                     destination: key.destination,
                 };
+                let policy = self
+                    .admission
+                    .as_ref()
+                    .expect("admission policy checked above");
                 if !policy
                     .admit(flow, self.admission_shutdown.clone())
                     .await
@@ -610,11 +626,25 @@ impl TunStack {
         }
     }
 
+    /// Mutable access to a TCP socket by handle, or `None` when the handle
+    /// names no socket in the set. The vendored smoltcp `SocketSet::get_mut`
+    /// returns `&mut T` directly and panics on an unknown handle, so the
+    /// membership check happens first (a `let` binding, so the iterator's
+    /// borrow ends before the mutable access).
+    fn tcp_socket_mut(&mut self, handle: TunSocketHandle) -> Option<&mut tcp::Socket<'_>> {
+        let alive = self.sockets.iter().any(|(h, _)| h == handle);
+        if alive {
+            Some(self.sockets.get_mut::<tcp::Socket>(handle))
+        } else {
+            None
+        }
+    }
+
     /// Reads whatever a TCP socket has buffered, for the driver to forward
     /// to the outbound bridge. Returns 0 when the socket has nothing or is
     /// gone; the driver retries on the next tick.
     pub fn tcp_recv(&mut self, handle: TunSocketHandle, buf: &mut [u8]) -> usize {
-        let Some(socket) = self.sockets.get_mut::<tcp::Socket>(handle) else {
+        let Some(socket) = self.tcp_socket_mut(handle) else {
             return 0;
         };
         if !socket.can_recv() {
@@ -651,7 +681,7 @@ impl TunStack {
     /// The caller owns retry/backpressure: a slow outbound must not block
     /// the stack tick.
     pub fn tcp_send(&mut self, handle: TunSocketHandle, data: &[u8]) -> Result<usize, TunStackError> {
-        let Some(socket) = self.sockets.get_mut::<tcp::Socket>(handle) else {
+        let Some(socket) = self.tcp_socket_mut(handle) else {
             return Err(TunStackError::UnknownSocket);
         };
         if !socket.may_send() || !socket.can_send() {
@@ -672,7 +702,7 @@ impl TunStack {
     /// until the peer acknowledges; `drive()` cleans it up and emits
     /// `TcpClosed`.
     pub fn tcp_close(&mut self, handle: TunSocketHandle) {
-        if let Some(socket) = self.sockets.get_mut::<tcp::Socket>(handle) {
+        if let Some(socket) = self.tcp_socket_mut(handle) {
             socket.close();
         }
     }
@@ -680,7 +710,7 @@ impl TunStack {
     /// Aborts a TCP socket at once (RST). Used when the bridge dies: the
     /// host must not hang on a flow that will never answer.
     pub fn tcp_abort(&mut self, handle: TunSocketHandle) {
-        if let Some(socket) = self.sockets.get_mut::<tcp::Socket>(handle) {
+        if let Some(socket) = self.tcp_socket_mut(handle) {
             socket.abort();
         }
         if let Some(state) = self.flows.get_mut(&handle) {
@@ -690,7 +720,7 @@ impl TunStack {
 
     /// Local/remote endpoints of an accepted TCP socket, if it still exists.
     pub fn tcp_endpoints(&mut self, handle: TunSocketHandle) -> Option<(IpEndpoint, IpEndpoint)> {
-        let socket = self.sockets.get_mut::<tcp::Socket>(handle)?;
+        let socket = self.tcp_socket_mut(handle)?;
         Some((socket.local_endpoint()?, socket.remote_endpoint()?))
     }
 
@@ -760,18 +790,18 @@ impl TunStack {
     fn accept_ready_tcp_flows(&mut self) {
         let mut ready = Vec::new();
         for (endpoint, (handle, syn_at)) in self.listeners.iter() {
-            if let Some(socket) = self.sockets.get_mut::<tcp::Socket>(*handle) {
-                if socket.is_active() {
-                    ready.push((*endpoint, *handle, *syn_at));
-                }
+            // The handle comes from `self.listeners`, so its socket is in
+            // the set.
+            let socket = self.sockets.get_mut::<tcp::Socket>(*handle);
+            if socket.is_active() {
+                ready.push((*endpoint, *handle, *syn_at));
             }
         }
         let now = StdInstant::now();
         for (endpoint, handle, syn_at) in ready {
             self.listeners.remove(&endpoint);
-            let Some(socket) = self.sockets.get_mut::<tcp::Socket>(handle) else {
-                continue;
-            };
+            // `ready` was just built from live listener handles.
+            let socket = self.sockets.get_mut::<tcp::Socket>(handle);
             let (Some(local), Some(remote)) =
                 (socket.local_endpoint(), socket.remote_endpoint())
             else {
@@ -819,10 +849,12 @@ impl TunStack {
                 closed.push(*handle);
                 continue;
             }
-            let Some(socket) = self.sockets.get_mut::<tcp::Socket>(*handle) else {
+            let socket_alive = self.sockets.iter().any(|(h, _)| h == *handle);
+            if !socket_alive {
                 closed.push(*handle);
                 continue;
-            };
+            }
+            let socket = self.sockets.get_mut::<tcp::Socket>(*handle);
             if !socket.is_active() && !socket.may_recv() && !socket.may_send() {
                 state.closed = true;
                 closed.push(*handle);
@@ -837,9 +869,10 @@ impl TunStack {
             }
         }
         self.listeners.retain(|_, (handle, _)| {
-            self.sockets
-                .get_mut::<tcp::Socket>(*handle)
-                .is_some_and(|socket| socket.is_listening())
+            // Listener sockets are never removed from the set, but a stale
+            // handle must drop the listener instead of panicking.
+            let alive = self.sockets.iter().any(|(h, _)| h == *handle);
+            alive && self.sockets.get_mut::<tcp::Socket>(*handle).is_listening()
         });
     }
 
