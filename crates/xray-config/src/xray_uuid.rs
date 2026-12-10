@@ -85,7 +85,7 @@ pub(crate) fn parse_google(text: &str) -> Option<Uuid> {
         for (index, pair) in chunk.chunks_exact(2).enumerate() {
             id[offset + index] = hex(pair[0])? << 4 | hex(pair[1])?;
         }
-        rest = &rest[group..];
+        rest = &rest[*group..];
         offset += group / 2;
         if group_index < GROUPS.len() - 1 {
             if bytes.len() == 32 {
