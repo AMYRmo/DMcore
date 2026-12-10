@@ -443,16 +443,16 @@ impl TransportStream for QuicStream {
 }
 
 // ---- HTTP/3 QUIC configuration (moved from the old `stream/xhttp` tree) ----
-//!
-//! `H3QuicConfig` is the `finalmask.quicParams` shape the config layer
-//! builds for XHTTP-over-HTTP/3, MASQUE-over-HTTP/3 and XDRIVE-over-HTTP/3
-//! dials. It lives here, beside the flat [`QuicConfig`] it converts into,
-//! so the dialers that used to read it from `stream::` keep one home for
-//! it. The UDP masks it carries (`udp_noise`, `udp_header_custom`,
-//! `udp_sudoku`, `udp_xdns`, `udp_realm`, `udp_xicmp`, `udp_salamander`)
-//! are applied by the H3 dial path that owns the socket, not here: this
-//! struct is configuration only, and [`H3QuicConfig::to_quic_config`]
-//! maps the fields Quinn understands.
+//
+// `H3QuicConfig` is the `finalmask.quicParams` shape the config layer
+// builds for XHTTP-over-HTTP/3, MASQUE-over-HTTP/3 and XDRIVE-over-HTTP/3
+// dials. It lives here, beside the flat [`QuicConfig`] it converts into,
+// so the dialers that used to read it from `stream::` keep one home for
+// it. The UDP masks it carries (`udp_noise`, `udp_header_custom`,
+// `udp_sudoku`, `udp_xdns`, `udp_realm`, `udp_xicmp`, `udp_salamander`)
+// are applied by the H3 dial path that owns the socket, not here: this
+// struct is configuration only, and [`H3QuicConfig::to_quic_config`]
+// maps the fields Quinn understands.
 
 /// Xray's `quicParams.bbrProfile`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
