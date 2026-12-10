@@ -52,7 +52,7 @@ impl RuntimeStatsSnapshot {
 
 /// Builds a snapshot from the connection registry (the TUN counters
 /// come from the endpoint when the core has one; zero otherwise).
-pub fn snapshot_from_registry(
+pub async fn snapshot_from_registry(
     registry: &ConnectionRegistry,
     tun: Option<&xray_tun::TunEndpoint>,
 ) -> RuntimeStatsSnapshot {
@@ -77,7 +77,9 @@ pub fn snapshot_from_registry(
         ..RuntimeStatsSnapshot::default()
     };
     if let Some(tun) = tun {
-        let stats = tun.stats();
+        // `TunEndpoint::stats` is async; this snapshot is built from the
+        // async stats loop, so awaiting here is free.
+        let stats = tun.stats().await;
         snapshot.tun_packets_in = stats.inbound_packets;
         snapshot.tun_packets_out = stats.outbound_packets;
         snapshot.tun_bytes_in = stats.tcp_remote_read_bytes;
@@ -105,7 +107,7 @@ pub async fn run_runtime_stats_log(
                 }
             }
         }
-        let snapshot = snapshot_from_registry(&registry, tun.as_deref());
+        let snapshot = snapshot_from_registry(&registry, tun.as_deref()).await;
         let line = snapshot.log_line();
         logger.debug(move || line);
     }
