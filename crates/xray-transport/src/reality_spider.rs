@@ -32,8 +32,9 @@ use regex::bytes::Regex;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
 use crate::{
+    http_headers::HeaderMap,
+    masquerade::apply_masquerade,
     memory_class::{memory_class, MemoryClass},
-    stream::{apply_masquerade, HeaderMap},
 };
 
 /// How long the crawl may hold the connection, idle time included. Go keeps
