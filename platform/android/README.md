@@ -165,6 +165,21 @@ member with `autoselectPin(group, member)` (empty member unpins), and
 report network changes with `autoselectNetworkChanged()`. All three
 require the `Autoselect` capability.
 
+Development ABI 1.19 additionally provides the in-process Aether core
+(WARP/MASQUE, vendored Aether v2.4.0) through the `xray_aether_*` C
+functions. Use `XrayCore.aetherAvailable()` to check for it, then
+`XrayCore.aetherVersion()` (the vendored release as JSON),
+`XrayCore.aetherCoreStart(argumentsJson)` (a JSON array of CLI-arg
+strings, the exact CLI the app builds; returns a job id),
+`XrayCore.aetherJobPoll(jobId)` / `aetherJobCancel(jobId)` /
+`aetherJobFree(jobId)`, plus identity, scan, verify, tunnel and
+register entry points. All of them require the `Aether` capability
+(bit 32); read it with `XrayCore.ffiCapabilitiesEx()`, the
+`xray_ffi_capabilities_ex()` binding, which returns the same mask as
+`ffiInfo().capabilityMask`. Each Aether job starts from a clean slate:
+the core removes every `AETHER_*` environment variable before the
+job's argv is parsed, so no setting leaks in from a previous run.
+
 `XrayVlessUrlImporter.profile(rawUrl)` returns an `XrayImportedProfile` with a
 display name, server address, and JSON config ready for `XrayCore.create` or
 `XrayVpnService.startXrayTunnel`. It accepts a bare link, a link embedded in
