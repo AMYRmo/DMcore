@@ -1082,6 +1082,7 @@ impl HysteriaHandle {
                 fingerprint: None,
                 ech_config_list: None,
                 ech_dialer_proxy: None,
+                enable_session_resumption: None,
             },
         }
     }
