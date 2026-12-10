@@ -559,7 +559,6 @@ mod records {
 // ---------------------------------------------------------------------------
 
 use crate::record_buffer::RecordBuffer;
-use zeroize::Zeroize;
 
 const MAX_READ_RECORDS: usize = 4;
 const BULK_READ_THRESHOLD: usize = 64 * 1024;
