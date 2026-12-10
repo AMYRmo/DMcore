@@ -23,7 +23,8 @@ use xray_core_rs::{Core, OutboundProbeOutcome, StartupProbeOptions};
 use xray_proxy::inbound::encode_socks5_udp_datagram;
 use xray_proxy::outbound::{encode_connect_request, HttpAccount};
 use xray_routing::{Network, Target, TargetAddr};
-use xray_transport::stream::{apply_masquerade, HeaderMap};
+use xray_transport::http_headers::HeaderMap;
+use xray_transport::masquerade::apply_masquerade;
 use xray_transport::{TlsConnector, TransportDialer};
 
 #[path = "http_runtime/import.rs"]
