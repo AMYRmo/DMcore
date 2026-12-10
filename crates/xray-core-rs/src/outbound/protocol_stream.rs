@@ -1,5 +1,13 @@
 //! Adapter for protocol streams which never expose a Vision direct path.
-use super::*;
+//!
+//! Mounted by wave-3a as the `mux` pool's child wrapper (`Mux.Cool`); the
+//! imports are explicit so the file does not depend on the parent module's
+//! import block.
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use xray_transport::TransportStream;
 pub(super) struct ProtocolStream<S>(pub(super) S);
 impl<S: AsyncRead + Unpin> AsyncRead for ProtocolStream<S> {
     fn poll_read(
