@@ -362,6 +362,19 @@ pub struct SocksOutbound {
     level: u32,
 }
 
+impl std::fmt::Debug for SocksOutbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Credentials stay out of Debug output.
+        f.debug_struct("SocksOutbound")
+            .field("tag", &self.tag)
+            .field("server", &self.server)
+            .field("port", &self.port)
+            .field("has_account", &self.account.is_some())
+            .field("level", &self.level)
+            .finish_non_exhaustive()
+    }
+}
+
 impl SocksOutbound {
     pub fn new(
         tag: impl Into<String>,
