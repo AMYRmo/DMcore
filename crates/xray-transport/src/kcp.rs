@@ -171,9 +171,9 @@ fn next_conversation() -> u16 {
 }
 
 // ---- Segments -------------------------------------------------------------
-//!
-//! mKCP segments as Xray-core v26.10.31 encodes them: every field
-//! big-endian after a conversation, a command and an option byte.
+//
+// mKCP segments as Xray-core v26.10.31 encodes them: every field
+// big-endian after a conversation, a command and an option byte.
 
 const CMD_ACK: u8 = 0;
 const CMD_DATA: u8 = 1;
@@ -396,14 +396,14 @@ fn read_segment(buf: &[u8]) -> Option<(Segment, &[u8])> {
 }
 
 // ---- Engine ---------------------------------------------------------------
-//!
-//! The mKCP connection, Xray-core v26.10.31's `Connection` with its sending
-//! and receiving workers, without I/O or clocks: the driver hands it the
-//! segments it receives and the milliseconds since the connection opened,
-//! and sends the datagrams it leaves in `out`.
-//!
-//! Time and sequence numbers are `u32` and compared as Xray compares them,
-//! wrapping where Xray wraps and not where it does not.
+//
+// The mKCP connection, Xray-core v26.10.31's `Connection` with its sending
+// and receiving workers, without I/O or clocks: the driver hands it the
+// segments it receives and the milliseconds since the connection opened,
+// and sends the datagrams it leaves in `out`.
+//
+// Time and sequence numbers are `u32` and compared as Xray compares them,
+// wrapping where Xray wraps and not where it does not.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -1231,15 +1231,15 @@ impl Engine {
 }
 
 // ---- Masks ----------------------------------------------------------------
-//!
-//! mKCP's `finalmask.udp` masks as Xray-core v26.10.31 applies them: the
-//! `mkcp-legacy`, Salamander, noise and `header-custom` masks.
-//!
-//! Xray applies masks in array order on the way out, so the last one is
-//! outermost on the wire. Consecutive header masks, `mkcp-legacy`'s and
-//! Salamander, share one `headerManagerConn`, which drops a datagram over
-//! 4096 bytes. Noise sends its packets through the masks after it. Noise
-//! and custom headers split the header masks into separate groups.
+//
+// mKCP's `finalmask.udp` masks as Xray-core v26.10.31 applies them: the
+// `mkcp-legacy`, Salamander, noise and `header-custom` masks.
+//
+// Xray applies masks in array order on the way out, so the last one is
+// outermost on the wire. Consecutive header masks, `mkcp-legacy`'s and
+// Salamander, share one `headerManagerConn`, which drops a datagram over
+// 4096 bytes. Noise sends its packets through the masks after it. Noise
+// and custom headers split the header masks into separate groups.
 
 /// Xray's `finalmask.UDPSize`.
 const UDP_SIZE: usize = 4096;
