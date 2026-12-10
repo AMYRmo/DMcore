@@ -193,14 +193,17 @@ pub fn set_keepalive(
 
 #[cfg(unix)]
 fn set_tcp_keepalive_times(fd: std::os::fd::RawFd, idle: i32, interval: i32) -> io::Result<()> {
-    use socket2::SockRef;
-    let socket = unsafe { SockRef::from_raw_fd(fd) };
-    socket.set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(
+    // `SockRef` has no `from_raw_fd`; borrow the fd through an owned
+    // `Socket` and forget it so the caller's `TcpStream` keeps the fd.
+    use std::os::fd::FromRawFd;
+    let socket = unsafe { socket2::Socket::from_raw_fd(fd) };
+    let result = socket.set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(
         std::time::Duration::from_secs(idle.max(0) as u64),
     ).with_interval(std::time::Duration::from_secs(
         interval.max(0) as u64,
-    )))?;
-    Ok(())
+    )));
+    std::mem::forget(socket);
+    result
 }
 
 /// Apply `TCP_USER_TIMEOUT` (milliseconds) to a connected stream.
@@ -211,13 +214,15 @@ pub fn set_tcp_user_timeout(stream: &TcpStream, timeout_ms: i32) -> Result<(), T
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        use std::os::fd::AsRawFd;
-        let socket = unsafe { socket2::SockRef::from_raw_fd(stream.as_raw_fd()) };
-        socket
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let socket = unsafe { socket2::Socket::from_raw_fd(stream.as_raw_fd()) };
+        let result = socket
             .set_tcp_user_timeout(Some(std::time::Duration::from_millis(
                 timeout_ms.max(0) as u64,
             )))
-            .map_err(TransportError::Tcp)?;
+            .map_err(TransportError::Tcp);
+        std::mem::forget(socket);
+        result?;
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
@@ -258,10 +263,21 @@ pub(crate) fn canonicalize_socket_addr(addr: SocketAddr) -> SocketAddr {
 
 /// A plain-TCP dialer with optional socket protection and socket options,
 /// for callers that do not need the full [`crate::TransportDialer`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TcpDialer {
     socket_protector: Option<Arc<dyn SocketProtector>>,
     socket_options: Option<Arc<crate::SocketOptions>>,
+}
+
+impl std::fmt::Debug for TcpDialer {
+    // `dyn SocketProtector` has no Debug bound, so the struct cannot derive
+    // it; only the protector's presence is printed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TcpDialer")
+            .field("socket_protector", &self.socket_protector.is_some())
+            .field("socket_options", &self.socket_options)
+            .finish()
+    }
 }
 
 impl TcpDialer {
