@@ -51,9 +51,15 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
 use xray_routing::TargetAddr;
 
+/// A byte stream usable as a carrier: async read + write, `Unpin` so it can
+/// be pinned by value. (`Unpin` is not an auto trait, so it cannot sit in a
+/// `dyn` bound list directly — this trait carries it instead.)
+pub trait TransportStream: AsyncRead + AsyncWrite + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Unpin> TransportStream for T {}
+
 /// A boxed carrier / protocol stream: any async byte stream the core hands
 /// out or takes back.
-pub type BoxedStream = Pin<Box<dyn AsyncRead + AsyncWrite + Send + Unpin>>;
+pub type BoxedStream = Pin<Box<dyn TransportStream + Send>>;
 
 /// What secures the carrier under a protocol outbound. The core runtime
 /// supplies this from `streamSettings.security`; the proxy layer never
