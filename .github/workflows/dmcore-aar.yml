@@ -11,7 +11,7 @@ permissions:
   contents: write
 
 env:
-  AAR_VERSION: 0.11.0
+  AAR_VERSION: 0.11.1
 
 jobs:
   android-aar:
