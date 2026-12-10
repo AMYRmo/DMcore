@@ -231,6 +231,7 @@ pub(super) fn decode(value: &str) -> Result<Zeroizing<String>, ImportError> {
             .into(),
     ))
 }
+
 fn hex(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
