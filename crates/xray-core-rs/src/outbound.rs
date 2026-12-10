@@ -3377,6 +3377,16 @@ impl std::fmt::Debug for OutboundRouter {
     }
 }
 
+/// The outcome of an async routing selection (below): the node
+/// and the addresses a domain lookup produced. Empty when no
+/// lookup ran, the target was an IP literal, or the lookup
+/// failed/returned nothing. The dial feeds `resolved` to the
+/// outbound so the lookup is not repeated.
+struct NodeSelection {
+    node: OutboundNodeId,
+    resolved: Vec<SocketAddr>,
+}
+
 impl OutboundRouter {
     /// Builds a router (and its factory) from a parsed config.
     pub fn new(
@@ -3640,15 +3650,6 @@ impl OutboundRouter {
         })
     }
 
-    /// The outcome of an async routing selection (below): the node
-    /// and the addresses a domain lookup produced. Empty when no
-    /// lookup ran, the target was an IP literal, or the lookup
-    /// failed/returned nothing. The dial feeds `resolved` to the
-    /// outbound so the lookup is not repeated.
-    struct NodeSelection {
-        node: OutboundNodeId,
-        resolved: Vec<SocketAddr>,
-    }
 
     /// Async routing selection for one hop: `domain` is the (sniffed)
     /// domain when one is known, `route_ip` the target's own IP when
