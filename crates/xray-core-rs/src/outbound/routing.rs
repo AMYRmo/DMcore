@@ -76,26 +76,53 @@ impl Router {
         ip: Option<IpAddr>,
         health: &dyn BalancerHealth,
     ) -> RouteDecision {
-        for rule in &self.rules {
+        self.decide_with_rules(&self.rules, &self.balancers, ctx, target, domain, ip, health)
+    }
+
+    /// Decides over an explicit rule/balancer snapshot instead of the
+    /// live config. A flow snapshots the policy once (see
+    /// [`crate::outbound::OutboundRouter`]'s async selection), so a
+    /// routing-policy replacement that lands mid-DNS-lookup cannot
+    /// change the revision the in-flight flow is decided under.
+    pub fn decide_with_rules(
+        &self,
+        rules: &[RoutingRule],
+        balancers: &[RoutingBalancer],
+        ctx: &RouteContext<'_>,
+        target: &Target,
+        domain: Option<&str>,
+        ip: Option<IpAddr>,
+        health: &dyn BalancerHealth,
+    ) -> RouteDecision {
+        for rule in rules {
             if !rule.matches(ctx) {
                 continue;
             }
             if !rule.matches_target(target.network, target.port, domain, ip) {
                 continue;
             }
-            return match &rule.target {
-                RoutingRuleTarget::Outbound(tag) => RouteDecision::Outbound(tag.clone()),
-                RoutingRuleTarget::Balancer(tag) => {
-                    // No usable member and no fallback: the empty tag
-                    // falls through to the default outbound below.
-                    RouteDecision::Outbound(
-                        self.pick_balancer(tag, health).unwrap_or_default(),
-                    )
-                }
-            };
+            return self.rule_decision(balancers, rule, health);
         }
         // No rule matched: Xray's final rule is the default outbound.
         RouteDecision::Outbound(String::new())
+    }
+
+    /// The decision one matched rule makes: its outbound tag, or its
+    /// balancer's pick (empty when the balancer has no usable member
+    /// and no fallback, which falls through to the default outbound).
+    pub fn rule_decision(
+        &self,
+        balancers: &[RoutingBalancer],
+        rule: &RoutingRule,
+        health: &dyn BalancerHealth,
+    ) -> RouteDecision {
+        match &rule.target {
+            RoutingRuleTarget::Outbound(tag) => RouteDecision::Outbound(tag.clone()),
+            RoutingRuleTarget::Balancer(tag) => RouteDecision::Outbound(
+                self.pick_balancer_with(balancers, tag, health)
+                    .unwrap_or_default(),
+            ),
+        }
     }
 
     /// Picks one member of a balancer by its strategy. Returns `None` when
@@ -105,7 +132,20 @@ impl Router {
         tag: &str,
         health: &dyn BalancerHealth,
     ) -> Option<String> {
-        let balancer = self.balancers.iter().find(|b| b.tag == tag)?;
+        self.pick_balancer_with(&self.balancers, tag, health)
+    }
+
+    /// Picks one member of a balancer from an explicit balancer
+    /// snapshot. Same as [`Router::pick_balancer`] but over the given
+    /// slice, so a flow decided under a snapshotted policy picks from
+    /// the balancer topology it was snapshotted with.
+    pub fn pick_balancer_with(
+        &self,
+        balancers: &[RoutingBalancer],
+        tag: &str,
+        health: &dyn BalancerHealth,
+    ) -> Option<String> {
+        let balancer = balancers.iter().find(|b| b.tag == tag)?;
         let candidates: Vec<&str> = balancer
             .selectors
             .iter()
@@ -130,6 +170,86 @@ impl Router {
         };
         picked
     }
+}
+
+/// Whether a rule's conditions that Xray checks BEFORE resolving the
+/// destination IP hold: inbound tag, network, port, protocol, user,
+/// attributes and local OS — but NOT the domain/IP matchers and NOT
+/// source/local (Xray checks those after the destination IP, so they
+/// cannot gate the first pass). Used by the IP-on-demand first pass
+/// to decide whether a rule can match at all, and whether it needs
+/// the lookup (it has IP matchers) or decides on the domain alone.
+pub fn rule_pre_lookup(rule: &RoutingRule, ctx: &RouteContext<'_>, target: &Target) -> bool {
+    if !rule.inbound_tags.is_empty() {
+        match ctx.inbound_tag {
+            Some(tag) if rule.inbound_tags.iter().any(|t| t == tag) => {}
+            _ => return false,
+        }
+    }
+    if !rule.local_os.is_empty()
+        && !rule
+            .local_os
+            .iter()
+            .any(|os| os == xray_config::LOCAL_OS)
+    {
+        return false;
+    }
+    if let Some(protocols) = &rule.protocols {
+        match ctx.protocol {
+            Some(protocol) if protocols.iter().any(|p| p.eq_ignore_ascii_case(protocol)) => {}
+            _ => return false,
+        }
+    }
+    if let Some(users) = &rule.origin.users {
+        match ctx.user {
+            Some(user) if users.matches(user) => {}
+            _ => return false,
+        }
+    }
+    if let Some(attributes) = &rule.attributes {
+        if !attributes.matches(ctx.attributes) {
+            return false;
+        }
+    }
+    if let Some(networks) = &rule.networks {
+        if !networks.contains(&target.network) {
+            return false;
+        }
+    }
+    if let Some(port_ranges) = &rule.port_ranges {
+        if !port_ranges.iter().any(|range| range.contains(target.port)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a rule matches a flow target ignoring its IP matchers:
+/// network, port and (when present) domain. Used by the second pass
+/// of IP-on-demand selection, where the IP part is checked per
+/// resolved address instead of against a single known IP.
+pub fn rule_target_without_ip(
+    rule: &RoutingRule,
+    target: &Target,
+    domain: Option<&str>,
+) -> bool {
+    if let Some(networks) = &rule.networks {
+        if !networks.contains(&target.network) {
+            return false;
+        }
+    }
+    if let Some(port_ranges) = &rule.port_ranges {
+        if !port_ranges.iter().any(|range| range.contains(target.port)) {
+            return false;
+        }
+    }
+    if let Some(domain_matchers) = &rule.domain_matchers {
+        match domain {
+            Some(domain) if domain_matchers.matches(domain) => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// What a balancer strategy needs to know about its members' health.
@@ -358,3 +478,12 @@ mod tests {
         assert!(router.pick_balancer("missing", &BlindHealth).is_none());
     }
 }
+
+/// The oracle test suite for async domain-strategy selection
+/// (audit-1029 C4/m25): the 23 cases of
+/// `tests/fixtures/routing/domain_strategy.json`, exercised against
+/// the live selection API. Kept in a separate file so the oracle
+/// stays readable next to its fixture.
+#[cfg(test)]
+#[path = "tests.rs"]
+mod oracle_tests;
