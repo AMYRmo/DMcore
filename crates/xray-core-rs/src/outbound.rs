@@ -1547,7 +1547,7 @@ impl TcpOutbound {
             // re-enters the concrete future type and the compiler
             // cannot prove it `Send`.
             let router = router.handle();
-            return dial_autoselect_tcp_stream_boxed(&router, &dialer, target).await;
+            return dial_autoselect_tcp_stream_boxed(router, (*dialer).clone(), target.clone()).await;
         }
         match self.inner.protocol {
             OutboundProtocol::Blackhole => Err(CoreError::BlackholeOutbound),
@@ -1625,8 +1625,12 @@ impl TcpOutbound {
             // The proxy outbound dials its own server and wraps for our
             // server: the stream it returns IS our carrier. Our own
             // transport is then applied on top of it.
-            let carrier = proxy_tcp
-                .dial_tcp_depth(router, target, proxy_depth + 1)
+            // Boxed: `dial_tcp_depth` recurses through this call
+            // (`dial_carrier_to_target` -> `dial_tcp_depth`), so the
+            // unboxed call makes the async future contain itself
+            // (E0733). The box holds only a pointer, breaking the
+            // cycle at the type level; the dial itself is unchanged.
+            let carrier = Box::pin(proxy_tcp.dial_tcp_depth(router, target, proxy_depth + 1))
                 .await?;
             return dial::apply_transport(
                 &self.inner.env,
@@ -1771,11 +1775,17 @@ impl xray_transport::TransportStream for TransportStreamBox {
 /// 12). Routing that one edge through this `dyn Future + Send`
 /// boundary breaks the cycle at the type level; the member dial
 /// itself is unchanged, including nested autoselect members.
-fn dial_autoselect_tcp_stream_boxed<'a>(
-    router: &'a Arc<OutboundRouter>,
-    dialer: &'a AutoselectTcpDialer,
-    target: &'a Target,
-) -> Pin<Box<dyn Future<Output = Result<BoxedStream, CoreError>> + Send + 'a>> {
+///
+/// The wrapper takes OWNED values (round 13): the race loser is
+/// spawned into a background task inside `open_autoselect_tcp_stream`,
+/// which needs a `'static` future, so nothing here may borrow from
+/// the caller. `Arc` / `AutoselectTcpDialer` / `Target` are all
+/// `Clone`, so callers clone at the boundary.
+fn dial_autoselect_tcp_stream_boxed(
+    router: Arc<OutboundRouter>,
+    dialer: AutoselectTcpDialer,
+    target: Target,
+) -> Pin<Box<dyn Future<Output = Result<BoxedStream, CoreError>> + Send>> {
     Box::pin(open_autoselect_tcp_stream(router, dialer, target))
 }
 
@@ -1806,9 +1816,9 @@ fn dial_autoselect_tcp_stream_boxed<'a>(
 /// owns the member stream, the replay buffer and the retry loop, so the
 /// caller sees one ordinary stream while members change underneath.
 pub async fn open_autoselect_tcp_stream(
-    router: &Arc<OutboundRouter>,
-    dialer: &AutoselectTcpDialer,
-    target: &Target,
+    router: Arc<OutboundRouter>,
+    dialer: AutoselectTcpDialer,
+    target: Target,
 ) -> Result<BoxedStream, CoreError> {
     let group = Arc::clone(&dialer.state);
     let plan = group.dial_plan();
@@ -1822,10 +1832,10 @@ pub async fn open_autoselect_tcp_stream(
     let mut first: std::pin::Pin<
         Box<dyn std::future::Future<Output = (usize, Result<BoxedStream, CoreError>)> + Send>,
     > = Box::pin(dial_autoselect_member(
-        router,
-        dialer,
+        Arc::clone(&router),
+        dialer.clone(),
         plan.steps[0],
-        target,
+        target.clone(),
         plan.attempt_budget,
     ));
     tried.insert(plan.steps[0]);
@@ -1840,7 +1850,7 @@ pub async fn open_autoselect_tcp_stream(
         if let Some(second_fut) = second.as_mut() {
             tokio::select! {
                 result = &mut first => {
-                    loser = Some(std::mem::replace(second_fut, Box::pin(async { (usize::MAX, Err(CoreError::NoSupportedOutbound)) })));
+                    loser = Some(std::mem::replace(&mut *second_fut, Box::pin(async { (usize::MAX, Err(CoreError::NoSupportedOutbound)) })));
                     break (plan.steps[0], result.1);
                 }
                 result = second_fut => {
@@ -1855,10 +1865,10 @@ pub async fn open_autoselect_tcp_stream(
                     if hedge {
                         tried.insert(plan.steps[1]);
                         second = Some(Box::pin(dial_autoselect_member(
-                            router,
-                            dialer,
+                            Arc::clone(&router),
+                            dialer.clone(),
                             plan.steps[1],
-                            target,
+                            target.clone(),
                             plan.attempt_budget,
                         )));
                         continue;
@@ -1901,7 +1911,7 @@ pub async fn open_autoselect_tcp_stream(
                     continue;
                 }
                 tried.insert(index);
-                match dial_autoselect_member(router, dialer, index, target, plan.attempt_budget).await {
+                match dial_autoselect_member(Arc::clone(&router), dialer.clone(), index, target.clone(), plan.attempt_budget).await {
                     (i, Ok(stream)) => {
                         fallback = Some((i, stream));
                         break;
@@ -1922,9 +1932,9 @@ pub async fn open_autoselect_tcp_stream(
     let (client_side, relay_side) = tokio::io::duplex(64 * 1024);
     let conn_id = group.register_connection(winner.0);
     let relay = AutoselectRelay {
-        router: Arc::clone(router),
-        dialer: dialer.clone(),
-        target: target.clone(),
+        router,
+        dialer,
+        target,
         plan,
         tried,
         group: Arc::clone(&group),
@@ -1940,11 +1950,15 @@ pub async fn open_autoselect_tcp_stream(
 }
 
 /// One autoselect member attempt, inside the plan's attempt budget.
+/// Takes OWNED values (round 13): the future it returns is boxed and
+/// may be spawned into a background task (the race loser), which
+/// requires `'static` — it must own `router` / `dialer` / `target`
+/// rather than borrow them. Callers clone at the boundary.
 async fn dial_autoselect_member(
-    router: &Arc<OutboundRouter>,
-    dialer: &AutoselectTcpDialer,
+    router: Arc<OutboundRouter>,
+    dialer: AutoselectTcpDialer,
     index: usize,
-    target: &Target,
+    target: Target,
     budget: Duration,
 ) -> (usize, Result<BoxedStream, CoreError>) {
     let Some(member) = dialer.member_tcp(index) else {
@@ -1955,7 +1969,7 @@ async fn dial_autoselect_member(
             ))),
         );
     };
-    let result = tokio::time::timeout(budget, member.dial_tcp(router, target)).await;
+    let result = tokio::time::timeout(budget, member.dial_tcp(&router, &target)).await;
     match result {
         Ok(Ok(stream)) => (index, Ok(stream)),
         Ok(Err(err)) => (index, Err(err)),
@@ -2145,10 +2159,10 @@ impl AutoselectRelay {
             let index = self.plan.steps[self.tried.len()];
             self.tried.insert(index);
             match dial_autoselect_member(
-                &self.router,
-                &self.dialer,
+                self.router.clone(),
+                self.dialer.clone(),
                 index,
-                &self.target,
+                self.target.clone(),
                 self.plan.attempt_budget,
             )
             .await
