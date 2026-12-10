@@ -45,6 +45,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use futures_util::Future;
+
 use bytes::Bytes;
 use quinn::{ClientConfig as QuinnClientConfig, Connection as QuinnConnection, Endpoint};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -261,9 +263,10 @@ fn quinn_transport_config(
         transport.mtu_discovery_config(None);
     }
     if quic.max_incoming_streams > 0 {
-        transport.max_concurrent_bidi_streams(quinn::VarInt::from_u64(
-            quic.max_incoming_streams,
-        ));
+        transport.max_concurrent_bidi_streams(
+            quinn::VarInt::from_u64(quic.max_incoming_streams)
+                .map_err(|error| TransportError::TlsConfig(error.to_string()))?,
+        );
     }
     // Congestion control is a compile-time type in quinn: Reno and BBR
     // are its built-ins, selected here; Brutal is registered by the
@@ -397,9 +400,9 @@ impl AsyncWrite for QuicStream {
         input: &[u8],
     ) -> Poll<io::Result<usize>> {
         let data = Bytes::copy_from_slice(input);
-        let mut write = Box::pin(self.send.write(data));
+        let mut write = Box::pin(self.send.write(&data));
         match write.as_mut().poll(cx) {
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(input.len())),
+            Poll::Ready(Ok(_written)) => Poll::Ready(Ok(input.len())),
             Poll::Ready(Err(error)) => {
                 Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, error.to_string())))
             }
@@ -412,14 +415,14 @@ impl AsyncWrite for QuicStream {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let mut finish = Box::pin(self.send.finish());
-        match finish.as_mut().poll(cx) {
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
-            Poll::Ready(Err(error)) => {
+    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // `finish` completes synchronously in quinn: there is no future to
+        // drive, so the result is matched directly.
+        match self.send.finish() {
+            Ok(()) => Poll::Ready(Ok(())),
+            Err(error) => {
                 Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, error.to_string())))
             }
-            Poll::Pending => Poll::Pending,
         }
     }
 }
