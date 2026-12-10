@@ -1010,7 +1010,7 @@ unsafe fn xray_core_load_config_json_inner(
     let mut core = match Core::with_transport_dialer_and_tun_options(
         parsed.config,
         transport_dialer,
-        (*handle).tun_runtime_options,
+        (*handle).tun_runtime_options.clone(),
     ) {
         Ok(core) => core,
         Err(err) => {
@@ -1952,11 +1952,10 @@ unsafe fn xray_core_probe_outbound_url_inner(
             let status = match source {
                 OutboundProbeError::NotRunning
                 | OutboundProbeError::Cancelled
-                | OutboundProbeError::CancelledInFlight => XrayStatus::RuntimeError,
-                OutboundProbeError::UnsupportedUrl
-                | OutboundProbeError::InvalidTimeout
-                | OutboundProbeError::UnknownOutbound
-                | OutboundProbeError::NoDefaultOutbound => XrayStatus::InvalidArgument,
+                | OutboundProbeError::CancelledInFlight
+                | OutboundProbeError::Timeout(_)
+                | OutboundProbeError::Core(_) => XrayStatus::RuntimeError,
+                OutboundProbeError::UnsupportedUrl(_) => XrayStatus::InvalidArgument,
             };
             unsafe {
                 set_error(error, status, source.to_string());
