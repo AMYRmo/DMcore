@@ -56,14 +56,14 @@ mod fragment;
 pub use fragment::{FragmentPackets, TcpFragmentConfig};
 mod dns;
 pub mod grpc;
-mod h1;
+pub pub mod h1;
 mod happy_eyeballs;
 pub mod header_custom;
-mod http_headers;
+pub pub mod http_headers;
 pub mod hysteria;
 pub mod kcp;
 pub mod mask;
-mod masquerade;
+pub pub mod masquerade;
 pub mod masque;
 mod memory_class;
 mod network_change;
@@ -141,7 +141,10 @@ pub use system_records::{is_domain_name, RecordResolver, SrvRecord, SystemRecord
 pub use tcp::{connect_tcp_stream, connect_tcp_target};
 pub use tls::{plain_tls_client_hello_bytes, TlsConnector, WarpTls};
 pub use utls_profiles::draw_modern_fingerprint;
-pub use websocket::{connect_websocket, encode_early_data, HttpUpgradeConfig, WebSocketConfig};
+pub use websocket::{
+    connect_httpupgrade, connect_websocket, encode_early_data, HttpUpgradeConfig, PrefixedStream,
+    WebSocketConfig,
+};
 pub use xhttp::{
     XhttpConfig, XhttpConfigInput, XhttpEndpoint, XhttpMetadataPlacement, XhttpMode,
     XhttpModeSelection, XhttpPaddingMethod, XhttpPaddingPlacement, XhttpRange, XhttpScheme,
