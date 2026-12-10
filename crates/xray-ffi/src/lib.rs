@@ -1,7 +1,42 @@
+//! Stable C ABI for embedding DMcore in Apple and Android clients.
+//!
+//! DMcore 0.11.0 rewrite (ABI 1.19). This crate is a thin translation
+//! layer: it owns no protocol or routing logic of its own. Every call
+//! validates its C arguments, translates them into the types of
+//! `xray-config`, `xray-core-rs`, `xray-tun` and `xray-transport`, and
+//! forwards to those crates. The public surface — symbol names,
+//! signatures, status codes, capability bits, buffer/`written` snapshot
+//! semantics and the error-ownership contract — is frozen within ABI
+//! major 1, so hosts compiled against an older minor keep working.
+//!
+//! Contract summary (the details live on each function):
+//!
+//! * Every function that can fail takes an `XrayError **` out-parameter.
+//!   On entry the previous error in that slot is freed and the slot is
+//!   cleared; on failure a fresh error is stored there. The caller frees
+//!   it with [`xray_error_free`]. The slot may be null, in which case
+//!   failures are reported by status alone.
+//! * Snapshot calls take a caller buffer plus `written`. `*written`
+//!   always receives the full UTF-8 length (excluding the trailing NUL).
+//!   A null buffer is a size query. A buffer that is too small reports
+//!   [`XrayStatus::BufferTooSmall`] and leaves the buffer untouched.
+//! * No panic ever crosses into C: every boundary is wrapped in
+//!   [`catch_unwind`], and a caught panic reports
+//!   [`XrayStatus::Panic`] with a fixed message that carries no payload
+//!   text (panic payloads may contain secrets).
+//! * The Tokio runtime is named `xray-ffi` and is created with
+//!   2..=6 worker threads, following the host's available parallelism.
+//! * Lifecycle calls (`new` / `load_config_json` / `start` / `stop` /
+//!   the `set_*` configurators / `free`) must not race each other.
+//!   Data-path and snapshot calls may run concurrently with each other
+//!   but must be drained before a lifecycle call or `free`.
+
 mod tun_admission;
 pub use tun_admission::*;
+
 mod profile_import;
 pub use profile_import::xray_profile_import_json;
+
 mod aether;
 pub use aether::*;
 
@@ -18,20 +53,25 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::runtime::{Builder, Runtime};
 use xray_config::{
-    parse_xray_json, parse_xray_json_with_exclusive_geodata_dirs, parse_xray_json_with_geodata_dirs,
+    parse_xray_json, parse_xray_json_with_exclusive_geodata_dirs,
+    parse_xray_json_with_geodata_dirs,
 };
 use xray_core_rs::{
     ConnectionId, ConnectionState, Core, DnsBootstrapMode, OutboundHealthFailure,
-    OutboundHealthState, OutboundProbeError, OutboundProbeOutcome, RuntimeLogConfig, RuntimeLogger,
-    StartupProbeOptions, TunFdClosePolicy, TunFdConfig, TunFdPacketFormat, TunFdRuntime,
-    TunRuntimeOptions, TunRuntimeProfile,
+    OutboundHealthState, OutboundProbeError, OutboundProbeOutcome, RuntimeLogConfig,
+    RuntimeLogger, StartupProbeOptions, TunFdClosePolicy, TunFdConfig, TunFdPacketFormat,
+    TunFdRuntime, TunRuntimeOptions, TunRuntimeProfile,
 };
 use xray_routing::{Network, TargetAddr};
 use xray_transport::{SocketHandle, SocketProtector, TransportDialer};
 use xray_tun::TunTcpSlowFlowKind;
 use zeroize::Zeroize;
 
+/// ABI major version. Hosts must reject any other major before reading
+/// the minor.
 pub const XRAY_FFI_ABI_MAJOR: u32 = 1;
+/// ABI minor version. Within major 1 a newer minor only adds symbols,
+/// capability bits, enum values, or size-negotiated struct tails.
 pub const XRAY_FFI_ABI_MINOR: u32 = 19;
 
 pub const XRAY_FFI_CAPABILITY_CONFIG_WARNINGS: u64 = 1 << 0;
@@ -50,7 +90,6 @@ pub const XRAY_FFI_CAPABILITY_OUTBOUND_SELECTION: u64 = 1 << 12;
 pub const XRAY_FFI_CAPABILITY_OUTBOUND_HEALTH: u64 = 1 << 13;
 pub const XRAY_FFI_CAPABILITY_CONNECTION_MANAGEMENT: u64 = 1 << 14;
 pub const XRAY_FFI_CAPABILITY_ROUTING_POLICY_UPDATE: u64 = 1 << 15;
-
 pub const XRAY_FFI_CAPABILITY_HYSTERIA2_OUTBOUND: u64 = 1 << 16;
 pub const XRAY_FFI_CAPABILITY_WIREGUARD_OUTBOUND: u64 = 1 << 17;
 pub const XRAY_FFI_CAPABILITY_PROFILE_IMPORT: u64 = 1 << 18;
@@ -67,8 +106,7 @@ pub const XRAY_FFI_CAPABILITY_OUTBOUND_PROBE_CANCEL: u64 = 1 << 28;
 pub const XRAY_FFI_CAPABILITY_TUN_MTU: u64 = 1 << 29;
 pub const XRAY_FFI_CAPABILITY_VLESS_PROFILE_IMPORT: u64 = 1 << 30;
 pub const XRAY_FFI_CAPABILITY_AUTOSELECT: u64 = 1 << 31;
-
-/// Aether (WARP/MASQUE) in-process support (ABI 1.19). Bit 32: the 32
+/// Aether (WARP/MASQUE) in-process support, ABI 1.19. Bit 32: the 32
 /// bits of `xray_ffi_capabilities()` were all used, so Aether is the
 /// first bit beyond them; see `xray_ffi_capabilities_ex()` in
 /// `aether.rs` for the forward-compatible query.
@@ -156,10 +194,9 @@ pub enum XrayDnsBootstrapMode {
     StaticOnly = 1,
 }
 
-/// Outcome category written by [`xray_core_probe_outbound_url`] (ABI 1.9).
-///
-/// The values other than `None` mirror the `lastFailureKind` categories of the
-/// outbound health snapshot. The C ABI transports them as `int32_t`.
+/// Outcome category written by `xray_core_probe_outbound_url` (ABI 1.9).
+/// Values other than `None` mirror the `lastFailureKind` categories of
+/// the outbound health snapshot. The C ABI transports them as `int32_t`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum XrayOutboundProbeFailureKind {
@@ -306,10 +343,11 @@ pub struct XrayError {
 pub struct XrayTunStats {
     /// Size of the caller's `XrayTunStats` allocation in bytes.
     ///
-    /// Callers must initialize this to `sizeof(XrayTunStats)` before invoking
-    /// `xray_tun_stats`. ABI-major-1 libraries accept the original prefix that
-    /// ends with `tun_fd_write_batch_max_packets` and write no more than the
-    /// supplied number of bytes, so fields appended later remain optional.
+    /// Callers must initialize this to `sizeof(XrayTunStats)` before
+    /// calling `xray_tun_stats`. An ABI-major-1 library accepts the
+    /// original prefix that ends with `tun_fd_write_batch_max_packets`
+    /// and writes no more than the supplied number of bytes, so fields
+    /// appended later remain optional.
     pub struct_size: usize,
     pub inbound_packets: u64,
     pub outbound_packets: u64,
@@ -387,9 +425,10 @@ pub struct XrayTunStats {
     pub udp_oversize_datagrams: u64,
 }
 
-/// The original ABI-major-1 `XrayTunStats` prefix, before the three TUN-fd
-/// loop/error counters were appended. Keeping this boundary tied to the first
-/// appended field makes the compatibility rule portable across C ABIs.
+/// The original ABI-major-1 `XrayTunStats` prefix, before the three
+/// TUN-fd loop/error counters were appended. Keeping this boundary tied
+/// to the first appended field makes the compatibility rule portable
+/// across C ABIs.
 const XRAY_TUN_STATS_V1_PREFIX_SIZE: usize =
     std::mem::offset_of!(XrayTunStats, tun_fd_read_loop_exits);
 
@@ -587,11 +626,11 @@ impl SocketProtector for FfiSocketProtector {
                 "socket protect callback returned false",
             ));
         }
-
         Ok(())
     }
 }
 
+/// Returns the ABI major version (1).
 #[no_mangle]
 pub extern "C" fn xray_ffi_version_major() -> u32 {
     XRAY_FFI_ABI_MAJOR
@@ -599,16 +638,17 @@ pub extern "C" fn xray_ffi_version_major() -> u32 {
 
 /// Returns the additive revision of ABI major 1.
 ///
-/// Consumers must reject an unsupported major before interpreting this value.
-/// Within one major, a newer minor only adds symbols, capability bits, enum
-/// values, or size-negotiated structure tails.
+/// Consumers must reject an unsupported major before interpreting this
+/// value. Within one major, a newer minor only adds symbols, capability
+/// bits, enum values, or size-negotiated structure tails.
 #[no_mangle]
 pub extern "C" fn xray_ffi_version_minor() -> u32 {
     XRAY_FFI_ABI_MINOR
 }
 
-/// Returns the optional and independently discoverable surfaces implemented by
-/// this library. Unknown bits are reserved for future additive ABI revisions.
+/// Returns the optional and independently discoverable surfaces
+/// implemented by this library. Unknown bits are reserved for future
+/// additive ABI revisions.
 #[no_mangle]
 pub extern "C" fn xray_ffi_capabilities() -> u64 {
     XRAY_FFI_CAPABILITIES
@@ -619,20 +659,22 @@ pub extern "C" fn xray_ffi_capabilities() -> u64 {
 /// # Safety
 ///
 /// If `error` is non-null, it must point to an initialized `*mut XrayError`
-/// value that is either null or a live error pointer returned by this library.
-/// This function may free and replace that error pointer.
+/// value that is either null or a live error pointer returned by this
+/// library. This function may free and replace that error pointer.
 #[no_mangle]
 pub unsafe extern "C" fn xray_core_new(error: *mut *mut XrayError) -> *mut XrayCoreHandle {
     match catch_unwind(AssertUnwindSafe(|| unsafe { xray_core_new_inner(error) })) {
         Ok(handle) => handle,
-        Err(payload) => unsafe {
-            set_error(
-                error,
-                XrayStatus::Panic,
-                ffi_panic_message(payload.as_ref()),
-            );
+        Err(payload) => {
+            unsafe {
+                set_error(
+                    error,
+                    XrayStatus::Panic,
+                    ffi_panic_message(payload.as_ref()),
+                );
+            }
             ptr::null_mut()
-        },
+        }
     }
 }
 
@@ -676,15 +718,13 @@ unsafe fn xray_core_new_inner(error: *mut *mut XrayError) -> *mut XrayCoreHandle
     }))
 }
 
-/// Sets the geodata search directory used by subsequent config loads.
+/// Configures the geodata search directory. The directory is searched
+/// first; the process default geodata directories are searched after it.
 ///
 /// # Safety
 ///
-/// `handle` must either be null or a pointer returned by `xray_core_new` that
-/// has not been freed. `dir` must either be null or point to a valid
-/// NUL-terminated C string. The directory is prepended before the default
-/// geodata search directories, matching Xray-style bundle resource lookup
-/// without relying on the process current working directory.
+/// `handle` must be null or a live handle. `dir` must be null or point
+/// to a NUL-terminated UTF-8 string. Must be called before config load.
 #[no_mangle]
 pub unsafe extern "C" fn xray_core_set_geodata_search_dir(
     handle: *mut XrayCoreHandle,
@@ -703,17 +743,13 @@ pub unsafe extern "C" fn xray_core_set_geodata_search_dir(
     }
 }
 
-/// Sets the only geodata search directory used by subsequent config loads.
-///
-/// Unlike [`xray_core_set_geodata_search_dir`], this does not fall back to
-/// process-wide default directories. A referenced asset missing from `dir`
-/// therefore fails config loading instead of mixing geodata generations.
+/// Configures the geodata search directory in exclusive mode: only this
+/// directory is searched, and a referenced asset missing from it fails
+/// config loading.
 ///
 /// # Safety
 ///
-/// `handle` must either be null or a pointer returned by `xray_core_new` that
-/// has not been freed. `dir` must either be null or point to a valid
-/// NUL-terminated C string.
+/// Same requirements as `xray_core_set_geodata_search_dir`.
 #[no_mangle]
 pub unsafe extern "C" fn xray_core_set_geodata_search_dir_exclusive(
     handle: *mut XrayCoreHandle,
@@ -722,7 +758,12 @@ pub unsafe extern "C" fn xray_core_set_geodata_search_dir_exclusive(
 ) -> XrayStatus {
     unsafe {
         ffi_status(error, || {
-            xray_core_set_geodata_search_dir_inner(handle, dir, GeodataSearchMode::Exclusive, error)
+            xray_core_set_geodata_search_dir_inner(
+                handle,
+                dir,
+                GeodataSearchMode::Exclusive,
+                error,
+            )
         })
     }
 }
@@ -736,25 +777,18 @@ unsafe fn xray_core_set_geodata_search_dir_inner(
     unsafe {
         clear_error(error);
     }
-
     if handle.is_null() {
         unsafe {
             set_error(error, XrayStatus::NullArgument, "core handle is null");
         }
         return XrayStatus::NullArgument;
     }
-
     if dir.is_null() {
         unsafe {
-            set_error(
-                error,
-                XrayStatus::NullArgument,
-                "geodata search dir is null",
-            );
+            set_error(error, XrayStatus::NullArgument, "geodata search dir is null");
         }
         return XrayStatus::NullArgument;
     }
-
     let dir = match unsafe { CStr::from_ptr(dir) }.to_str() {
         Ok(dir) => dir,
         Err(err) => {
@@ -768,18 +802,12 @@ unsafe fn xray_core_set_geodata_search_dir_inner(
             return XrayStatus::InvalidUtf8;
         }
     };
-
     if dir.is_empty() {
         unsafe {
-            set_error(
-                error,
-                XrayStatus::ConfigError,
-                "geodata search dir is empty",
-            );
+            set_error(error, XrayStatus::ConfigError, "geodata search dir is empty");
         }
         return XrayStatus::ConfigError;
     }
-
     let dir = PathBuf::from(dir);
     unsafe {
         (*handle).geodata_search = match mode {
@@ -787,23 +815,17 @@ unsafe fn xray_core_set_geodata_search_dir_inner(
             GeodataSearchMode::Exclusive => GeodataSearch::Exclusive(dir),
         };
     }
-
     XrayStatus::Ok
 }
 
-/// Enables or disables Xray runtime access/error file logging.
-///
-/// When enabled, `log_dir` is used to create `xray-access.log` and
-/// `xray-error.log` during config load. Set this before loading config.
+/// Configures file logging for the core. Must be set before config load;
+/// passing `enabled == 0` clears any previous setting. The directory
+/// must be non-empty when logging is enabled.
 ///
 /// # Safety
 ///
-/// `handle` must either be null or a pointer returned by `xray_core_new` that
-/// has not been freed. When `enabled` is nonzero, `log_dir` must point to a
-/// valid NUL-terminated UTF-8 string. If `error` is non-null, it must point to
-/// an initialized `*mut XrayError` value that is either null or a live error
-/// pointer returned by this library. This function may free and replace that
-/// error pointer.
+/// `handle` must be null or a live handle. `log_dir` must be null or
+/// point to a NUL-terminated UTF-8 string.
 #[no_mangle]
 pub unsafe extern "C" fn xray_core_set_file_logging(
     handle: *mut XrayCoreHandle,
@@ -827,14 +849,12 @@ unsafe fn xray_core_set_file_logging_inner(
     unsafe {
         clear_error(error);
     }
-
     if handle.is_null() {
         unsafe {
             set_error(error, XrayStatus::NullArgument, "core handle is null");
         }
         return XrayStatus::NullArgument;
     }
-
     let handle = unsafe { &mut *handle };
     if handle.core.is_some() {
         unsafe {
@@ -846,23 +866,16 @@ unsafe fn xray_core_set_file_logging_inner(
         }
         return XrayStatus::RuntimeError;
     }
-
     if enabled == 0 {
         handle.file_log_config = None;
         return XrayStatus::Ok;
     }
-
     if log_dir.is_null() {
         unsafe {
-            set_error(
-                error,
-                XrayStatus::NullArgument,
-                "file log directory is null",
-            );
+            set_error(error, XrayStatus::NullArgument, "file log directory is null");
         }
         return XrayStatus::NullArgument;
     }
-
     let log_dir = match unsafe { CStr::from_ptr(log_dir) }.to_str() {
         Ok(log_dir) => log_dir,
         Err(err) => {
@@ -886,25 +899,21 @@ unsafe fn xray_core_set_file_logging_inner(
         }
         return XrayStatus::ConfigError;
     }
-
     handle.file_log_config = Some(RuntimeLogConfig::directory(log_dir));
     XrayStatus::Ok
 }
 
-/// Loads a full Xray JSON config into a new core handle.
-///
-/// A handle accepts exactly one successful full-config load. Create a new
-/// handle to replace the full configuration; use
-/// [`xray_core_replace_routing_policy_json`] for the scoped live update.
+/// Loads the core's one full configuration from Xray JSON. A handle
+/// accepts exactly one successful load; create a new handle to replace
+/// the configuration (routing policy alone has a scoped live-update
+/// call). The geodata search mode, socket protector, startup probe,
+/// file logging, TUN options and TUN admission configured beforehand
+/// are applied here.
 ///
 /// # Safety
 ///
-/// `handle` must either be null or a pointer returned by `xray_core_new` that
-/// has not been freed. `json` must either be null or point to a valid
-/// NUL-terminated C string. If `error` is non-null, it must point to an
-/// initialized `*mut XrayError` value that is either null or a live error
-/// pointer returned by this library. This function may free and replace that
-/// error pointer.
+/// `handle` must be null or a live handle. `json` must be null or point
+/// to a NUL-terminated UTF-8 string.
 #[no_mangle]
 pub unsafe extern "C" fn xray_core_load_config_json(
     handle: *mut XrayCoreHandle,
@@ -926,7 +935,6 @@ unsafe fn xray_core_load_config_json_inner(
     unsafe {
         clear_error(error);
     }
-
     if handle.is_null() {
         unsafe {
             set_error(error, XrayStatus::NullArgument, "core handle is null");
@@ -943,14 +951,12 @@ unsafe fn xray_core_load_config_json_inner(
         }
         return XrayStatus::RuntimeError;
     }
-
     if json.is_null() {
         unsafe {
             set_error(error, XrayStatus::NullArgument, "config JSON is null");
         }
         return XrayStatus::NullArgument;
     }
-
     let raw = match unsafe { CStr::from_ptr(json) }.to_str() {
         Ok(raw) => raw,
         Err(err) => {
@@ -965,15 +971,13 @@ unsafe fn xray_core_load_config_json_inner(
         }
     };
 
-    let parsed = unsafe {
-        match &(*handle).geodata_search {
-            GeodataSearch::Defaults => parse_xray_json(raw),
-            GeodataSearch::WithDefaults(dir) => {
-                parse_xray_json_with_geodata_dirs(raw, slice::from_ref(dir))
-            }
-            GeodataSearch::Exclusive(dir) => {
-                parse_xray_json_with_exclusive_geodata_dirs(raw, slice::from_ref(dir))
-            }
+    let parsed = match unsafe { &(*handle).geodata_search } {
+        GeodataSearch::Defaults => parse_xray_json(raw),
+        GeodataSearch::WithDefaults(dir) => {
+            parse_xray_json_with_geodata_dirs(raw, slice::from_ref(dir))
+        }
+        GeodataSearch::Exclusive(dir) => {
+            parse_xray_json_with_exclusive_geodata_dirs(raw, slice::from_ref(dir))
         }
     };
     let parsed = match parsed {
@@ -992,7 +996,8 @@ unsafe fn xray_core_load_config_json_inner(
     let config_warnings = format_config_diagnostics(&parsed.diagnostics);
 
     let transport_dialer =
-        match TransportDialer::system_with_socket_protector((*handle).socket_protector.clone()) {
+        match TransportDialer::system_with_socket_protector((*handle).socket_protector.clone())
+        {
             Ok(dialer) => Arc::new(dialer),
             Err(err) => {
                 unsafe {
@@ -1041,22 +1046,19 @@ unsafe fn xray_core_load_config_json_inner(
         (*handle).core = Some(core);
         (*handle).config_warnings = config_warnings;
     }
-
     XrayStatus::Ok
 }
 
-/// Copies warnings produced by the most recent successful config load.
-///
-/// `written` receives the UTF-8 byte length excluding the trailing NUL. A null
-/// `buffer` with `buffer_len == 0` is a size query. Otherwise the buffer must
-/// have room for all bytes plus the trailing NUL.
+/// Copies the diagnostics of the most recent successful config load
+/// into the caller's buffer. `*written` receives the UTF-8 byte length
+/// excluding the trailing NUL; pass a null buffer with length 0 to query
+/// the required length.
 ///
 /// # Safety
 ///
-/// `handle` must either be null or a pointer returned by `xray_core_new` that
-/// has not been freed. `written` must point to one writable `usize`. When
-/// non-null, `buffer` must point to `buffer_len` writable bytes. This function
-/// must not run concurrently with lifecycle/configuration calls on `handle`.
+/// `handle` must be null or a live handle. `buffer` must be null or
+/// point to `buffer_len` writable bytes, and `written` must be null or
+/// point to a writable `usize`.
 #[no_mangle]
 pub unsafe extern "C" fn xray_core_config_warnings(
     handle: *const XrayCoreHandle,
@@ -1108,7 +1110,6 @@ unsafe fn xray_core_config_warnings_inner(
         }
         return XrayStatus::NullArgument;
     }
-
     let warnings = unsafe { &(*handle).config_warnings };
     unsafe {
         *written = warnings.len();
@@ -1129,7 +1130,6 @@ unsafe fn xray_core_config_warnings_inner(
         }
         return XrayStatus::BufferTooSmall;
     }
-
     unsafe {
         ptr::copy_nonoverlapping(warnings.as_ptr(), buffer.cast::<u8>(), warnings.len());
         *buffer.add(warnings.len()) = 0;
@@ -1137,17 +1137,14 @@ unsafe fn xray_core_config_warnings_inner(
     XrayStatus::Ok
 }
 
-/// Atomically directs new flows for one selector group to a configured member.
-///
-/// Existing flows and compiled outbound handlers are not replaced. The
-/// override may be installed before or while the core is running.
+/// Pins a selector group to one outbound for new flows. The override
+/// may be changed while the core runs.
 ///
 /// # Safety
 ///
-/// `handle` must either be null or a pointer returned by `xray_core_new` that
-/// has not been freed. `group_tag` and `outbound_tag` must point to valid
-/// NUL-terminated UTF-8 strings. This function may run concurrently with data
-/// path calls, but not with lifecycle calls or `xray_core_free`.
+/// `handle` must be null or a live handle. `group_tag` and
+/// `outbound_tag` must be null or point to NUL-terminated UTF-8
+/// strings; both must be non-empty.
 #[no_mangle]
 pub unsafe extern "C" fn xray_core_set_outbound_selector_override(
     handle: *mut XrayCoreHandle,
@@ -1157,7 +1154,12 @@ pub unsafe extern "C" fn xray_core_set_outbound_selector_override(
 ) -> XrayStatus {
     unsafe {
         ffi_status(error, || {
-            xray_core_set_outbound_selector_override_inner(handle, group_tag, outbound_tag, error)
+            xray_core_set_outbound_selector_override_inner(
+                handle,
+                group_tag,
+                outbound_tag,
+                error,
+            )
         })
     }
 }
@@ -1189,22 +1191,24 @@ unsafe fn xray_core_set_outbound_selector_override_inner(
         Ok(core) => core,
         Err(status) => return status,
     };
-
     match core.set_outbound_selector_override(group_tag, outbound_tag) {
         Ok(_) => XrayStatus::Ok,
-        Err(source) => unsafe {
-            set_error(error, XrayStatus::InvalidArgument, source.to_string());
+        Err(source) => {
+            unsafe {
+                set_error(error, XrayStatus::InvalidArgument, source.to_string());
+            }
             XrayStatus::InvalidArgument
-        },
+        }
     }
 }
 
-/// Clears a selector-group override and restores its configured strategy.
+/// Clears a selector override set by
+/// `xray_core_set_outbound_selector_override`.
 ///
 /// # Safety
 ///
-/// The pointer and concurrency requirements are the same as
-/// `xray_core_set_outbound_selector_override`.
+/// `handle` must be null or a live handle. `group_tag` must be null or
+/// point to a NUL-terminated UTF-8 string; it must be non-empty.
 #[no_mangle]
 pub unsafe extern "C" fn xray_core_clear_outbound_selector_override(
     handle: *mut XrayCoreHandle,
@@ -1239,28 +1243,26 @@ unsafe fn xray_core_clear_outbound_selector_override_inner(
         Ok(core) => core,
         Err(status) => return status,
     };
-
     match core.clear_outbound_selector_override(group_tag) {
         Ok(_) => XrayStatus::Ok,
-        Err(source) => unsafe {
-            set_error(error, XrayStatus::InvalidArgument, source.to_string());
+        Err(source) => {
+            unsafe {
+                set_error(error, XrayStatus::InvalidArgument, source.to_string());
+            }
             XrayStatus::InvalidArgument
-        },
+        }
     }
 }
 
-/// Atomically replaces routing rules and compiled geodata matchers for new flows.
-///
-/// `json` must be an Xray JSON object whose only top-level member is
-/// `routing`. Balancer topology is immutable and, when supplied to resolve
-/// `balancerTag` rules, must exactly match the loaded configuration. Existing
-/// flows and outbound handlers are retained.
+/// Atomically replaces the routing policy (rules and compiled geodata
+/// matchers) for new flows. The document must contain exactly one
+/// top-level `routing` object; balancer topology stays immutable. On
+/// failure the previous policy is kept untouched.
 ///
 /// # Safety
 ///
-/// `handle` must either be null or a live core handle. `json` must point to a
-/// NUL-terminated UTF-8 string. This function may run concurrently with data
-/// path and snapshot calls, but not lifecycle calls or `xray_core_free`.
+/// `handle` must be null or a live handle. `json` must be null or point
+/// to a NUL-terminated UTF-8 string.
 #[no_mangle]
 pub unsafe extern "C" fn xray_core_replace_routing_policy_json(
     handle: *mut XrayCoreHandle,
@@ -1296,14 +1298,16 @@ unsafe fn xray_core_replace_routing_policy_json_inner(
     };
     let document: serde_json::Value = match serde_json::from_str(raw) {
         Ok(document) => document,
-        Err(source) => unsafe {
-            set_error(
-                error,
-                XrayStatus::ConfigError,
-                format!("routing policy JSON is invalid: {source}"),
-            );
+        Err(source) => {
+            unsafe {
+                set_error(
+                    error,
+                    XrayStatus::ConfigError,
+                    format!("routing policy JSON is invalid: {source}"),
+                );
+            }
             return XrayStatus::ConfigError;
-        },
+        }
     };
     let valid_scope = document.as_object().is_some_and(|object| {
         object.len() == 1
@@ -1321,7 +1325,6 @@ unsafe fn xray_core_replace_routing_policy_json_inner(
         }
         return XrayStatus::ConfigError;
     }
-
     let parsed = match &handle.geodata_search {
         GeodataSearch::Defaults => parse_xray_json(raw),
         GeodataSearch::WithDefaults(dir) => {
@@ -1333,35 +1336,39 @@ unsafe fn xray_core_replace_routing_policy_json_inner(
     };
     let parsed = match parsed {
         Ok(parsed) => parsed,
-        Err(source) => unsafe {
-            set_error(
-                error,
-                XrayStatus::ConfigError,
-                diagnostics_message(source.diagnostics),
-            );
+        Err(source) => {
+            unsafe {
+                set_error(
+                    error,
+                    XrayStatus::ConfigError,
+                    diagnostics_message(source.diagnostics),
+                );
+            }
             return XrayStatus::ConfigError;
-        },
+        }
     };
     match core.replace_routing_policy(parsed.config.routing) {
         Ok(_) => XrayStatus::Ok,
-        Err(source) => unsafe {
-            set_error(error, XrayStatus::ConfigError, source.to_string());
+        Err(source) => {
+            unsafe {
+                set_error(error, XrayStatus::ConfigError, source.to_string());
+            }
             XrayStatus::ConfigError
-        },
+        }
     }
 }
 
-/// Copies the version-1 selector snapshot JSON document.
-///
-/// `written` receives the UTF-8 byte length excluding the trailing NUL. Pass
-/// null/zero as `buffer`/`buffer_len` to query the required length.
+/// Snapshot documents use schema version 1. `*written` excludes the
+/// trailing NUL; pass a null buffer with length 0 to query the required
+/// UTF-8 byte length. Buffer and concurrency semantics are shared by
+/// all snapshot calls below.
 ///
 /// # Safety
 ///
-/// `handle` must either be null or a live core handle. `written` must point to
-/// one writable `usize`; a non-null `buffer` must point to `buffer_len`
-/// writable bytes. This function may run concurrently with data-path and
-/// selector-override calls, but not lifecycle calls or `xray_core_free`.
+/// `handle` must be null or a live handle. `buffer` must be null or
+/// point to `buffer_len` writable bytes, and `written` must be null or
+/// point to a writable `usize`. These calls may run concurrently with
+/// data-path calls, but not with lifecycle calls or `xray_core_free`.
 #[no_mangle]
 pub unsafe extern "C" fn xray_core_outbound_selection_snapshot_json(
     handle: *const XrayCoreHandle,
@@ -1384,15 +1391,6 @@ pub unsafe extern "C" fn xray_core_outbound_selection_snapshot_json(
     }
 }
 
-/// Copies the version-1 active routing-policy snapshot JSON document.
-///
-/// Buffer and concurrency semantics match
-/// `xray_core_outbound_selection_snapshot_json`.
-///
-/// # Safety
-///
-/// The pointer and concurrency requirements are the same as
-/// `xray_core_outbound_selection_snapshot_json`.
 #[no_mangle]
 pub unsafe extern "C" fn xray_core_routing_policy_snapshot_json(
     handle: *const XrayCoreHandle,
@@ -1415,15 +1413,6 @@ pub unsafe extern "C" fn xray_core_routing_policy_snapshot_json(
     }
 }
 
-/// Copies the version-1 outbound health snapshot JSON document.
-///
-/// Buffer and concurrency semantics match
-/// `xray_core_outbound_selection_snapshot_json`.
-///
-/// # Safety
-///
-/// The pointer and concurrency requirements are the same as
-/// `xray_core_outbound_selection_snapshot_json`.
 #[no_mangle]
 pub unsafe extern "C" fn xray_core_outbound_health_snapshot_json(
     handle: *const XrayCoreHandle,
@@ -1446,15 +1435,6 @@ pub unsafe extern "C" fn xray_core_outbound_health_snapshot_json(
     }
 }
 
-/// Copies the version-1 active connection inventory JSON document.
-///
-/// Buffer and concurrency semantics match
-/// `xray_core_outbound_selection_snapshot_json`.
-///
-/// # Safety
-///
-/// The pointer and concurrency requirements are the same as
-/// `xray_core_outbound_selection_snapshot_json`.
 #[no_mangle]
 pub unsafe extern "C" fn xray_core_connection_snapshot_json(
     handle: *const XrayCoreHandle,
@@ -1477,20 +1457,6 @@ pub unsafe extern "C" fn xray_core_connection_snapshot_json(
     }
 }
 
-/// Copies the version-1 cumulative per-outbound accounting JSON document.
-///
-/// `uplinkBytes`/`downlinkBytes` count completed connections only;
-/// `activeUplinkBytes`/`activeDownlinkBytes` count the bytes relayed so far by
-/// connections still in the inventory, read under the same registry lock, so
-/// their sum is a live per-outbound total that never decreases.
-///
-/// Buffer and concurrency semantics match
-/// `xray_core_outbound_selection_snapshot_json`.
-///
-/// # Safety
-///
-/// The pointer and concurrency requirements are the same as
-/// `xray_core_outbound_selection_snapshot_json`.
 #[no_mangle]
 pub unsafe extern "C" fn xray_core_outbound_accounting_snapshot_json(
     handle: *const XrayCoreHandle,
@@ -1513,18 +1479,14 @@ pub unsafe extern "C" fn xray_core_outbound_accounting_snapshot_json(
     }
 }
 
-/// Copies the DMcore autoselect status JSON document (ABI 1.18,
-/// `AUTOSELECT`): an array of group snapshots ordered by group tag, shaped
-/// like the Go core's `StatusJSON`. An empty array means no autoselect
-/// outbound is configured.
-///
-/// Buffer and concurrency semantics match
-/// `xray_core_outbound_selection_snapshot_json`.
+/// DMcore autoselect status (ABI 1.18, `AUTOSELECT`): a JSON array of
+/// group snapshots ordered by group tag, shaped like the Go core's
+/// `StatusJSON`. An empty array means no autoselect outbound is
+/// configured. Buffer semantics match the snapshot documents above.
 ///
 /// # Safety
 ///
-/// The pointer and concurrency requirements are the same as
-/// `xray_core_outbound_selection_snapshot_json`.
+/// Same pointer and concurrency requirements as the snapshot calls.
 #[no_mangle]
 pub unsafe extern "C" fn xray_core_autoselect_status_json(
     handle: *const XrayCoreHandle,
@@ -1547,17 +1509,16 @@ pub unsafe extern "C" fn xray_core_autoselect_status_json(
     }
 }
 
-/// Pins an autoselect group to one member (ABI 1.18, `AUTOSELECT`); an empty
-/// `member_tag` returns to automatic selection. `pinned` receives 1 when the
-/// group and member exist, 0 otherwise.
+/// Pins an autoselect group to one member (ABI 1.18, `AUTOSELECT`); an
+/// empty `member_tag` returns to automatic selection. `pinned`
+/// receives 1 when the group and member exist, 0 otherwise.
 ///
 /// # Safety
 ///
-/// `handle` must either be null or a live core handle. `group_tag` and
-/// `member_tag` must point to valid NUL-terminated UTF-8 strings and
-/// `pinned` to one writable `int32_t`. This function may run concurrently
-/// with data-path and snapshot calls, but not lifecycle calls or
-/// `xray_core_free`.
+/// `handle` must be null or a live handle. `group_tag` and `member_tag`
+/// must point to NUL-terminated UTF-8 strings and `pinned` to one
+/// writable `int32_t`. May run concurrently with data-path and snapshot
+/// calls, but not lifecycle calls or `xray_core_free`.
 #[no_mangle]
 pub unsafe extern "C" fn xray_core_autoselect_pin(
     handle: *mut XrayCoreHandle,
@@ -1613,14 +1574,16 @@ unsafe fn xray_core_autoselect_pin_inner(
     }
     let member_tag = match unsafe { CStr::from_ptr(member_tag) }.to_str() {
         Ok(member_tag) => member_tag,
-        Err(source) => unsafe {
-            set_error(
-                error,
-                XrayStatus::InvalidUtf8,
-                format!("autoselect member tag is not valid UTF-8: {source}"),
-            );
+        Err(source) => {
+            unsafe {
+                set_error(
+                    error,
+                    XrayStatus::InvalidUtf8,
+                    format!("autoselect member tag is not valid UTF-8: {source}"),
+                );
+            }
             return XrayStatus::InvalidUtf8;
-        },
+        }
     };
     let core = match unsafe { loaded_core(handle, error) } {
         Ok(core) => core,
@@ -1639,9 +1602,9 @@ unsafe fn xray_core_autoselect_pin_inner(
 ///
 /// # Safety
 ///
-/// `handle` must either be null or a live core handle. This function may run
-/// concurrently with data-path and snapshot calls, but not lifecycle calls
-/// or `xray_core_free`.
+/// `handle` must be null or a live handle. May run concurrently with
+/// data-path and snapshot calls, but not lifecycle calls or
+/// `xray_core_free`.
 #[no_mangle]
 pub unsafe extern "C" fn xray_core_autoselect_network_changed(
     handle: *mut XrayCoreHandle,
@@ -1662,8 +1625,8 @@ pub unsafe extern "C" fn xray_core_autoselect_network_changed(
 ///
 /// # Safety
 ///
-/// `handle` must either be null or a live core handle. This function may run
-/// concurrently with data-path and snapshot calls, but not lifecycle calls or
+/// `handle` must be null or a live handle. May run concurrently with
+/// data-path and snapshot calls, but not lifecycle calls or
 /// `xray_core_free`.
 #[no_mangle]
 pub unsafe extern "C" fn xray_core_close_connection(
@@ -1706,20 +1669,24 @@ unsafe fn xray_core_close_connection_inner(
     };
     match core.close_connection(connection_id) {
         Ok(_) => XrayStatus::Ok,
-        Err(source) => unsafe {
-            set_error(error, XrayStatus::InvalidArgument, source.to_string());
+        Err(source) => {
+            unsafe {
+                set_error(error, XrayStatus::InvalidArgument, source.to_string());
+            }
             XrayStatus::InvalidArgument
-        },
+        }
     }
 }
 
 /// Queues a carrier socket rebind for live WireGuard clients (ABI 1.6).
-/// Endpoint addresses and inner flows are retained. The returned count is
-/// accepted coalesced requests, not successful binds or handshakes.
+/// Endpoint addresses and inner flows are retained. The returned count
+/// is accepted coalesced requests, not successful binds or handshakes.
 ///
 /// # Safety
-/// `handle` must be null or live; `accepted` must be null or writable. May run
-/// with data-path/snapshot calls, but not lifecycle calls or `xray_core_free`.
+///
+/// `handle` must be null or a live handle; `accepted` must be null or
+/// writable. May run with data-path/snapshot calls, but not lifecycle
+/// calls or `xray_core_free`.
 #[no_mangle]
 pub unsafe extern "C" fn xray_core_rebind_wireguard(
     handle: *mut XrayCoreHandle,
@@ -1748,18 +1715,19 @@ pub unsafe extern "C" fn xray_core_rebind_wireguard(
     }
 }
 
-/// Queues a carrier socket rebind for live Hysteria clients (ABI 1.7) and for
-/// every other live QUIC carrier: XHTTP, MASQUE and XDRIVE's storages over
-/// HTTP/3. Endpoint addresses and QUIC/inner flows are retained. An mKCP
-/// connection on its own UDP socket cannot move: it fails, its flows with
-/// it, at once if its source address changed and otherwise unless its peer
-/// is heard within seconds of the call. The returned
-/// count is accepted coalesced requests, the mKCP connections told among
-/// them, not successful binds, path validation or surviving connections.
+/// Queues a carrier socket rebind for live Hysteria clients (ABI 1.7)
+/// and for every other live QUIC carrier: XHTTP, MASQUE and XDRIVE's
+/// storages over HTTP/3. Endpoint addresses and QUIC/inner flows are
+/// retained. An mKCP connection on its own UDP socket cannot move: it
+/// fails, its flows with it, at once if its source address changed and
+/// otherwise unless its peer is heard within seconds of the call. The
+/// returned count is accepted coalesced requests, the mKCP connections
+/// told among them, not successful binds, path validation or surviving
+/// connections.
 ///
 /// # Safety
-/// `handle` must be null or live; `accepted` must be null or writable. May run
-/// with data-path/snapshot calls, but not lifecycle calls or `xray_core_free`.
+///
+/// Same requirements as `xray_core_rebind_wireguard`.
 #[no_mangle]
 pub unsafe extern "C" fn xray_core_rebind_hysteria(
     handle: *mut XrayCoreHandle,
@@ -1782,29 +1750,29 @@ pub unsafe extern "C" fn xray_core_rebind_hysteria(
                 Ok(core) => core,
                 Err(status) => return status,
             };
-            // The host reports one event, a changed network, and every QUIC
-            // carrier takes it; the name is from when Hysteria's was the
-            // only one that could.
+            // The host reports one event, a changed network, and every
+            // QUIC carrier takes it; the name is from when Hysteria's
+            // was the only one that could.
             *accepted = core.rebind_hysteria() + core.rebind_quic();
             XrayStatus::Ok
         })
     }
 }
 
-/// Cancels current and future on-demand probes before exclusive teardown
-/// (ABI 1.9, `OUTBOUND_PROBE`). Nonblocking, idempotent, and a no-op
-/// when no config is loaded. Since ABI 1.12 this also cancels startup-probe
-/// preflights on a loaded core before start. Normal traffic, health and the
-/// legacy startup probe inside `xray_core_start` are unaffected.
-/// Creating a new handle and loading its config enables probes again.
+/// Cancels current and future on-demand probes before exclusive
+/// teardown (ABI 1.9, `OUTBOUND_PROBE`). Nonblocking, idempotent, and
+/// a no-op when no config is loaded. Since ABI 1.12 this also cancels
+/// startup-probe preflights on a loaded core before start. Normal
+/// traffic, health and the legacy startup probe inside `xray_core_start`
+/// are unaffected. Creating a new handle and loading its config enables
+/// probes again.
 ///
 /// # Safety
 ///
-/// `handle` must be null or a live core handle. This is a shared call: it may
-/// overlap probes and other shared calls, but not lifecycle/free. After this
-/// returns, drain all shared calls before calling stop/load/free. If `error`
-/// is non-null it must point to an initialized, library-owned error pointer
-/// or null, exclusively accessible by this call.
+/// `handle` must be null or a live handle. This is a shared call: it
+/// may overlap probes and other shared calls, but not lifecycle/free.
+/// After this returns, drain all shared calls before calling
+/// stop/load/free.
 #[no_mangle]
 pub unsafe extern "C" fn xray_core_cancel_outbound_probes(
     handle: *mut XrayCoreHandle,
@@ -1825,21 +1793,18 @@ pub unsafe extern "C" fn xray_core_cancel_outbound_probes(
     }
 }
 
-/// Cancels the on-demand probes already running on this core and leaves later
-/// probes enabled (ABI 1.15, `OUTBOUND_PROBE_CANCEL`). Each cancelled
-/// `xray_core_probe_outbound_url` call returns `RUNTIME_ERROR` with zero
-/// outputs and no health failure; a probe that starts concurrently may run to
-/// completion. Nonblocking, idempotent, and a no-op when no config is loaded or
-/// nothing is in flight. Unlike `xray_core_cancel_outbound_probes`, this is
-/// not a teardown step: it leaves startup-probe preflights and the teardown
-/// latch untouched.
+/// Cancels the on-demand probes already running on this core and leaves
+/// later probes enabled (ABI 1.15, `OUTBOUND_PROBE_CANCEL`). Each
+/// cancelled `xray_core_probe_outbound_url` call returns `RUNTIME_ERROR`
+/// with zero outputs and no health failure; a probe that starts
+/// concurrently may run to completion. Nonblocking, idempotent, and a
+/// no-op when no config is loaded or nothing is in flight. Unlike
+/// `xray_core_cancel_outbound_probes`, this is not a teardown step: it
+/// leaves startup-probe preflights and the teardown latch untouched.
 ///
 /// # Safety
 ///
-/// `handle` must be null or a live core handle. This is a shared call: it may
-/// overlap probes and other shared calls, but not lifecycle/free. If `error`
-/// is non-null it must point to an initialized, library-owned error pointer
-/// or null, exclusively accessible by this call.
+/// Same requirements as `xray_core_cancel_outbound_probes`.
 #[no_mangle]
 pub unsafe extern "C" fn xray_core_cancel_inflight_outbound_probes(
     handle: *mut XrayCoreHandle,
@@ -1863,28 +1828,28 @@ pub unsafe extern "C" fn xray_core_cancel_inflight_outbound_probes(
 /// Sends one HTTP(S) GET through a leaf outbound of a running core and
 /// reports its latency or typed failure (ABI 1.9, `OUTBOUND_PROBE`).
 ///
-/// `outbound_tag` may be null or empty to use the default outbound; otherwise
-/// it must name a configured leaf outbound. Routing rules, balancers, and
-/// selector overrides are bypassed. The caller blocks for at most `timeout_ms`
-/// (1..=60000). `XRAY_STATUS_OK` means the probe ran: `failure_kind` is
-/// `XRAY_OUTBOUND_PROBE_FAILURE_NONE` with `delay_ms` set for a 2xx/3xx status
-/// line, or another kind with `delay_ms` zero; `http_status` is nonzero only
-/// for `HTTP_STATUS`. Unsupported URLs, out-of-range timeouts, and unknown tags
-/// return `INVALID_ARGUMENT` without network activity; a loaded core that is
-/// not running or a probe cancelled for teardown returns `RUNTIME_ERROR`.
-/// Outputs are zeroed on entry. The probe
-/// does not update health snapshots, selector state, or accounting.
+/// `outbound_tag` may be null or empty to use the default outbound;
+/// otherwise it must name a configured leaf outbound. Routing rules,
+/// balancers, and selector overrides are bypassed. The caller blocks
+/// for at most `timeout_ms` (1..=60000). `XRAY_STATUS_OK` means the
+/// probe ran: `failure_kind` is `XRAY_OUTBOUND_PROBE_FAILURE_NONE`
+/// with `delay_ms` set for a 2xx/3xx status line, or another kind with
+/// `delay_ms` zero; `http_status` is nonzero only for `HTTP_STATUS`.
+/// Unsupported URLs, out-of-range timeouts, and unknown tags return
+/// `INVALID_ARGUMENT` without network activity; a loaded core that is
+/// not running or a probe cancelled for teardown returns
+/// `RUNTIME_ERROR`. Outputs are zeroed on entry. The probe does not
+/// update health snapshots, selector state, or accounting.
 ///
 /// # Safety
 ///
-/// `handle` must be null or a live core handle. `url` must be null or point to
-/// a NUL-terminated string, and `outbound_tag` may be null or point to one.
-/// `delay_ms`, `failure_kind`, and `http_status` must each be null or writable.
-/// If `error` is non-null, it must point to an initialized `*mut XrayError`
-/// value that is either null or a live error pointer returned by this library.
-/// This function may run concurrently with data-path, snapshot, and other
-/// shared calls, but not lifecycle calls or `xray_core_free`. It must not be
-/// called from a runtime worker thread such as the socket-protect callback.
+/// `handle` must be null or a live handle. `url` must be null or point
+/// to a NUL-terminated string, and `outbound_tag` may be null or point
+/// to one. `delay_ms`, `failure_kind`, and `http_status` must each be
+/// null or writable. This function may run concurrently with data-path,
+/// snapshot, and other shared calls, but not lifecycle calls or
+/// `xray_core_free`. It must not be called from a runtime worker thread
+/// such as the socket-protect callback.
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn xray_core_probe_outbound_url(
@@ -1949,14 +1914,16 @@ unsafe fn xray_core_probe_outbound_url_inner(
         match unsafe { CStr::from_ptr(outbound_tag) }.to_str() {
             Ok("") => None,
             Ok(tag) => Some(tag.to_owned()),
-            Err(source) => unsafe {
-                set_error(
-                    error,
-                    XrayStatus::InvalidUtf8,
-                    format!("outbound probe tag is not valid UTF-8: {source}"),
-                );
+            Err(source) => {
+                unsafe {
+                    set_error(
+                        error,
+                        XrayStatus::InvalidUtf8,
+                        format!("outbound probe tag is not valid UTF-8: {source}"),
+                    );
+                }
                 return Err(XrayStatus::InvalidUtf8);
-            },
+            }
         }
     };
     let core = unsafe { loaded_core(handle, error) }?;
@@ -1997,6 +1964,157 @@ unsafe fn xray_core_probe_outbound_url_inner(
             Err(status)
         }
     }
+}
+
+/// Runs the configured startup probe before start, preserving the
+/// original config and DNS policy without starting listeners or TUN I/O
+/// (ABI 1.12, `STARTUP_PROBE_PREFLIGHT`). No configured probe is a
+/// no-op. Does not consume the probe; start still runs it. Shared call,
+/// cancelled by `xray_core_cancel_outbound_probes`; drain before
+/// stop/free. Requires a loaded, not-yet-started core.
+///
+/// # Safety
+///
+/// `handle` must be null or a live handle. Do not call from a runtime
+/// worker thread.
+#[no_mangle]
+pub unsafe extern "C" fn xray_core_preflight_startup_probe(
+    handle: *mut XrayCoreHandle,
+    error: *mut *mut XrayError,
+) -> XrayStatus {
+    unsafe {
+        ffi_result_status(error, || {
+            clear_error(error);
+            let handle = shared_handle(handle, error)?;
+            let core = loaded_core(handle, error)?;
+            handle
+                .runtime
+                .block_on(core.preflight_startup_probe())
+                .map_err(|source| {
+                    set_error(error, XrayStatus::RuntimeError, source.to_string());
+                    XrayStatus::RuntimeError
+                })?;
+            Ok(XrayStatus::Ok)
+        })
+    }
+}
+
+/// Configures an optional HTTP(S) startup probe. The probe is executed
+/// by `xray_core_start` after listeners are bound and before start
+/// returns success. The request is sent through the configured outbound,
+/// and any 2xx/3xx response is considered successful. Set this before
+/// loading config.
+///
+/// # Safety
+///
+/// `handle` must be null or a live handle. `url` must point to a
+/// NUL-terminated UTF-8 string. `outbound_tag` may be null; if
+/// non-null, it must point to a NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn xray_core_set_startup_probe(
+    handle: *mut XrayCoreHandle,
+    url: *const c_char,
+    timeout_ms: u64,
+    outbound_tag: *const c_char,
+    error: *mut *mut XrayError,
+) -> XrayStatus {
+    unsafe {
+        ffi_status(error, || {
+            xray_core_set_startup_probe_inner(handle, url, timeout_ms, outbound_tag, error)
+        })
+    }
+}
+
+unsafe fn xray_core_set_startup_probe_inner(
+    handle: *mut XrayCoreHandle,
+    url: *const c_char,
+    timeout_ms: u64,
+    outbound_tag: *const c_char,
+    error: *mut *mut XrayError,
+) -> XrayStatus {
+    unsafe {
+        clear_error(error);
+    }
+    if handle.is_null() {
+        unsafe {
+            set_error(error, XrayStatus::NullArgument, "core handle is null");
+        }
+        return XrayStatus::NullArgument;
+    }
+    if url.is_null() {
+        unsafe {
+            set_error(error, XrayStatus::NullArgument, "startup probe URL is null");
+        }
+        return XrayStatus::NullArgument;
+    }
+    let handle = unsafe { &mut *handle };
+    if handle.core.is_some() {
+        unsafe {
+            set_error(
+                error,
+                XrayStatus::RuntimeError,
+                "startup probe must be set before config load",
+            );
+        }
+        return XrayStatus::RuntimeError;
+    }
+    let url = match unsafe { CStr::from_ptr(url) }.to_str() {
+        Ok(url) => url,
+        Err(err) => {
+            unsafe {
+                set_error(
+                    error,
+                    XrayStatus::InvalidUtf8,
+                    format!("startup probe URL is not valid UTF-8: {err}"),
+                );
+            }
+            return XrayStatus::InvalidUtf8;
+        }
+    };
+    if url.is_empty() {
+        unsafe {
+            set_error(error, XrayStatus::ConfigError, "startup probe URL is empty");
+        }
+        return XrayStatus::ConfigError;
+    }
+    if timeout_ms == 0 {
+        unsafe {
+            set_error(
+                error,
+                XrayStatus::ConfigError,
+                "startup probe timeout must be positive",
+            );
+        }
+        return XrayStatus::ConfigError;
+    }
+    let outbound_tag = if outbound_tag.is_null() {
+        None
+    } else {
+        let outbound_tag = match unsafe { CStr::from_ptr(outbound_tag) }.to_str() {
+            Ok(outbound_tag) => outbound_tag,
+            Err(err) => {
+                unsafe {
+                    set_error(
+                        error,
+                        XrayStatus::InvalidUtf8,
+                        format!("startup probe outbound tag is not valid UTF-8: {err}"),
+                    );
+                }
+                return XrayStatus::InvalidUtf8;
+            }
+        };
+        if outbound_tag.is_empty() {
+            None
+        } else {
+            Some(outbound_tag.to_owned())
+        }
+    };
+    handle.startup_probe_options = Some(StartupProbeOptions {
+        url: url.to_owned(),
+        timeout: Duration::from_millis(timeout_ms),
+        outbound_tag,
+    });
+    XrayStatus::Ok
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2063,189 +2181,18 @@ unsafe fn xray_core_snapshot_json_inner(
     }
 }
 
-/// Runs the configured startup probe on a loaded, not-yet-started core
-/// (ABI 1.12, `STARTUP_PROBE_PREFLIGHT`). No listeners, TUN tasks or fd packet
-/// I/O are started. The original config and runtime DNS policy are retained.
-/// With no configured probe this succeeds without network activity.
-/// Success and failure leave the core unstarted and do not consume the probe:
-/// a later `xray_core_start` still runs it. VPN hosts should use a separate
-/// data-path core without a startup probe after this preflight succeeds.
+/// Installs the Android `VpnService.protect()` hook: every socket the
+/// core dials is offered to the callback, which returns nonzero to
+/// protect it (route it outside the tunnel) and zero to refuse the
+/// dial. Passing a null callback clears the hook. Must be set before
+/// config load.
 ///
 /// # Safety
 ///
-/// `handle` must be null or a live handle. This shared call may overlap
-/// `xray_core_cancel_outbound_probes`, but must be drained before lifecycle
-/// calls or free. Do not call from a runtime worker. If `error` is non-null,
-/// it must point to an initialized, exclusively accessible library-owned
-/// error pointer or null.
-#[no_mangle]
-pub unsafe extern "C" fn xray_core_preflight_startup_probe(
-    handle: *mut XrayCoreHandle,
-    error: *mut *mut XrayError,
-) -> XrayStatus {
-    unsafe {
-        ffi_result_status(error, || {
-            clear_error(error);
-            let handle = shared_handle(handle, error)?;
-            let core = loaded_core(handle, error)?;
-            handle
-                .runtime
-                .block_on(core.preflight_startup_probe())
-                .map_err(|source| {
-                    set_error(error, XrayStatus::RuntimeError, source.to_string());
-                    XrayStatus::RuntimeError
-                })?;
-            Ok(XrayStatus::Ok)
-        })
-    }
-}
-
-/// Configures an optional HTTP(S) startup probe.
-///
-/// The probe is executed by `xray_core_start` after listeners are bound and
-/// before start returns success. The request is sent through the configured
-/// outbound, and any 2xx/3xx response is considered successful. Set this
-/// before loading config.
-///
-/// # Safety
-///
-/// `handle` must either be null or a pointer returned by `xray_core_new` that
-/// has not been freed. `url` must point to a valid NUL-terminated UTF-8 string.
-/// `outbound_tag` may be null; if non-null, it must point to a valid
-/// NUL-terminated UTF-8 string. If `error` is non-null, it must point to an
-/// initialized `*mut XrayError` value that is either null or a live error
-/// pointer returned by this library. This function may free and replace that
-/// error pointer.
-#[no_mangle]
-pub unsafe extern "C" fn xray_core_set_startup_probe(
-    handle: *mut XrayCoreHandle,
-    url: *const c_char,
-    timeout_ms: u64,
-    outbound_tag: *const c_char,
-    error: *mut *mut XrayError,
-) -> XrayStatus {
-    unsafe {
-        ffi_status(error, || {
-            xray_core_set_startup_probe_inner(handle, url, timeout_ms, outbound_tag, error)
-        })
-    }
-}
-
-unsafe fn xray_core_set_startup_probe_inner(
-    handle: *mut XrayCoreHandle,
-    url: *const c_char,
-    timeout_ms: u64,
-    outbound_tag: *const c_char,
-    error: *mut *mut XrayError,
-) -> XrayStatus {
-    unsafe {
-        clear_error(error);
-    }
-
-    if handle.is_null() {
-        unsafe {
-            set_error(error, XrayStatus::NullArgument, "core handle is null");
-        }
-        return XrayStatus::NullArgument;
-    }
-
-    if url.is_null() {
-        unsafe {
-            set_error(error, XrayStatus::NullArgument, "startup probe URL is null");
-        }
-        return XrayStatus::NullArgument;
-    }
-
-    let handle = unsafe { &mut *handle };
-    if handle.core.is_some() {
-        unsafe {
-            set_error(
-                error,
-                XrayStatus::RuntimeError,
-                "startup probe must be set before config load",
-            );
-        }
-        return XrayStatus::RuntimeError;
-    }
-
-    let url = match unsafe { CStr::from_ptr(url) }.to_str() {
-        Ok(url) => url,
-        Err(err) => {
-            unsafe {
-                set_error(
-                    error,
-                    XrayStatus::InvalidUtf8,
-                    format!("startup probe URL is not valid UTF-8: {err}"),
-                );
-            }
-            return XrayStatus::InvalidUtf8;
-        }
-    };
-    if url.is_empty() {
-        unsafe {
-            set_error(error, XrayStatus::ConfigError, "startup probe URL is empty");
-        }
-        return XrayStatus::ConfigError;
-    }
-    if timeout_ms == 0 {
-        unsafe {
-            set_error(
-                error,
-                XrayStatus::ConfigError,
-                "startup probe timeout must be positive",
-            );
-        }
-        return XrayStatus::ConfigError;
-    }
-
-    let outbound_tag = if outbound_tag.is_null() {
-        None
-    } else {
-        let outbound_tag = match unsafe { CStr::from_ptr(outbound_tag) }.to_str() {
-            Ok(outbound_tag) => outbound_tag,
-            Err(err) => {
-                unsafe {
-                    set_error(
-                        error,
-                        XrayStatus::InvalidUtf8,
-                        format!("startup probe outbound tag is not valid UTF-8: {err}"),
-                    );
-                }
-                return XrayStatus::InvalidUtf8;
-            }
-        };
-        if outbound_tag.is_empty() {
-            None
-        } else {
-            Some(outbound_tag.to_owned())
-        }
-    };
-
-    handle.startup_probe_options = Some(StartupProbeOptions {
-        url: url.to_owned(),
-        timeout: Duration::from_millis(timeout_ms),
-        outbound_tag,
-    });
-
-    XrayStatus::Ok
-}
-
-/// Registers an outbound socket protection callback for mobile VPN adapters.
-///
-/// Android callers should set this before loading config so sockets opened by
-/// the Rust core can be passed through `VpnService.protect(fd)` before connect
-/// or first UDP use. Passing a null callback clears the registration. The
-/// callback must be fast and thread-safe; it may be called from runtime worker
-/// threads while the core is running.
-///
-/// # Safety
-///
-/// `handle` must either be null or a pointer returned by `xray_core_new` that
-/// has not been freed. `user_data` is stored as an opaque pointer and must stay
-/// valid for as long as the loaded core may dial outbound sockets. If `error`
-/// is non-null, it must point to an initialized `*mut XrayError` value that is
-/// either null or a live error pointer returned by this library. This function
-/// may free and replace that error pointer.
+/// `handle` must be null or a live handle. The callback must be null
+/// or a valid function pointer; `user_data` is passed through
+/// untouched. The callback must never call core lifecycle methods and
+/// must return promptly.
 #[no_mangle]
 pub unsafe extern "C" fn xray_core_set_socket_protect_callback(
     handle: *mut XrayCoreHandle,
@@ -2269,14 +2216,12 @@ unsafe fn xray_core_set_socket_protect_callback_inner(
     unsafe {
         clear_error(error);
     }
-
     if handle.is_null() {
         unsafe {
             set_error(error, XrayStatus::NullArgument, "core handle is null");
         }
         return XrayStatus::NullArgument;
     }
-
     let handle = unsafe { &mut *handle };
     if handle.core.is_some() {
         unsafe {
@@ -2288,33 +2233,26 @@ unsafe fn xray_core_set_socket_protect_callback_inner(
         }
         return XrayStatus::RuntimeError;
     }
-
     handle.socket_protector = callback.map(|callback| {
         Arc::new(FfiSocketProtector {
             callback,
             user_data: user_data as usize,
         }) as Arc<dyn SocketProtector>
     });
-
     XrayStatus::Ok
 }
 
-/// Registers a platform TUN file descriptor for direct fd-backed packet I/O.
-///
-/// This is an optional alternative to `xray_tun_push_packet` and
-/// `xray_tun_poll_packet`. Mobile hosts can pass Android `VpnService` fds as
-/// `RawIp`, or Darwin utun fds as `DarwinUtun` when the 4-byte utun address
-/// family header is present. The fd bridge starts with `xray_core_start` and
-/// stops with `xray_core_stop`.
+/// Hands the core a TUN file descriptor to pump. Reconfiguring the
+/// same numeric fd transfers packet format and close policy without
+/// closing it. Replacing it with a different fd closes the old fd when
+/// its previous policy was `Owned`. Must be set before config load.
 ///
 /// # Safety
 ///
-/// `handle` must either be null or a pointer returned by `xray_core_new` that
-/// has not been freed. If `close_policy` is `Owned`, the fd must not be closed
-/// by the caller after this function succeeds. If `error` is non-null, it must
-/// point to an initialized `*mut XrayError` value that is either null or a live
-/// error pointer returned by this library. This function may free and replace
-/// that error pointer.
+/// `handle` must be null or a live handle. `fd` must be a valid open
+/// descriptor (or the call fails with `InvalidArgument` for a negative
+/// value). `packet_format` must be 0 (raw IP) or 1 (Darwin utun);
+/// `close_policy` must be 0 (borrowed) or 1 (owned).
 #[no_mangle]
 pub unsafe extern "C" fn xray_core_set_tun_fd(
     handle: *mut XrayCoreHandle,
@@ -2340,7 +2278,6 @@ unsafe fn xray_core_set_tun_fd_inner(
     unsafe {
         clear_error(error);
     }
-
     if handle.is_null() {
         unsafe {
             set_error(error, XrayStatus::NullArgument, "core handle is null");
@@ -2375,7 +2312,6 @@ unsafe fn xray_core_set_tun_fd_inner(
             return XrayStatus::InvalidArgument;
         }
     };
-
     let handle = unsafe { &mut *handle };
     if handle.core.is_some() {
         unsafe {
@@ -2387,32 +2323,25 @@ unsafe fn xray_core_set_tun_fd_inner(
         }
         return XrayStatus::RuntimeError;
     }
-
     let replacement = TunFdConfig::new(fd, packet_format.into(), close_policy.into());
     if let Some(old) = handle.tun_fd_config.replace(replacement) {
-        // Reconfiguring the same descriptor transfers its current ownership
-        // policy. Closing the old `Owned` config here would invalidate the
-        // replacement and could later close an unrelated descriptor that
-        // reused the same numeric fd.
+        // Reconfiguring the same descriptor transfers its current
+        // ownership policy. Closing the old `Owned` config here would
+        // invalidate the replacement and could later close an unrelated
+        // descriptor that reused the same numeric fd.
         if old.fd() != fd {
             old.close_if_owned();
         }
     }
-
     XrayStatus::Ok
 }
 
-/// Enables or disables TCP timing diagnostics in the TUN TCP bridge.
-///
-/// When disabled, the TCP bridge does not read clocks or update timing
-/// counters. Set this before loading config.
+/// Enables or disables per-flow TCP timing collection in the TUN
+/// stack. Must be set before config load.
 ///
 /// # Safety
 ///
-/// `handle` must either be null or a pointer returned by `xray_core_new` that
-/// has not been freed. If `error` is non-null, it must point to an initialized
-/// `*mut XrayError` value that is either null or a live error pointer returned
-/// by this library. This function may free and replace that error pointer.
+/// `handle` must be null or a live handle.
 #[no_mangle]
 pub unsafe extern "C" fn xray_core_set_tun_collect_tcp_timings(
     handle: *mut XrayCoreHandle,
@@ -2434,14 +2363,12 @@ unsafe fn xray_core_set_tun_collect_tcp_timings_inner(
     unsafe {
         clear_error(error);
     }
-
     if handle.is_null() {
         unsafe {
             set_error(error, XrayStatus::NullArgument, "core handle is null");
         }
         return XrayStatus::NullArgument;
     }
-
     let handle = unsafe { &mut *handle };
     if handle.core.is_some() {
         unsafe {
@@ -2453,18 +2380,19 @@ unsafe fn xray_core_set_tun_collect_tcp_timings_inner(
         }
         return XrayStatus::RuntimeError;
     }
-
     handle.tun_runtime_options.collect_tcp_timings = collect_tcp_timings != 0;
     XrayStatus::Ok
 }
 
-/// Sets per-outbound Hysteria concurrency before config load (ABI 1.10).
-/// TCP must be 1..=256 and UDP 1..=128. Defaults remain 64/32. Rejection
-/// preserves previous settings; no sockets or sessions are created here.
+/// Sets per-outbound Hysteria concurrency before config load (ABI
+/// 1.10). TCP must be 1..=256 and UDP 1..=128. Defaults remain 64/32.
+/// Rejection preserves previous settings; no sockets or sessions are
+/// created here.
 ///
 /// # Safety
-/// `handle` must be null or a live handle. This lifecycle call must not race
-/// other handle calls. `error`, when non-null, must be writable.
+///
+/// `handle` must be null or a live handle. Lifecycle call: do not race
+/// any other handle call.
 #[no_mangle]
 pub unsafe extern "C" fn xray_core_set_hysteria_stream_limits(
     handle: *mut XrayCoreHandle,
@@ -2505,16 +2433,18 @@ pub unsafe extern "C" fn xray_core_set_hysteria_stream_limits(
     }
 }
 
-/// Sets the MTU of the host's TUN interface before config load (ABI 1.16,
-/// `TUN_MTU`). The host passes the same value to its interface
-/// (`VpnService.Builder.setMtu`, `NEPacketTunnelNetworkSettings.mtu`); a host
-/// that sees no `TUN_MTU` capability keeps both at 1500. The MTU must be
-/// 1280..=9000 and defaults to 1500 on every profile. Rejection preserves the
-/// previous value. A tun inbound's JSON `settings.mtu` is not used.
+/// Sets the MTU of the host's TUN interface before config load (ABI
+/// 1.16, `TUN_MTU`). The host passes the same value to its interface
+/// (`VpnService.Builder.setMtu`, `NEPacketTunnelNetworkSettings.mtu`);
+/// a host that sees no `TUN_MTU` capability keeps both at 1500. The
+/// MTU must be 1280..=9000 and defaults to 1500 on every profile.
+/// Rejection preserves the previous value. A tun inbound's JSON
+/// `settings.mtu` is not used.
 ///
 /// # Safety
-/// `handle` must be null or a live handle. This lifecycle call must not race
-/// other handle calls. `error`, when non-null, must be writable.
+///
+/// `handle` must be null or a live handle. Lifecycle call: do not race
+/// any other handle call.
 #[no_mangle]
 pub unsafe extern "C" fn xray_core_set_tun_mtu(
     handle: *mut XrayCoreHandle,
@@ -2549,12 +2479,13 @@ pub unsafe extern "C" fn xray_core_set_tun_mtu(
     }
 }
 
-/// Selects the TUN runtime performance profile.
+/// Selects the TUN runtime performance profile. Must be set before
+/// config load.
 ///
 /// # Safety
 ///
-/// `handle` must either be null or a pointer returned by `xray_core_new` that
-/// has not been freed. The profile must be one of `XrayTunRuntimeProfile`.
+/// `handle` must be null or a live handle. The profile must be one of
+/// `XrayTunRuntimeProfile`.
 #[no_mangle]
 pub unsafe extern "C" fn xray_core_set_tun_runtime_profile(
     handle: *mut XrayCoreHandle,
@@ -2576,7 +2507,6 @@ unsafe fn xray_core_set_tun_runtime_profile_inner(
     unsafe {
         clear_error(error);
     }
-
     if handle.is_null() {
         unsafe {
             set_error(error, XrayStatus::NullArgument, "core handle is null");
@@ -2592,7 +2522,6 @@ unsafe fn xray_core_set_tun_runtime_profile_inner(
             return XrayStatus::InvalidArgument;
         }
     };
-
     let handle = unsafe { &mut *handle };
     if handle.core.is_some() {
         unsafe {
@@ -2604,21 +2533,18 @@ unsafe fn xray_core_set_tun_runtime_profile_inner(
         }
         return XrayStatus::RuntimeError;
     }
-
     handle.tun_runtime_options.profile = profile.into();
     XrayStatus::Ok
 }
 
-/// Selects the DNS bootstrap policy used by managed runtime DNS.
-///
-/// Set this before loading config. `System` is the general-purpose default;
-/// tunnel integrations that install a local DNS interception anchor can choose
-/// `StaticOnly` after completing any required host-side bootstrap.
+/// Selects the DNS bootstrap policy. Defaults to `System`. Set before
+/// config load; tunnel integrations may select `StaticOnly` after
+/// completing host-side bootstrap.
 ///
 /// # Safety
 ///
-/// `handle` must either be null or a pointer returned by `xray_core_new` that
-/// has not been freed. The mode must be one of `XrayDnsBootstrapMode`.
+/// `handle` must be null or a live handle. The mode must be 0 (system)
+/// or 1 (static only).
 #[no_mangle]
 pub unsafe extern "C" fn xray_core_set_dns_bootstrap_mode(
     handle: *mut XrayCoreHandle,
@@ -2640,7 +2566,6 @@ unsafe fn xray_core_set_dns_bootstrap_mode_inner(
     unsafe {
         clear_error(error);
     }
-
     if handle.is_null() {
         unsafe {
             set_error(error, XrayStatus::NullArgument, "core handle is null");
@@ -2656,7 +2581,6 @@ unsafe fn xray_core_set_dns_bootstrap_mode_inner(
             return XrayStatus::InvalidArgument;
         }
     };
-
     let handle = unsafe { &mut *handle };
     if handle.core.is_some() {
         unsafe {
@@ -2668,19 +2592,19 @@ unsafe fn xray_core_set_dns_bootstrap_mode_inner(
         }
         return XrayStatus::RuntimeError;
     }
-
     handle.tun_runtime_options.dns_bootstrap = mode.into();
     XrayStatus::Ok
 }
 
-/// Starts a loaded core.
+/// Starts a loaded core: binds listeners, starts the TUN stack and,
+/// when configured, runs the startup probe before returning success.
+/// If a TUN fd was registered, its pump starts here too; a pump
+/// failure stops the core again and reports `RuntimeError`.
 ///
 /// # Safety
 ///
-/// `handle` must either be null or a pointer returned by `xray_core_new` that
-/// has not been freed. If `error` is non-null, it must point to an initialized
-/// `*mut XrayError` value that is either null or a live error pointer returned
-/// by this library. This function may free and replace that error pointer.
+/// `handle` must be null or a live handle. Lifecycle call: do not race
+/// any other handle call.
 #[no_mangle]
 pub unsafe extern "C" fn xray_core_start(
     handle: *mut XrayCoreHandle,
@@ -2696,26 +2620,19 @@ unsafe fn xray_core_start_inner(
     unsafe {
         clear_error(error);
     }
-
     if handle.is_null() {
         unsafe {
             set_error(error, XrayStatus::NullArgument, "core handle is null");
         }
         return XrayStatus::NullArgument;
     }
-
     let handle = unsafe { &mut *handle };
     let Some(core) = handle.core.as_mut() else {
         unsafe {
-            set_error(
-                error,
-                XrayStatus::CoreNotLoaded,
-                "core config is not loaded",
-            );
+            set_error(error, XrayStatus::CoreNotLoaded, "core config is not loaded");
         }
         return XrayStatus::CoreNotLoaded;
     };
-
     match handle.runtime.block_on(core.start()) {
         Ok(()) => {
             if let Some(config) = handle.tun_fd_config.take() {
@@ -2749,14 +2666,12 @@ unsafe fn xray_core_start_inner(
     }
 }
 
-/// Stops a loaded core.
+/// Stops a running core. The TUN fd pump, if any, stops first.
 ///
 /// # Safety
 ///
-/// `handle` must either be null or a pointer returned by `xray_core_new` that
-/// has not been freed. If `error` is non-null, it must point to an initialized
-/// `*mut XrayError` value that is either null or a live error pointer returned
-/// by this library. This function may free and replace that error pointer.
+/// `handle` must be null or a live handle. Lifecycle call: do not race
+/// any other handle call.
 #[no_mangle]
 pub unsafe extern "C" fn xray_core_stop(
     handle: *mut XrayCoreHandle,
@@ -2772,30 +2687,22 @@ unsafe fn xray_core_stop_inner(
     unsafe {
         clear_error(error);
     }
-
     if handle.is_null() {
         unsafe {
             set_error(error, XrayStatus::NullArgument, "core handle is null");
         }
         return XrayStatus::NullArgument;
     }
-
     let handle = unsafe { &mut *handle };
     let Some(core) = handle.core.as_mut() else {
         unsafe {
-            set_error(
-                error,
-                XrayStatus::CoreNotLoaded,
-                "core config is not loaded",
-            );
+            set_error(error, XrayStatus::CoreNotLoaded, "core config is not loaded");
         }
         return XrayStatus::CoreNotLoaded;
     };
-
     if let Some(runtime) = handle.tun_fd_runtime.take() {
         handle.runtime.block_on(runtime.stop());
     }
-
     match handle.runtime.block_on(core.stop()) {
         Ok(()) => XrayStatus::Ok,
         Err(err) => {
@@ -2807,15 +2714,14 @@ unsafe fn xray_core_stop_inner(
     }
 }
 
-/// Pushes one raw IP packet from the host TUN adapter into the core.
+/// Pushes one IP packet from the host into the TUN inbound. Packets
+/// longer than the TUN MTU are rejected with `InvalidArgument`.
 ///
 /// # Safety
 ///
-/// `handle` must either be null or a pointer returned by `xray_core_new` that
-/// has not been freed. `data` must point to `len` readable bytes unless `len`
-/// is zero. If `error` is non-null, it must point to an initialized
-/// `*mut XrayError` value that is either null or a live error pointer returned
-/// by this library. This function may free and replace that error pointer.
+/// `handle` must be null or a live handle. `data` must be null or
+/// point to `len` readable bytes. May run concurrently with other
+/// data-path calls, but not with lifecycle calls or `xray_core_free`.
 #[no_mangle]
 pub unsafe extern "C" fn xray_tun_push_packet(
     handle: *mut XrayCoreHandle,
@@ -2823,11 +2729,7 @@ pub unsafe extern "C" fn xray_tun_push_packet(
     len: usize,
     error: *mut *mut XrayError,
 ) -> XrayStatus {
-    unsafe {
-        ffi_status(error, || {
-            xray_tun_push_packet_inner(handle, data, len, error)
-        })
-    }
+    unsafe { ffi_status(error, || xray_tun_push_packet_inner(handle, data, len, error)) }
 }
 
 unsafe fn xray_tun_push_packet_inner(
@@ -2839,7 +2741,6 @@ unsafe fn xray_tun_push_packet_inner(
     unsafe {
         clear_error(error);
     }
-
     if handle.is_null() {
         unsafe {
             set_error(error, XrayStatus::NullArgument, "core handle is null");
@@ -2852,17 +2753,13 @@ unsafe fn xray_tun_push_packet_inner(
         }
         return XrayStatus::NullArgument;
     }
-
-    // Shared access: data-path entry points may run concurrently with each
-    // other (Swift pump push/poll threads); only lifecycle calls take `&mut`.
+    // Shared access: data-path entry points may run concurrently with
+    // each other (Swift pump push/poll threads); only lifecycle calls
+    // take `&mut`.
     let handle = unsafe { &*handle };
     let Some(core) = handle.core.as_ref() else {
         unsafe {
-            set_error(
-                error,
-                XrayStatus::CoreNotLoaded,
-                "core config is not loaded",
-            );
+            set_error(error, XrayStatus::CoreNotLoaded, "core config is not loaded");
         }
         return XrayStatus::CoreNotLoaded;
     };
@@ -2877,14 +2774,12 @@ unsafe fn xray_tun_push_packet_inner(
         }
         return XrayStatus::InvalidArgument;
     }
-
     let packet = if len == 0 {
         Bytes::new()
     } else {
         let data = unsafe { slice::from_raw_parts(data, len) };
         Bytes::copy_from_slice(data)
     };
-
     match handle.runtime.block_on(core.tun().push_inbound(packet)) {
         Ok(()) => XrayStatus::Ok,
         Err(err) => {
@@ -2896,22 +2791,16 @@ unsafe fn xray_tun_push_packet_inner(
     }
 }
 
-/// Polls one raw IP packet emitted by the core for the host TUN adapter.
-///
-/// This function is nonblocking. If no packet is currently available, it
-/// returns `XrayStatus::NoPacket` and writes `0` to `written`.
-/// If `buffer_len` is too small, it returns `XrayStatus::BufferTooSmall`,
-/// writes the required packet length to `written`, and retains the packet for
-/// the next `xray_tun_poll_packet` call.
+/// Polls one outbound packet (stack to host). Returns `NoPacket` when
+/// the queue is empty. On `BufferTooSmall`, `*written` receives the
+/// required packet length and the packet is retained for the next call.
 ///
 /// # Safety
 ///
-/// `handle` must either be null or a pointer returned by `xray_core_new` that
-/// has not been freed. `buffer` must point to `buffer_len` writable bytes.
-/// `written` must point to one writable `usize`. If `error` is non-null, it
-/// must point to an initialized `*mut XrayError` value that is either null or a
-/// live error pointer returned by this library. This function may free and
-/// replace that error pointer.
+/// `handle` must be null or a live handle. `buffer` must be null or
+/// point to `buffer_len` writable bytes, and `written` must be null or
+/// point to a writable `usize`. May run concurrently with other
+/// data-path calls, but not with lifecycle calls or `xray_core_free`.
 #[no_mangle]
 pub unsafe extern "C" fn xray_tun_poll_packet(
     handle: *mut XrayCoreHandle,
@@ -2937,13 +2826,11 @@ unsafe fn xray_tun_poll_packet_inner(
     unsafe {
         clear_error(error);
     }
-
     if !written.is_null() {
         unsafe {
             *written = 0;
         }
     }
-
     let handle = unsafe { shared_handle(handle, error)? };
     unsafe {
         ensure_non_null(buffer, error, "packet buffer is null")?;
@@ -2997,32 +2884,19 @@ unsafe fn xray_tun_poll_packet_inner(
     }
 }
 
-/// Polls a batch of raw IP packets emitted by the core for the host TUN
-/// adapter.
-///
-/// Waits up to `wait_ms` milliseconds for the first packet (`0` polls without
-/// waiting), then drains additional ready packets without waiting. Packets are
-/// written back-to-back into `buffer`; `packet_lengths[i]` receives the length
-/// of packet `i` and `*packet_count` the number of packets written. At most
+/// Polls a batch of outbound packets. Blocks up to `wait_ms` for the
+/// first packet (0 polls without waiting), then drains ready packets
+/// back-to-back into `buffer`; `packet_lengths[i]` receives each
+/// length and `*packet_count` the number written. At most
 /// `min(max_packets, buffer_len / mtu)` packets are returned per call.
-///
-/// Returns `XRAY_STATUS_NO_PACKET` if no packet arrived within `wait_ms`.
 ///
 /// # Safety
 ///
-/// `handle` must either be null or a pointer returned by `xray_core_new` that
-/// has not been freed. `buffer` must point to `buffer_len` writable bytes.
-/// `packet_lengths` must point to `max_packets` writable `usize` values.
-/// `packet_count` must point to one writable `usize`. If `error` is non-null,
-/// it must point to an initialized `*mut XrayError` value that is either null
-/// or a live error pointer returned by this library. This function may free
-/// and replace that error pointer.
-///
-/// This function may be called concurrently with `xray_tun_push_packet`,
-/// `xray_tun_poll_packet`, and `xray_tun_stats` on the same handle, but not
-/// concurrently with lifecycle functions (`xray_core_load_config_json`,
-/// `xray_core_start`, `xray_core_stop`, `xray_core_set_*`, `xray_core_free`).
+/// Same concurrency rules as `xray_tun_poll_packet`. `buffer`,
+/// `packet_lengths` and `packet_count` must each point to writable
+/// memory of the implied size; `max_packets` must be nonzero.
 #[no_mangle]
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn xray_tun_poll_packets(
     handle: *mut XrayCoreHandle,
     buffer: *mut u8,
@@ -3063,13 +2937,11 @@ unsafe fn xray_tun_poll_packets_inner(
     unsafe {
         clear_error(error);
     }
-
     if !packet_count.is_null() {
         unsafe {
             *packet_count = 0;
         }
     }
-
     let handle = unsafe { shared_handle(handle, error)? };
     unsafe {
         ensure_non_null(buffer, error, "packet buffer is null")?;
@@ -3089,8 +2961,8 @@ unsafe fn xray_tun_poll_packets_inner(
     let core = unsafe { loaded_core(handle, error)? };
 
     let tun = core.tun();
-    // Every outbound packet is bounded by the tun mtu, so reserving one mtu of
-    // buffer per packet guarantees the drained batch always fits.
+    // Every outbound packet is bounded by the tun mtu, so reserving one
+    // mtu of buffer per packet guarantees the drained batch always fits.
     let effective_max = max_packets.min(buffer_len / tun.mtu().max(1));
     if effective_max == 0 {
         unsafe {
@@ -3155,20 +3027,19 @@ unsafe fn xray_tun_poll_packets_inner(
     }
 }
 
-/// Polls one debug-only TCP slow-flow event from the TUN endpoint.
-///
-/// Returns `XRAY_STATUS_NO_PACKET` when no event is buffered. `target_buffer`
-/// and `outbound_tag_buffer` receive NUL-terminated labels, truncated if needed.
+/// Polls one slow-TCP-flow diagnostic event. Returns `NoPacket` when
+/// no event is queued; the target address is written to `target_buffer`
+/// with the same truncation rules as `OutStrBuf` (truncate on a UTF-8
+/// boundary, always NUL-terminated, `*target_written` is the copied
+/// length).
 ///
 /// # Safety
 ///
-/// `handle` must either be null or a pointer returned by `xray_core_new` that
-/// has not been freed. `event`, `target_buffer`, `target_written`,
-/// `outbound_tag_buffer`, and `outbound_tag_written` must point to writable
-/// memory. If `error` is non-null, it must point to an
-/// initialized `*mut XrayError` value that is either null or a live error
-/// pointer returned by this library. This function may free and replace that
-/// error pointer.
+/// `handle` must be null or a live handle. `event` must be null or
+/// point to a writable `XrayTcpSlowFlowEvent`; `target_buffer` must be
+/// null or point to `target_buffer_len` writable bytes and
+/// `target_written` null or writable. May run concurrently with other
+/// data-path calls, but not with lifecycle calls or `xray_core_free`.
 #[no_mangle]
 pub unsafe extern "C" fn xray_tun_poll_tcp_slow_flow_event(
     handle: *mut XrayCoreHandle,
@@ -3211,7 +3082,6 @@ unsafe fn xray_tun_poll_tcp_slow_flow_event_inner(
             "slow-flow target",
         )
     };
-
     let handle = unsafe { shared_handle(handle, error)? };
     unsafe { ensure_non_null(event, error, "slow-flow event pointer is null")? };
     let [target] = unsafe { OutStrArgs::validate([target], error)? };
@@ -3220,7 +3090,6 @@ unsafe fn xray_tun_poll_tcp_slow_flow_event_inner(
     let Some(slow_flow) = core.tun().poll_tcp_slow_flow_event() else {
         return Ok(XrayStatus::NoPacket);
     };
-
     unsafe {
         *event = XrayTcpSlowFlowEvent {
             kind: slow_flow.kind.into(),
@@ -3232,20 +3101,16 @@ unsafe fn xray_tun_poll_tcp_slow_flow_event_inner(
     Ok(XrayStatus::Ok)
 }
 
-/// Polls one debug-only TCP flow-summary event from the TUN endpoint.
-///
-/// Returns `XRAY_STATUS_NO_PACKET` when no event is buffered. `target_buffer`
-/// receives a NUL-terminated target label, truncated if needed.
+/// Polls one TCP flow-summary diagnostic event. Buffer and concurrency
+/// semantics match `xray_tun_poll_tcp_slow_flow_event`, with an
+/// additional outbound-tag string output.
 ///
 /// # Safety
 ///
-/// `handle` must either be null or a pointer returned by `xray_core_new` that
-/// has not been freed. `event`, `target_buffer`, and `target_written` must
-/// point to writable memory. If `error` is non-null, it must point to an
-/// initialized `*mut XrayError` value that is either null or a live error
-/// pointer returned by this library. This function may free and replace that
-/// error pointer.
+/// Same requirements as `xray_tun_poll_tcp_slow_flow_event`, plus the
+/// outbound-tag buffer/`written` pair.
 #[no_mangle]
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn xray_tun_poll_tcp_flow_summary_event(
     handle: *mut XrayCoreHandle,
     event: *mut XrayTcpFlowSummaryEvent,
@@ -3305,7 +3170,6 @@ unsafe fn xray_tun_poll_tcp_flow_summary_event_inner(
             "TCP flow-summary outbound tag",
         )
     };
-
     let handle = unsafe { shared_handle(handle, error)? };
     unsafe { ensure_non_null(event, error, "TCP flow-summary event pointer is null")? };
     let [target, outbound_tag] = unsafe { OutStrArgs::validate([target, outbound_tag], error)? };
@@ -3314,7 +3178,6 @@ unsafe fn xray_tun_poll_tcp_flow_summary_event_inner(
     let Some(summary) = core.tun().poll_tcp_flow_summary_event() else {
         return Ok(XrayStatus::NoPacket);
     };
-
     unsafe {
         *event = XrayTcpFlowSummaryEvent {
             closed: u64::from(summary.closed),
@@ -3334,20 +3197,17 @@ unsafe fn xray_tun_poll_tcp_flow_summary_event_inner(
     Ok(XrayStatus::Ok)
 }
 
-/// Polls one debug-only TCP open-error event from the TUN endpoint.
-///
-/// Returns `XRAY_STATUS_NO_PACKET` when no event is buffered. `target_buffer`,
-/// `outbound_tag_buffer`, and `error_message_buffer` receive NUL-terminated
-/// strings, truncated if needed.
+/// Polls one TCP open-error diagnostic event. Buffer and concurrency
+/// semantics match `xray_tun_poll_tcp_slow_flow_event`, with outbound
+/// tag and error message string outputs. The struct itself carries only
+/// a reserved field; the detail is in the strings.
 ///
 /// # Safety
 ///
-/// `handle` must either be null or a pointer returned by `xray_core_new` that
-/// has not been freed. `event`, string buffers, and written pointers must point
-/// to writable memory. If `error` is non-null, it must point to an initialized
-/// `*mut XrayError` value that is either null or a live error pointer returned
-/// by this library. This function may free and replace that error pointer.
+/// Same requirements as `xray_tun_poll_tcp_flow_summary_event`, plus
+/// the error-message buffer/`written` pair.
 #[no_mangle]
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn xray_tun_poll_tcp_open_error_event(
     handle: *mut XrayCoreHandle,
     event: *mut XrayTcpOpenErrorEvent,
@@ -3424,7 +3284,6 @@ unsafe fn xray_tun_poll_tcp_open_error_event_inner(
             "TCP open-error message",
         )
     };
-
     let handle = unsafe { shared_handle(handle, error)? };
     unsafe { ensure_non_null(event, error, "TCP open-error event pointer is null")? };
     let [target, outbound_tag, message] =
@@ -3434,7 +3293,6 @@ unsafe fn xray_tun_poll_tcp_open_error_event_inner(
     let Some(open_error) = core.tun().poll_tcp_open_error_event() else {
         return Ok(XrayStatus::NoPacket);
     };
-
     unsafe {
         *event = XrayTcpOpenErrorEvent { reserved: 0 };
         target.write(&open_error.target);
@@ -3444,20 +3302,15 @@ unsafe fn xray_tun_poll_tcp_open_error_event_inner(
     Ok(XrayStatus::Ok)
 }
 
-/// Polls one debug-only TCP remote-write slow event from the TUN endpoint.
-///
-/// Returns `XRAY_STATUS_NO_PACKET` when no event is buffered. `target_buffer`
-/// and `outbound_tag_buffer` receive NUL-terminated labels, truncated if needed.
+/// Polls one TCP remote-write-slow diagnostic event. Buffer and
+/// concurrency semantics match
+/// `xray_tun_poll_tcp_flow_summary_event`.
 ///
 /// # Safety
 ///
-/// `handle` must either be null or a pointer returned by `xray_core_new` that
-/// has not been freed. `event`, `target_buffer`, `target_written`,
-/// `outbound_tag_buffer`, and `outbound_tag_written` must point to writable
-/// memory. If `error` is non-null, it must point to an initialized
-/// `*mut XrayError` value that is either null or a live error pointer returned
-/// by this library. This function may free and replace that error pointer.
+/// Same requirements as `xray_tun_poll_tcp_flow_summary_event`.
 #[no_mangle]
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn xray_tun_poll_tcp_remote_write_slow_event(
     handle: *mut XrayCoreHandle,
     event: *mut XrayTcpRemoteWriteSlowEvent,
@@ -3517,7 +3370,6 @@ unsafe fn xray_tun_poll_tcp_remote_write_slow_event_inner(
             "TCP remote-write slow outbound tag",
         )
     };
-
     let handle = unsafe { shared_handle(handle, error)? };
     unsafe { ensure_non_null(event, error, "TCP remote-write slow event pointer is null")? };
     let [target, outbound_tag] = unsafe { OutStrArgs::validate([target, outbound_tag], error)? };
@@ -3526,7 +3378,6 @@ unsafe fn xray_tun_poll_tcp_remote_write_slow_event_inner(
     let Some(slow_write) = core.tun().poll_tcp_remote_write_slow_event() else {
         return Ok(XrayStatus::NoPacket);
     };
-
     unsafe {
         *event = XrayTcpRemoteWriteSlowEvent {
             duration_ms: slow_write.duration_ms,
@@ -3539,19 +3390,12 @@ unsafe fn xray_tun_poll_tcp_remote_write_slow_event_inner(
     Ok(XrayStatus::Ok)
 }
 
-/// Polls one debug-only UDP slow-flow event from the TUN endpoint.
-///
-/// Returns `XRAY_STATUS_NO_PACKET` when no event is buffered. `target_buffer`
-/// receives a NUL-terminated target label, truncated if needed.
+/// Polls one slow-UDP-flow diagnostic event. Buffer and concurrency
+/// semantics match `xray_tun_poll_tcp_slow_flow_event`.
 ///
 /// # Safety
 ///
-/// `handle` must either be null or a pointer returned by `xray_core_new` that
-/// has not been freed. `event`, `target_buffer`, and `target_written` must
-/// point to writable memory. If `error` is non-null, it must point to an
-/// initialized `*mut XrayError` value that is either null or a live error
-/// pointer returned by this library. This function may free and replace that
-/// error pointer.
+/// Same requirements as `xray_tun_poll_tcp_slow_flow_event`.
 #[no_mangle]
 pub unsafe extern "C" fn xray_tun_poll_udp_slow_flow_event(
     handle: *mut XrayCoreHandle,
@@ -3594,7 +3438,6 @@ unsafe fn xray_tun_poll_udp_slow_flow_event_inner(
             "slow-flow target",
         )
     };
-
     let handle = unsafe { shared_handle(handle, error)? };
     unsafe { ensure_non_null(event, error, "slow-flow event pointer is null")? };
     let [target] = unsafe { OutStrArgs::validate([target], error)? };
@@ -3603,7 +3446,6 @@ unsafe fn xray_tun_poll_udp_slow_flow_event_inner(
     let Some(slow_flow) = core.tun().poll_udp_slow_flow_event() else {
         return Ok(XrayStatus::NoPacket);
     };
-
     unsafe {
         *event = XrayUdpSlowFlowEvent {
             first_response_duration_ms: slow_flow.first_response_duration_ms,
@@ -3615,19 +3457,12 @@ unsafe fn xray_tun_poll_udp_slow_flow_event_inner(
     Ok(XrayStatus::Ok)
 }
 
-/// Polls one debug-only UDP response-gap event from the TUN endpoint.
-///
-/// Returns `XRAY_STATUS_NO_PACKET` when no event is buffered. `target_buffer`
-/// receives a NUL-terminated target label, truncated if needed.
+/// Polls one UDP response-gap diagnostic event. Buffer and concurrency
+/// semantics match `xray_tun_poll_tcp_slow_flow_event`.
 ///
 /// # Safety
 ///
-/// `handle` must either be null or a pointer returned by `xray_core_new` that
-/// has not been freed. `event`, `target_buffer`, and `target_written` must
-/// point to writable memory. If `error` is non-null, it must point to an
-/// initialized `*mut XrayError` value that is either null or a live error
-/// pointer returned by this library. This function may free and replace that
-/// error pointer.
+/// Same requirements as `xray_tun_poll_tcp_slow_flow_event`.
 #[no_mangle]
 pub unsafe extern "C" fn xray_tun_poll_udp_response_gap_event(
     handle: *mut XrayCoreHandle,
@@ -3670,7 +3505,6 @@ unsafe fn xray_tun_poll_udp_response_gap_event_inner(
             "response-gap target",
         )
     };
-
     let handle = unsafe { shared_handle(handle, error)? };
     unsafe { ensure_non_null(event, error, "response-gap event pointer is null")? };
     let [target] = unsafe { OutStrArgs::validate([target], error)? };
@@ -3679,7 +3513,6 @@ unsafe fn xray_tun_poll_udp_response_gap_event_inner(
     let Some(response_gap) = core.tun().poll_udp_response_gap_event() else {
         return Ok(XrayStatus::NoPacket);
     };
-
     unsafe {
         *event = XrayUdpResponseGapEvent {
             response_gap_duration_ms: response_gap.response_gap_duration_ms,
@@ -3691,19 +3524,12 @@ unsafe fn xray_tun_poll_udp_response_gap_event_inner(
     Ok(XrayStatus::Ok)
 }
 
-/// Polls one debug-only UDP QUIC-blocked event from the TUN endpoint.
-///
-/// Returns `XRAY_STATUS_NO_PACKET` when no event is buffered. `target_buffer`
-/// receives a NUL-terminated target label, truncated if needed.
+/// Polls one UDP QUIC-blocked diagnostic event. Buffer and concurrency
+/// semantics match `xray_tun_poll_tcp_slow_flow_event`.
 ///
 /// # Safety
 ///
-/// `handle` must either be null or a pointer returned by `xray_core_new` that
-/// has not been freed. `event`, `target_buffer`, and `target_written` must
-/// point to writable memory. If `error` is non-null, it must point to an
-/// initialized `*mut XrayError` value that is either null or a live error
-/// pointer returned by this library. This function may free and replace that
-/// error pointer.
+/// Same requirements as `xray_tun_poll_tcp_slow_flow_event`.
 #[no_mangle]
 pub unsafe extern "C" fn xray_tun_poll_udp_quic_blocked_event(
     handle: *mut XrayCoreHandle,
@@ -3746,7 +3572,6 @@ unsafe fn xray_tun_poll_udp_quic_blocked_event_inner(
             "QUIC-blocked target",
         )
     };
-
     let handle = unsafe { shared_handle(handle, error)? };
     unsafe { ensure_non_null(event, error, "QUIC-blocked event pointer is null")? };
     let [target] = unsafe { OutStrArgs::validate([target], error)? };
@@ -3755,7 +3580,6 @@ unsafe fn xray_tun_poll_udp_quic_blocked_event_inner(
     let Some(blocked) = core.tun().poll_udp_quic_blocked_event() else {
         return Ok(XrayStatus::NoPacket);
     };
-
     unsafe {
         *event = XrayUdpQuicBlockedEvent {
             bytes: blocked.bytes,
@@ -3765,18 +3589,20 @@ unsafe fn xray_tun_poll_udp_quic_blocked_event_inner(
     Ok(XrayStatus::Ok)
 }
 
-/// Writes a TUN packet counter snapshot to `stats`.
+/// Copies the current TUN counters into the caller's `XrayTunStats`.
+/// Writes at most `min(stats->struct_size, sizeof(XrayTunStats))`
+/// bytes, so a caller built against the shorter historical layout is
+/// never overrun; a `struct_size` below the original prefix is
+/// rejected with `BufferTooSmall`. The `struct_size` field itself is
+/// preserved, so a second call through the same object cannot overrun
+/// the caller's allocation.
 ///
 /// # Safety
 ///
-/// `handle` must either be null or a pointer returned by `xray_core_new` that
-/// has not been freed. `stats` must be properly aligned and point to writable
-/// memory for the number of bytes supplied in its leading `struct_size` field;
-/// that size must cover at least the ABI-major-1 compatible prefix. It may be
-/// an older prefix layout cast to `XrayTunStats`. If `error` is non-null, it
-/// must point to an initialized `*mut XrayError` value that is either null or a
-/// live error pointer returned by this library. This function may free and
-/// replace that error pointer.
+/// `handle` must be null or a live handle. `stats` must be null or
+/// point to a writable `XrayTunStats` whose first field holds the
+/// allocation size. May run concurrently with other data-path calls,
+/// but not with lifecycle calls or `xray_core_free`.
 #[no_mangle]
 pub unsafe extern "C" fn xray_tun_stats(
     handle: *mut XrayCoreHandle,
@@ -3794,7 +3620,6 @@ unsafe fn xray_tun_stats_inner(
     unsafe {
         clear_error(error);
     }
-
     if handle.is_null() {
         unsafe {
             set_error(error, XrayStatus::NullArgument, "core handle is null");
@@ -3808,9 +3633,9 @@ unsafe fn xray_tun_stats_inner(
         return XrayStatus::NullArgument;
     }
     let current_size = std::mem::size_of::<XrayTunStats>();
-    // Read only the common leading field: an ABI-major-1 caller may have
-    // allocated the shorter historical layout rather than a full current
-    // `XrayTunStats`.
+    // Read only the common leading field: an ABI-major-1 caller may
+    // have allocated the shorter historical layout rather than a full
+    // current `XrayTunStats`.
     let caller_size = unsafe { std::ptr::read_unaligned(stats.cast::<usize>()) };
     if caller_size < XRAY_TUN_STATS_V1_PREFIX_SIZE {
         unsafe {
@@ -3825,27 +3650,23 @@ unsafe fn xray_tun_stats_inner(
         }
         return XrayStatus::BufferTooSmall;
     }
-
-    // Shared access: data-path entry points may run concurrently with each
-    // other (Swift pump push/poll threads); only lifecycle calls take `&mut`.
+    // Shared access: data-path entry points may run concurrently with
+    // each other (Swift pump push/poll threads); only lifecycle calls
+    // take `&mut`.
     let handle = unsafe { &*handle };
     let Some(core) = handle.core.as_ref() else {
         unsafe {
-            set_error(
-                error,
-                XrayStatus::CoreNotLoaded,
-                "core config is not loaded",
-            );
+            set_error(error, XrayStatus::CoreNotLoaded, "core config is not loaded");
         }
         return XrayStatus::CoreNotLoaded;
     };
-
     let snapshot = handle.runtime.block_on(core.tun().stats());
     let stats_snapshot = XrayTunStats {
-        // This field describes the caller's writable allocation. Preserve it:
-        // replacing a legacy caller's 560 with 584 would make a second call
-        // through the same object overrun the allocation unless the caller
-        // remembered to restore the size first.
+        // This field describes the caller's writable allocation.
+        // Preserve it: replacing a legacy caller's 560 with 584 would
+        // make a second call through the same object overrun the
+        // allocation unless the caller remembered to restore the size
+        // first.
         struct_size: caller_size,
         inbound_packets: snapshot.inbound_packets,
         outbound_packets: snapshot.outbound_packets,
@@ -3856,8 +3677,10 @@ unsafe fn xray_tun_stats_inner(
         tcp_remote_written_bytes: snapshot.tcp_remote_written_bytes,
         tcp_remote_read_bytes: snapshot.tcp_remote_read_bytes,
         tcp_backpressure_events: snapshot.tcp_backpressure_events,
-        tcp_stack_to_remote_backpressure_events: snapshot.tcp_stack_to_remote_backpressure_events,
-        tcp_remote_to_stack_backpressure_events: snapshot.tcp_remote_to_stack_backpressure_events,
+        tcp_stack_to_remote_backpressure_events: snapshot
+            .tcp_stack_to_remote_backpressure_events,
+        tcp_remote_to_stack_backpressure_events: snapshot
+            .tcp_remote_to_stack_backpressure_events,
         tcp_remote_write_batches: snapshot.tcp_remote_write_batches,
         tcp_remote_write_batch_messages: snapshot.tcp_remote_write_batch_messages,
         tcp_remote_write_batch_max_messages: snapshot.tcp_remote_write_batch_max_messages,
@@ -3932,7 +3755,6 @@ unsafe fn xray_tun_stats_inner(
             caller_size.min(current_size),
         );
     }
-
     XrayStatus::Ok
 }
 
@@ -3940,8 +3762,8 @@ unsafe fn xray_tun_stats_inner(
 ///
 /// # Safety
 ///
-/// `handle` must be null or a pointer returned by `xray_core_new` that has not
-/// already been freed.
+/// `handle` must be null or a pointer returned by `xray_core_new` that
+/// has not already been freed.
 #[no_mangle]
 pub unsafe extern "C" fn xray_core_free(handle: *mut XrayCoreHandle) {
     let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
@@ -3963,10 +3785,11 @@ unsafe fn xray_core_free_inner(handle: *mut XrayCoreHandle) {
         }
         // The handle's fields drop here, the core and then its runtime.
         // Dropping the runtime waits for every thread of it, without a
-        // limit: once this returns none of them is inside the socket-protect
-        // callback, and the host may let go of the callback's context. Work
-        // that cannot be cancelled therefore stays off the runtime, as the
-        // system DNS lookup does (`xray_transport::SystemDnsResolver`).
+        // limit: once this returns none of them is inside the
+        // socket-protect callback, and the host may let go of the
+        // callback's context. Work that cannot be cancelled therefore
+        // stays off the runtime, as the system DNS lookup does
+        // (`xray_transport::SystemDnsResolver`).
     }
 }
 
@@ -3974,14 +3797,13 @@ unsafe fn xray_core_free_inner(handle: *mut XrayCoreHandle) {
 ///
 /// # Safety
 ///
-/// `error` must be null or a pointer returned by this library that has not
-/// already been freed.
+/// `error` must be null or a pointer returned by this library that has
+/// not already been freed.
 #[no_mangle]
 pub unsafe extern "C" fn xray_error_free(error: *mut XrayError) {
     if error.is_null() {
         return;
     }
-
     unsafe {
         free_error(error);
     }
@@ -3991,13 +3813,13 @@ pub unsafe extern "C" fn xray_error_free(error: *mut XrayError) {
 ///
 /// # Safety
 ///
-/// `error` must be null or a valid borrowed pointer returned by this library.
+/// `error` must be null or a valid borrowed pointer returned by this
+/// library.
 #[no_mangle]
 pub unsafe extern "C" fn xray_error_code(error: *const XrayError) -> XrayStatus {
     if error.is_null() {
         return XrayStatus::Ok;
     }
-
     unsafe { (*error).code }
 }
 
@@ -4008,15 +3830,17 @@ pub unsafe extern "C" fn xray_error_code(error: *const XrayError) -> XrayStatus 
 ///
 /// # Safety
 ///
-/// `error` must be null or a valid borrowed pointer returned by this library.
+/// `error` must be null or a valid borrowed pointer returned by this
+/// library.
 #[no_mangle]
 pub unsafe extern "C" fn xray_error_message(error: *const XrayError) -> *const c_char {
     if error.is_null() {
         return ptr::null();
     }
-
     unsafe { (*error).message.cast_const() }
 }
+
+type FfiResult = Result<XrayStatus, XrayStatus>;
 
 unsafe fn clear_error(error: *mut *mut XrayError) {
     if !error.is_null() {
@@ -4033,17 +3857,14 @@ unsafe fn set_error(error: *mut *mut XrayError, code: XrayStatus, message: impl 
     if error.is_null() {
         return;
     }
-
     unsafe {
         clear_error(error);
     }
-
     let message = c_string_lossy_without_nuls(message.as_ref());
     let ffi_error = Box::new(XrayError {
         code,
         message: message.into_raw(),
     });
-
     unsafe {
         *error = Box::into_raw(ffi_error);
     }
@@ -4059,19 +3880,6 @@ unsafe fn free_error(error: *mut XrayError) {
     }
 }
 
-/// Outcome of a fallible FFI body. `Err` carries a status that has already
-/// been reported through [`set_error`] and lets the body bail out with `?`;
-/// `Ok` carries the status of the completed call. Both collapse to the same
-/// `XrayStatus` at the C boundary.
-type FfiResult = Result<XrayStatus, XrayStatus>;
-
-/// Dereferences a caller-supplied core handle for shared, data-path access.
-///
-/// # Safety
-///
-/// `handle` must either be null or a pointer returned by `xray_core_new` that
-/// has not been freed and is not freed while the returned reference is alive.
-/// `error` must be null or point to an initialized `*mut XrayError`.
 unsafe fn shared_handle<'a>(
     handle: *mut XrayCoreHandle,
     error: *mut *mut XrayError,
@@ -4082,18 +3890,12 @@ unsafe fn shared_handle<'a>(
         }
         return Err(XrayStatus::NullArgument);
     }
-
-    // Shared access: data-path entry points may run concurrently with each
-    // other (Swift pump push/poll threads); only lifecycle calls take `&mut`.
+    // Shared access: data-path entry points may run concurrently with
+    // each other (Swift pump push/poll threads); only lifecycle calls
+    // take `&mut`.
     Ok(unsafe { &*handle })
 }
 
-/// Returns the loaded core behind `handle`, reporting `CoreNotLoaded` when no
-/// config has been loaded yet.
-///
-/// # Safety
-///
-/// `error` must be null or point to an initialized `*mut XrayError`.
 unsafe fn loaded_core(
     handle: &XrayCoreHandle,
     error: *mut *mut XrayError,
@@ -4102,23 +3904,13 @@ unsafe fn loaded_core(
         Some(core) => Ok(core),
         None => {
             unsafe {
-                set_error(
-                    error,
-                    XrayStatus::CoreNotLoaded,
-                    "core config is not loaded",
-                );
+                set_error(error, XrayStatus::CoreNotLoaded, "core config is not loaded");
             }
             Err(XrayStatus::CoreNotLoaded)
         }
     }
 }
 
-/// Reports `NullArgument` with `message` when a caller-provided out pointer is
-/// null.
-///
-/// # Safety
-///
-/// `error` must be null or point to an initialized `*mut XrayError`.
 unsafe fn ensure_non_null<T>(
     ptr: *mut T,
     error: *mut *mut XrayError,
@@ -4133,9 +3925,12 @@ unsafe fn ensure_non_null<T>(
     Ok(())
 }
 
-/// A caller-provided output string buffer exactly as received over the C ABI,
-/// before validation. `name` prefixes the error messages, e.g.
-/// `"TCP open-error target"` yields `"TCP open-error target buffer is null"`.
+/// One caller-provided string output: a buffer, its length, and the
+/// `written` out-parameter. `OutStrArgs::new` zeroes the outputs it
+/// was given; `validate` reports every null before any zero length,
+/// in argument order; `OutStrBuf::write` copies at most `len - 1`
+/// bytes, truncating on a UTF-8 boundary, NUL-terminates, and reports
+/// the copied length.
 struct OutStrArgs<'a> {
     ptr: *mut c_char,
     len: usize,
@@ -4144,14 +3939,6 @@ struct OutStrArgs<'a> {
 }
 
 impl<'a> OutStrArgs<'a> {
-    /// Captures the raw arguments and resets whichever out-params the caller
-    /// did provide (`*written = 0`, leading NUL) so they hold well-defined
-    /// values no matter which later check fails.
-    ///
-    /// # Safety
-    ///
-    /// `written` must be null or point to one writable `usize`; `ptr` must be
-    /// null or point to `len` writable bytes.
     unsafe fn new(ptr: *mut c_char, len: usize, written: *mut usize, name: &'a str) -> Self {
         if !written.is_null() {
             unsafe {
@@ -4171,13 +3958,6 @@ impl<'a> OutStrArgs<'a> {
         }
     }
 
-    /// Validates `args` in the order the C ABI has always reported them: every
-    /// null check (buffer, then written pointer, argument by argument) before
-    /// any zero-length check. Returns the validated buffers in the same order.
-    ///
-    /// # Safety
-    ///
-    /// `error` must be null or point to an initialized `*mut XrayError`.
     unsafe fn validate<const N: usize>(
         args: [Self; N],
         error: *mut *mut XrayError,
@@ -4224,8 +4004,6 @@ impl<'a> OutStrArgs<'a> {
     }
 }
 
-/// A validated caller-provided output string buffer: `ptr` and `written` are
-/// non-null and `len > 0`. Only [`OutStrArgs::validate`] constructs one.
 struct OutStrBuf {
     ptr: *mut c_char,
     len: usize,
@@ -4233,15 +4011,6 @@ struct OutStrBuf {
 }
 
 impl OutStrBuf {
-    /// Writes `value` as a NUL-terminated C string, truncating on a UTF-8
-    /// character boundary when it does not fit, and stores the number of bytes
-    /// copied (excluding the terminator) in `*written`. A zero-length buffer
-    /// is left untouched, since not even the terminator fits.
-    ///
-    /// # Safety
-    ///
-    /// `self.ptr` must be valid for `self.len` byte writes and `self.written`
-    /// for one `usize` write, and neither may overlap `value`.
     unsafe fn write(&self, value: &str) {
         if self.len == 0 {
             return;
@@ -4258,13 +4027,6 @@ impl OutStrBuf {
     }
 }
 
-/// [`ffi_status`] for bodies that bail out with `?`. Both arms of an
-/// [`FfiResult`] carry a status that has already been reported, so they
-/// collapse to the single status the C ABI returns.
-///
-/// # Safety
-///
-/// `error` must be null or point to an initialized `*mut XrayError`.
 unsafe fn ffi_result_status(
     error: *mut *mut XrayError,
     action: impl FnOnce() -> FfiResult,
@@ -4280,11 +4042,7 @@ unsafe fn ffi_status(
         Ok(status) => status,
         Err(payload) => {
             unsafe {
-                set_error(
-                    error,
-                    XrayStatus::Panic,
-                    ffi_panic_message(payload.as_ref()),
-                );
+                set_error(error, XrayStatus::Panic, ffi_panic_message(payload.as_ref()));
             }
             XrayStatus::Panic
         }
@@ -4536,7 +4294,6 @@ fn diagnostics_message(diagnostics: Vec<xray_config::Diagnostic>) -> String {
         .map(|diagnostic| diagnostic.message)
         .collect::<Vec<_>>()
         .join("; ");
-
     if message.is_empty() {
         "config parse error".to_owned()
     } else {
@@ -4563,7 +4320,6 @@ fn c_string_lossy_without_nuls(message: &str) -> CString {
         .copied()
         .filter(|byte| *byte != 0)
         .collect::<Vec<_>>();
-
     CString::new(filtered).unwrap_or_else(|_| CString::default())
 }
 
@@ -4575,8 +4331,9 @@ fn runtime_worker_threads() -> usize {
 }
 
 fn runtime_worker_threads_for_available_parallelism(available: usize) -> usize {
-    // Modern phones expose 6 cores; capping below that leaves cores idle when
-    // many parallel flows (e.g. a speedtest) need TLS and relay work at once.
+    // Modern phones expose 6 cores; capping below that leaves cores idle
+    // when many parallel flows (e.g. a speedtest) need TLS and relay work
+    // at once.
     available.clamp(2, 6)
 }
 
@@ -4595,11 +4352,6 @@ mod tests {
         OutStrArgs, OutStrBuf, XrayCoreHandle, XrayDnsBootstrapMode, XrayError, XrayStatus,
     };
 
-    /// Stop joins the tasks it owns, but not every task that can dial: a
-    /// stale DNS answer, for one, is refreshed by a detached task. Freeing
-    /// the handle waits for the runtime's threads without a limit, so a
-    /// thread still inside the host's socket-protect callback has returned
-    /// from it before the host lets go of the callback's context.
     #[test]
     fn free_waits_for_a_runtime_thread_inside_a_host_callback() {
         use std::sync::atomic::{AtomicBool, Ordering};
