@@ -9,8 +9,10 @@
 //!   the clamp is the core's job — see [`clamp_mtu`]),
 //! * `settings.reserved` (see [`ReservedBytes`]),
 //! * `settings.remoteDNS` (see [`DeviceConfig::remote_dns`]),
-//! * AmneziaWG (see [`crate::AmneziaConfig`]; surface only — the engine
-//!   cannot honour it yet, so any Amnezia config is rejected here).
+//! * AmneziaWG 3.1 (see [`crate::AmneziaConfig`]): validated here and
+//!   honoured by the vendored gotatun engine. When an *active* Amnezia
+//!   config is present and no MTU is given, the device runs at 1280
+//!   (see [`AMNEZIA_DEFAULT_MTU`]); otherwise the default stays 1420.
 //!
 //! The crypto engine itself is gotatun (the vendored boringtun lineage:
 //! `vendor/gotatun`, `gotatun::device::DeviceBuilder`); the userspace
@@ -31,6 +33,10 @@ pub const MIN_MTU: u16 = 1280;
 pub const MAX_MTU: u16 = 1420;
 /// MTU used when the config carries 0 / no MTU.
 pub const DEFAULT_MTU: u16 = 1420;
+/// MTU used when no MTU is given *and* an active AmneziaWG config is
+/// present (AmneziaWG 3.1 wants 1280). An explicit MTU is still clamped
+/// to 1280..=1420, never forced down.
+pub const AMNEZIA_DEFAULT_MTU: u16 = 1280;
 /// Most peers one device may carry (matches the config parser).
 pub const MAX_PEERS: usize = 8;
 /// Most allowed-IP prefixes one device may carry in total.
@@ -104,8 +110,8 @@ pub enum ConfigError {
     ReservedLength { len: usize },
     #[error("settings.reserved must be [0, 0, 0]: the engine cannot honour non-zero reserved bytes")]
     ReservedNonZero,
-    #[error("AmneziaWG is not supported by this core yet: {detail}")]
-    AmneziaUnsupported { detail: String },
+    #[error("AmneziaWG config is invalid: {detail}")]
+    AmneziaInvalid { detail: String },
     #[error("settings.remoteDNS must contain at most 8 usable IP literals")]
     RemoteDns,
 }
@@ -174,6 +180,9 @@ pub struct Config {
     pub peers: Vec<PeerConfig>,
     pub addresses: Vec<IpAddr>,
     pub mtu: u16,
+    /// AmneziaWG 3.1 parameters (`None` = plain WireGuard). An
+    /// inactive config (`Some` but nothing set) is also plain WG.
+    pub amnezia: Option<crate::AmneziaConfig>,
 }
 
 #[derive(Clone, Debug)]
@@ -190,6 +199,9 @@ impl Config {
     /// enforced here as an invariant; [`clamp_mtu`] is the constructor
     /// path that fixes a typed value instead of rejecting it.
     pub fn validate(&self) -> Result<(), Error> {
+        if let Some(amnezia) = &self.amnezia {
+            amnezia.validate()?;
+        }
         if !(MIN_MTU..=MAX_MTU).contains(&self.mtu)
             || self.addresses.is_empty()
             || self.addresses.len() > MAX_ADDRESSES
@@ -238,9 +250,9 @@ pub struct DeviceConfig {
     pub config: Config,
     pub reserved: ReservedBytes,
     pub remote_dns: Vec<IpAddr>,
-    /// Always `None` in stage 1: the engine cannot honour AmneziaWG, so
-    /// [`DeviceConfig::from_settings_with_amnezia`] rejects any value.
-    /// Kept as a field so stage 2 fills it without changing call sites.
+    /// The AmneziaWG 3.1 parameters, when the profile carries them
+    /// (also mirrored onto [`Config::amnezia`], which is what the
+    /// client hands to the engine).
     pub amnezia: Option<crate::AmneziaConfig>,
 }
 
@@ -260,21 +272,28 @@ impl DeviceConfig {
     }
 
     /// As [`DeviceConfig::from_settings`], plus an AmneziaWG config.
-    /// Any `Some` value is rejected: the gotatun engine has no header
-    /// protection or random trailers, so accepting it would silently run
-    /// a plain WireGuard device against an AmneziaWG server.
+    /// The config is validated here and handed to the gotatun engine;
+    /// an inactive config (`Some` but nothing set) behaves as plain
+    /// WireGuard. When an active Amnezia config is present and
+    /// `settings.mtu` is 0, the device runs at 1280 (AmneziaWG 3.1);
+    /// an explicit MTU is still clamped to 1280..=1420.
     pub fn from_settings_with_amnezia(
         settings: &WireguardOutboundSettings,
         reserved: &[u8],
         endpoints: &[SocketAddr],
         amnezia: Option<crate::AmneziaConfig>,
     ) -> Result<Self, ConfigError> {
-        if let Some(amnezia) = &amnezia {
-            amnezia.validate()?;
-            return Err(ConfigError::AmneziaUnsupported {
-                detail: crate::amnezia::unsupported_error().to_string(),
-            });
-        }
+        let amnezia = match &amnezia {
+            Some(amnezia) => {
+                amnezia.validate()?;
+                if amnezia.is_active() {
+                    Some(*amnezia)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
         let reserved = ReservedBytes::parse(reserved)?;
         if settings.peers.is_empty() || settings.peers.len() > MAX_PEERS {
             return Err(ConfigError::PeerCount);
@@ -320,8 +339,16 @@ impl DeviceConfig {
             peers,
             addresses: settings.addresses.clone(),
             // The clamp, not a rejection: the editor shows the typed
-            // value, the device runs the clamped one.
-            mtu: clamp_mtu(settings.mtu),
+            // value, the device runs the clamped one. With an active
+            // Amnezia config and no MTU given, the default is 1280
+            // (AmneziaWG 3.1); the parser already defaults the same
+            // way, so this covers callers that bypass it.
+            mtu: if settings.mtu == 0 && amnezia.is_some() {
+                AMNEZIA_DEFAULT_MTU
+            } else {
+                clamp_mtu(settings.mtu)
+            },
+            amnezia,
         };
         let remote_dns = if settings.remote_dns.is_empty() {
             DEFAULT_REMOTE_DNS.to_vec()
@@ -332,7 +359,7 @@ impl DeviceConfig {
             config,
             reserved,
             remote_dns,
-            amnezia: None,
+            amnezia,
         })
     }
 
@@ -433,5 +460,82 @@ mod tests {
             ReservedBytes::parse(&[0, 0, 1]).unwrap_err(),
             ConfigError::ReservedNonZero
         );
+    }
+
+    fn test_settings(mtu: u16) -> WireguardOutboundSettings {
+        let mut peer = WireguardPeerSettings::default();
+        peer.public_key = KeyMaterial::parse(&"53".repeat(32)).unwrap();
+        peer.allowed_ips = vec!["0.0.0.0/0".parse().unwrap()];
+        WireguardOutboundSettings {
+            secret_key: KeyMaterial::parse(&"42".repeat(32)).unwrap(),
+            peers: vec![peer],
+            addresses: vec!["10.44.0.2".parse().unwrap()],
+            mtu,
+            remote_dns: vec![],
+            amnezia: None,
+        }
+    }
+
+    fn test_amnezia() -> crate::AmneziaConfig {
+        crate::AmneziaConfig {
+            junk_packet_count: 3,
+            junk_packet_min_size: 10,
+            junk_packet_max_size: 50,
+            init_packet_junk_size: 15,
+            ..crate::AmneziaConfig::default()
+        }
+    }
+
+    #[test]
+    fn amnezia_active_defaults_mtu_1280_explicit_mtu_kept() {
+        let endpoints = ["127.0.0.1:51820".parse().unwrap()];
+        // No MTU + active Amnezia -> 1280, and the config is kept.
+        let device = DeviceConfig::from_settings_with_amnezia(
+            &test_settings(0),
+            &[],
+            &endpoints,
+            Some(test_amnezia()),
+        )
+        .unwrap();
+        assert_eq!(device.config.mtu, 1280);
+        assert!(device.amnezia.is_some());
+        assert!(device.config.amnezia.is_some());
+        // Explicit MTU is clamped, never forced down.
+        let device = DeviceConfig::from_settings_with_amnezia(
+            &test_settings(1420),
+            &[],
+            &endpoints,
+            Some(test_amnezia()),
+        )
+        .unwrap();
+        assert_eq!(device.config.mtu, 1420);
+        // No Amnezia at all -> the plain 1420 default.
+        let device =
+            DeviceConfig::from_settings_with_amnezia(&test_settings(0), &[], &endpoints, None)
+                .unwrap();
+        assert_eq!(device.config.mtu, 1420);
+        assert!(device.amnezia.is_none());
+        // Inactive Amnezia (all defaults) normalises to None.
+        let device = DeviceConfig::from_settings_with_amnezia(
+            &test_settings(0),
+            &[],
+            &endpoints,
+            Some(crate::AmneziaConfig::default()),
+        )
+        .unwrap();
+        assert_eq!(device.config.mtu, 1420);
+        assert!(device.amnezia.is_none());
+        // Invalid Amnezia is rejected, not silently ignored.
+        let mut bad = test_amnezia();
+        bad.junk_packet_count = 33;
+        assert!(matches!(
+            DeviceConfig::from_settings_with_amnezia(
+                &test_settings(0),
+                &[],
+                &endpoints,
+                Some(bad)
+            ),
+            Err(ConfigError::AmneziaInvalid { .. })
+        ));
     }
 }
