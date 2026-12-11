@@ -10,9 +10,10 @@
 //! * [`Config`] / [`DeviceConfig`] (`config.rs`) — config-time validation:
 //!   MTU clamped to 1280..=1420, `settings.reserved` gated to empty or
 //!   `[0, 0, 0]`, peer/endpoint/allowed-IP checks with field-naming errors.
-//! * [`AmneziaConfig`] (`amnezia.rs`) — AmneziaWG 3.1 config surface.
-//!   Deferred: the engine cannot honour it yet, so any Amnezia config is
-//!   rejected at config time rather than silently run as plain WireGuard.
+//! * [`AmneziaConfig`] (`amnezia.rs`) — AmneziaWG 3.1 config surface:
+//!   junk packets / junk prefixes / magic headers, validated at config
+//!   time and honoured by the vendored gotatun engine (see
+//!   `vendor/gotatun/src/noise/amnezia.rs`).
 //! * [`WireGuardDns`] (`dns.rs`) — DNS for destinations inside the tunnel
 //!   (UDP/53 with TCP fallback, 1 s re-sends, 256-entry cache).
 //! * [`WireguardRebindRegistry`] / [`rebind_wireguard`] (`rebind.rs`) —
@@ -38,13 +39,14 @@ mod netstack;
 mod rebind;
 mod stack;
 
-pub use amnezia::{check_engine_support, unsupported_error, AmneziaConfig, AmneziaError};
+pub use amnezia::{AmneziaConfig, AmneziaError};
 pub use client::{Client, Error, TcpStream, UdpSession};
 /// Alias matching the crate's role in docs and in the core runtime.
 pub use client::Client as WireGuardClient;
 pub use config::{
     clamp_mtu, Config, ConfigError, DeviceConfig, ReservedBytes, PeerConfig,
-    DEFAULT_MTU, DEFAULT_REMOTE_DNS, MAX_ALLOWED_IPS_TOTAL, MAX_MTU, MAX_PEERS, MIN_MTU,
+    AMNEZIA_DEFAULT_MTU, DEFAULT_MTU, DEFAULT_REMOTE_DNS, MAX_ALLOWED_IPS_TOTAL, MAX_MTU,
+    MAX_PEERS, MIN_MTU,
 };
 pub use dns::{DnsError, WireGuardDns, MAX_CACHE_ENTRIES, MAX_TTL_SECS, NEGATIVE_TTL_SECS};
 pub use netstack::{Netstack, NetstackPackets};

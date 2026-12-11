@@ -224,6 +224,16 @@ impl Client {
             ))
             .with_peers(peers)
             .with_udp(carrier.clone())
+            // AmneziaWG 3.1 framing at the UDP boundary (junk train,
+            // magic headers, junk prefixes); a default params value is
+            // plain WireGuard.
+            .with_amnezia(
+                config
+                    .amnezia
+                    .as_ref()
+                    .map(crate::AmneziaConfig::to_gotatun_params)
+                    .unwrap_or_default(),
+            )
             .with_ip_pair(
                 transport::IpTx {
                     tx: ip_tx,

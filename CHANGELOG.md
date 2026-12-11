@@ -10,6 +10,16 @@ long-term supported release series.
 
 ## Unreleased
 
+## 0.11.5 - 2026-12-11
+
+- AmneziaWG 3.1 line (0.11.3) + the 0.11.4 BoringSSL fix: 0.11.3 was cut
+  from 0.11.2 and still shipped the dangling
+  `SSL_CTX_set_grease_sigalgs_enabled` reference, so its
+  `libxray_ffi.so` failed to load on Android (`UnsatisfiedLinkError`) and
+  no core could start. 0.11.5 carries the no-op shim from 0.11.4 on top
+  of the AmneziaWG settings (`settings.awg` Jc/Jmin/Jmax/S1-S4/H1-H4), so
+  the AmneziaWG core is loadable.
+
 ## 0.11.4 - 2026-12-11
 
 - Fix: `libxray_ffi.so` failed to load on Android with

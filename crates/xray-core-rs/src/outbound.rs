@@ -67,7 +67,9 @@ use xray_transport::{
     },
     DnsResolver, H3UdpHopConfig, TlsClientConfig, TransportDialer,
 };
-use xray_wireguard::{Client as WireguardClient, Config as WireguardConfig, PeerConfig};
+use xray_wireguard::{
+    AmneziaConfig, Client as WireguardClient, Config as WireguardConfig, PeerConfig,
+};
 
 use crate::connection::ConnectionRegistry;
 use crate::{CoreError, StartupProbeOptions};
@@ -980,12 +982,34 @@ impl WireguardHandle {
         }
         // The WG MTU clamp is 1280..=1420 (config-compatibility doc); the
         // client validates it, so clamp here rather than failing the dial.
-        let mtu = self.config.mtu.clamp(1280, 1420);
+        // A missing MTU (0) defaults to 1280 with an active Amnezia
+        // config (AmneziaWG 3.1), else 1420 — the same rule as the
+        // parser and `DeviceConfig::from_settings_with_amnezia`.
+        let mtu = if self.config.mtu == 0 {
+            if self
+                .config
+                .amnezia
+                .as_ref()
+                .map(|a| a.is_active())
+                .unwrap_or(false)
+            {
+                1280
+            } else {
+                1420
+            }
+        } else {
+            self.config.mtu.clamp(1280, 1420)
+        };
         let config = WireguardConfig {
             secret_key: self.config.secret_key.clone(),
             peers,
             addresses: self.config.addresses.clone(),
             mtu,
+            amnezia: self
+                .config
+                .amnezia
+                .as_ref()
+                .map(AmneziaConfig::from),
         };
         let protector = self.env.dialer.socket_protector_arc();
         let client = WireguardClient::start(config, protector)

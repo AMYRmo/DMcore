@@ -15,6 +15,7 @@ use tokio::sync::{Mutex, RwLock, watch};
 use x25519_dalek::StaticSecret;
 
 use crate::device::Error;
+use crate::noise::amnezia::AmneziaParams;
 use crate::noise::index_table::IndexTable;
 #[cfg(feature = "tun")]
 use crate::tun::tun_async_device::TunDevice;
@@ -48,6 +49,9 @@ pub struct DeviceBuilder<Udp, TunTx, TunRx> {
     index_table: Option<IndexTable>,
     suspended: bool,
     limits: Option<super::DeviceLimits>,
+    /// AmneziaWG 3.1 framing for the device (all-zero = plain
+    /// WireGuard). Set with [`DeviceBuilder::with_amnezia`].
+    amnezia: AmneziaParams,
 
     #[cfg(target_os = "linux")]
     fwmark: Option<u32>,
@@ -84,6 +88,7 @@ impl DeviceBuilder<Nul, Nul, Nul> {
             index_table: None,
             suspended: false,
             limits: None,
+            amnezia: AmneziaParams::new(),
             #[cfg(target_os = "linux")]
             fwmark: None,
         }
@@ -112,6 +117,7 @@ impl<X, Y> DeviceBuilder<Nul, X, Y> {
             index_table: self.index_table,
             suspended: self.suspended,
             limits: self.limits,
+            amnezia: self.amnezia,
             #[cfg(target_os = "linux")]
             fwmark: self.fwmark,
         }
@@ -189,6 +195,7 @@ impl<X> DeviceBuilder<X, Nul, Nul> {
             index_table: self.index_table,
             suspended: self.suspended,
             limits: self.limits,
+            amnezia: self.amnezia,
             #[cfg(target_os = "linux")]
             fwmark: self.fwmark,
         }
@@ -199,6 +206,14 @@ impl<X, Y, Z> DeviceBuilder<X, Y, Z> {
     /// Opt into immutable mobile limits. Validation precedes any socket/I/O.
     pub fn with_limits(mut self, limits: super::DeviceLimits) -> Self {
         self.limits = Some(limits);
+        self
+    }
+
+    /// Set the AmneziaWG 3.1 framing for the device (magic headers,
+    /// junk prefixes, junk train). All-zero parameters mean plain
+    /// WireGuard.
+    pub fn with_amnezia(mut self, amnezia: AmneziaParams) -> Self {
+        self.amnezia = amnezia;
         self
     }
     /// Set the private key of the device.
@@ -318,6 +333,7 @@ impl<Udp: UdpTransportFactory, TunTx: IpSend, TunRx: IpRecv> DeviceBuilder<Udp, 
             peers_by_idx: parking_lot::Mutex::new(Default::default()),
             peers_by_ip: AllowedIps::new(),
             rate_limiter: None,
+            amnezia: self.amnezia,
             port: self.port,
             connection: None,
             suspended: self.suspended,

@@ -27,10 +27,13 @@ pub mod uapi;
 
 use crate::noise::index_table::IndexTable;
 use builder::Nul;
+use bytes::BytesMut;
 use futures::TryFutureExt;
+use rand::{SeedableRng, rngs::StdRng};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{self};
-use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::ops::BitOrAssign;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -39,11 +42,12 @@ use tokio::sync::RwLock;
 use tokio::sync::{Mutex, watch};
 use tracing::{Level, instrument};
 
+use crate::noise::amnezia::AmneziaParams;
 use crate::noise::errors::WireGuardError;
 use crate::noise::handshake::parse_handshake_anon;
 use crate::noise::rate_limiter::RateLimiter;
 use crate::noise::{Tunn, TunnResult};
-use crate::packet::{PacketBufPool, WgKind};
+use crate::packet::{Packet, PacketBufPool, WgKind};
 use crate::task::Task;
 use crate::tun::{IpRecv, IpSend, MtuWatcher};
 use crate::udp::buffer::{BufferedUdpReceive, BufferedUdpSend};
@@ -139,6 +143,11 @@ pub(crate) struct DeviceState<T: DeviceTransports> {
     packet_pool: Option<PacketBufPool>,
 
     rate_limiter: Option<Arc<RateLimiter>>,
+
+    /// AmneziaWG 3.1 framing for this device (device-wide: every
+    /// peer shares the same `S`/`H`/`Jc` values). All-zero means plain
+    /// WireGuard; see [`AmneziaParams`].
+    amnezia: AmneziaParams,
 
     port: u16,
     udp_factory: T::UdpTransportFactory,
@@ -599,6 +608,43 @@ impl<T: DeviceTransports> DeviceState<T> {
         entries.insert(sender_idx, Arc::clone(peer));
     }
 
+    /// Send one serialised WireGuard datagram, applying the device's
+    /// AmneziaWG framing when configured: a junk train before every
+    /// handshake initiation, and the per-type `S`-prefix + `H` magic
+    /// header on initiation/response/cookie (and data when `S4`/`H4`
+    /// are set). With inactive params this is a plain `send_to`.
+    async fn send_wg_packet<U: UdpSend>(
+        udp: &U,
+        packet: Packet,
+        destination: SocketAddr,
+        amnezia: AmneziaParams,
+    ) -> io::Result<()> {
+        if !amnezia.is_active() {
+            return udp.send_to(packet, destination).await;
+        }
+        let mut rng = StdRng::from_os_rng();
+        if AmneziaParams::is_handshake_init(packet.as_ref()) {
+            for junk in amnezia.junk_train(&mut rng) {
+                udp.send_to(
+                    Packet::from_bytes(BytesMut::from(junk.as_slice())),
+                    destination,
+                )
+                .await?;
+            }
+        }
+        let encoded = amnezia.encode_packet(packet.as_ref(), &mut rng);
+        match encoded {
+            Cow::Borrowed(_) => udp.send_to(packet, destination).await,
+            Cow::Owned(bytes) => {
+                udp.send_to(
+                    Packet::from_bytes(BytesMut::from(bytes.as_slice())),
+                    destination,
+                )
+                .await
+            }
+        }
+    }
+
     #[instrument(level = Level::TRACE, skip_all)]
     async fn handle_timers(device: Weak<RwLock<Self>>, udp: impl UdpSend) {
         loop {
@@ -618,6 +664,7 @@ impl<T: DeviceTransports> DeviceState<T> {
 
             // TODO: pass in peers instead?
             let peer_map = &device.peers;
+            let amnezia = device.amnezia;
 
             // Go over each peer and invoke the timer function
             for peer in peer_map.values() {
@@ -641,7 +688,8 @@ impl<T: DeviceTransports> DeviceState<T> {
 
                         // NOTE: we don't bother with triggering TunnelRecv DAITA events here.
 
-                        let _ = udp.send_to(packet.into(), endpoint_addr).await;
+                        let _ =
+                            Self::send_wg_packet(&udp, packet.into(), endpoint_addr, amnezia).await;
                     }
                     Ok(None) => {}
                     Err(WireGuardError::ConnectionExpired) => {}
@@ -663,7 +711,7 @@ impl<T: DeviceTransports> DeviceState<T> {
         mut udp_rx: impl UdpRecv,
         mut packet_pool: PacketBufPool,
     ) -> Result<(), Error> {
-        let (private_key, public_key, rate_limiter, mut tun_mtu) = {
+        let (private_key, public_key, rate_limiter, amnezia, mut tun_mtu) = {
             let Some(device) = device.upgrade() else {
                 return Ok(());
             };
@@ -671,16 +719,26 @@ impl<T: DeviceTransports> DeviceState<T> {
 
             let (private_key, public_key) = device.key_pair.clone().expect("Key not set");
             let rate_limiter = device.rate_limiter.clone().unwrap();
+            let amnezia = device.amnezia;
             let tun_mtu = device.tun_rx_mtu.clone();
-            (private_key, public_key, rate_limiter, tun_mtu)
+            (private_key, public_key, rate_limiter, amnezia, tun_mtu)
         };
 
         while let Ok((src_buf, addr)) = udp_rx.recv_from(&mut packet_pool).await {
+            // AmneziaWG framing is stripped here, before any parsing:
+            // junk-train packets and unrecognised datagrams are dropped
+            // silently, handshake packets are normalised to plain
+            // WireGuard (prefix stripped, standard type restored).
+            let Some(src_buf) = amnezia.decode_packet(src_buf) else {
+                continue;
+            };
             let parsed_packet = match rate_limiter.verify_packet(addr, src_buf) {
                 Ok(packet) => packet,
                 Err(TunnResult::WriteToNetwork(WgKind::CookieReply(cookie))) => {
                     // Note: Cookies should not affect counters.
-                    if let Err(_err) = udp_tx.send_to(cookie.into(), addr).await {
+                    if let Err(_err) =
+                        Self::send_wg_packet(&udp_tx, cookie.into(), addr, amnezia).await
+                    {
                         tracing::trace!("udp.send_to failed");
                         break;
                     }
@@ -751,7 +809,9 @@ impl<T: DeviceTransports> DeviceState<T> {
                     });
 
                     for packet in packets {
-                        if let Err(_err) = udp_tx.send_to(packet.into(), addr).await {
+                        if let Err(_err) =
+                            Self::send_wg_packet(&udp_tx, packet.into(), addr, amnezia).await
+                        {
                             tracing::trace!("udp.send_to failed");
                             break;
                         }
@@ -913,10 +973,14 @@ impl<T: DeviceTransports> DeviceState<T> {
                 #[cfg(not(feature = "daita"))]
                 let packet = packet.into();
 
+                let amnezia = device_guard.amnezia;
                 drop(peer); // release lock
                 drop(device_guard);
 
-                if udp.send_to(packet, peer_addr).await.is_err() {
+                if Self::send_wg_packet(&udp, packet, peer_addr, amnezia)
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }

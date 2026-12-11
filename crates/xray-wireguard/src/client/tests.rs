@@ -20,6 +20,7 @@ async fn tcp_reset_is_an_error_after_buffered_bytes_and_releases_flow() {
             }],
             addresses: vec!["10.44.0.2".parse().unwrap()],
             mtu: 1420,
+            amnezia: None,
         };
         let wake = Arc::new(Notify::new());
         let (out, mut packets) = mpsc::channel(PACKET_QUEUE);

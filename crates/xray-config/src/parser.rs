@@ -47,16 +47,17 @@ use crate::{
     RoutingDomainStrategy, RoutingLeastLoadCost, RoutingLeastLoadSettings, RoutingOrigin,
     RoutingPortRange, RoutingRule, RoutingRuleTarget, RoutingUsers, SalamanderMask,
     Shadowsocks2022OutboundSettings, SniffingDestination, SocketOptions, SocksInboundSettings,
-    SocksOutboundSettings, StreamSecurity, StreamSettings, StreamTransport, SudokuMask,
-    TargetAddr, TcpFragmentSettings, TlsSettings, TproxyMode, TproxySettings, TrojanOutboundSettings,
+    SocksOutboundSettings, StreamSecurity, StreamSettings, StreamTransport, SudokuMask, TargetAddr,
+    TcpFragmentSettings, TlsSettings, TproxyMode, TproxySettings, TrojanOutboundSettings,
     UdpNoiseItem, UdpNoiseSettings, UdpSudoku, VlessOutboundSettings, VlessReverseSettings,
-    VlessUser, VmessOutboundSettings, WebSocketSettings, WireguardOutboundSettings,
-    WireguardPeerSettings, XdriveS3Settings, XdriveService, XdriveSettings, XdnsDomain,
-    XdnsMask, XdnsProtocol, XdnsResolver, XhttpDownloadSettings, XhttpMode, XhttpPaddingMethod,
-    XhttpPaddingPlacement, XhttpPlacement, XhttpRange, XhttpSettings, XhttpUplinkDataPlacement,
-    XhttpXmuxSettings, XicmpMask, XmcMask, XmcProfile, DEFAULT_DNS_POLICY_KEY,
-    DEFAULT_OBSERVATORY_PROBE_INTERVAL, DEFAULT_OBSERVATORY_PROBE_URL,
-    MAX_DNS_SERVER_TIMEOUT_MS, MAX_DNS_SERVE_EXPIRED_TTL_SECONDS, OBSERVATORY_PROBE_TIMEOUT,
+    VlessUser, VmessOutboundSettings, WebSocketSettings, WireguardAmneziaSettings,
+    WireguardMagicHeader, WireguardOutboundSettings, WireguardPeerSettings, XdnsDomain, XdnsMask,
+    XdnsProtocol, XdnsResolver, XdriveS3Settings, XdriveService, XdriveSettings,
+    XhttpDownloadSettings, XhttpMode, XhttpPaddingMethod, XhttpPaddingPlacement, XhttpPlacement,
+    XhttpRange, XhttpSettings, XhttpUplinkDataPlacement, XhttpXmuxSettings, XicmpMask, XmcMask,
+    XmcProfile, DEFAULT_DNS_POLICY_KEY, DEFAULT_OBSERVATORY_PROBE_INTERVAL,
+    DEFAULT_OBSERVATORY_PROBE_URL, MAX_DNS_SERVER_TIMEOUT_MS, MAX_DNS_SERVE_EXPIRED_TTL_SECONDS,
+    OBSERVATORY_PROBE_TIMEOUT,
 };
 
 pub const MAX_ROUTING_RULES: usize = 4_096;
@@ -2465,9 +2466,22 @@ impl Parser<'_> {
             self.error(settings_path, "wireguard settings carry no peers");
             return None;
         }
+        let amnezia = match self.parse_wireguard_awg(&settings, settings_path) {
+            Ok(amnezia) => amnezia,
+            Err(()) => return None,
+        };
         let mtu = self
             .optional_u32_at(&settings, "mtu", format!("{settings_path}.mtu"))
-            .unwrap_or(1420) as u16;
+            .map(|mtu| mtu as u16)
+            .unwrap_or_else(|| {
+                // AmneziaWG 3.1 wants a 1280 MTU; only the default
+                // moves — an explicit mtu is still clamped as usual.
+                if amnezia.as_ref().map(|a| a.is_active()).unwrap_or(false) {
+                    1280
+                } else {
+                    1420
+                }
+            });
         // WG MTU clamp 1280..=1420.
         let mtu = mtu.clamp(1280, 1420);
         let mut remote_dns = Vec::new();
@@ -2508,7 +2522,201 @@ impl Parser<'_> {
             addresses,
             mtu,
             remote_dns,
+            amnezia,
         })
+    }
+
+    /// Parse `settings.awg` (AmneziaWG 3.1 framing, app-emitted keys
+    /// `Jc`/`Jmin`/`Jmax`/`S1`–`S4`/`H1`–`H4`, values as JSON numbers
+    /// or strings; headers also accept a `lo-hi` range string).
+    /// `Ok(None)` when absent; `Err(())` on a hard error (diagnostic
+    /// already recorded).
+    fn parse_wireguard_awg(
+        &mut self,
+        settings: &Value,
+        settings_path: &str,
+    ) -> Result<Option<WireguardAmneziaSettings>, ()> {
+        let Some(awg) = settings.get("awg") else {
+            return Ok(None);
+        };
+        if matches!(awg, Value::Null) {
+            return Ok(None);
+        }
+        let awg_path = format!("{settings_path}.awg");
+        let Some(awg) = awg.as_object() else {
+            self.error(&awg_path, "wireguard awg must be an object");
+            return Err(());
+        };
+        let awg = Value::Object(awg.clone());
+        self.reject_unknown_fields(&awg, &awg_path, &surface::WIREGUARD_AWG);
+        // 3.1 header protection needs a key and S1-S4 >= 12; the
+        // engine has no such mode, so fail loudly instead of
+        // connecting with framing the peer will reject.
+        if let Some(value) = awg.get("HeaderProtectionKey") {
+            let present = !matches!(value, Value::Null)
+                && value.as_str().map(|s| !s.trim().is_empty()).unwrap_or(true);
+            if present {
+                self.error(
+                    format!("{awg_path}.HeaderProtectionKey"),
+                    "wireguard awg HeaderProtectionKey is not supported by this core",
+                );
+                return Err(());
+            }
+        }
+        // Client-side-only knobs the engine does not honour: the peer
+        // never requires them, so warn once and ignore.
+        let ignored: Vec<&str> = [
+            "I1",
+            "I2",
+            "I3",
+            "I4",
+            "I5",
+            "ContentPaddingAddition",
+            "RekeyAfterTime",
+            "RekeyTimeout",
+            "RejectAfterTime",
+            "KeepaliveTimeout",
+            "MaxHandshakeAttempts",
+            "RandomTrailers",
+            "DisableCookies",
+        ]
+        .into_iter()
+        .filter(|key| {
+            awg.get(key).is_some_and(|v| {
+                !matches!(v, Value::Null)
+                    && v.as_str().map(|s| !s.trim().is_empty()).unwrap_or(true)
+            })
+        })
+        .collect();
+        if !ignored.is_empty() {
+            self.warning(
+                &awg_path,
+                format!(
+                    "wireguard awg keys {} are ignored by this core (not honoured)",
+                    ignored.join(", ")
+                ),
+            );
+        }
+        let parsed = WireguardAmneziaSettings {
+            junk_packet_count: self.awg_u8_at(&awg, "Jc", format!("{awg_path}.Jc"))?,
+            junk_packet_min_size: self.awg_u16_at(&awg, "Jmin", format!("{awg_path}.Jmin"))?,
+            junk_packet_max_size: self.awg_u16_at(&awg, "Jmax", format!("{awg_path}.Jmax"))?,
+            init_packet_junk_size: self.awg_u16_at(&awg, "S1", format!("{awg_path}.S1"))?,
+            response_packet_junk_size: self.awg_u16_at(&awg, "S2", format!("{awg_path}.S2"))?,
+            cookie_packet_junk_size: self.awg_u16_at(&awg, "S3", format!("{awg_path}.S3"))?,
+            transport_packet_junk_size: self.awg_u16_at(&awg, "S4", format!("{awg_path}.S4"))?,
+            init_packet_magic_header: self.awg_header_at(&awg, "H1", format!("{awg_path}.H1"))?,
+            response_packet_magic_header: self.awg_header_at(
+                &awg,
+                "H2",
+                format!("{awg_path}.H2"),
+            )?,
+            cookie_packet_magic_header: self.awg_header_at(&awg, "H3", format!("{awg_path}.H3"))?,
+            transport_packet_magic_header: self.awg_header_at(
+                &awg,
+                "H4",
+                format!("{awg_path}.H4"),
+            )?,
+        };
+        if let Err(detail) = parsed.validate() {
+            self.error(&awg_path, format!("wireguard awg {detail}"));
+            return Err(());
+        }
+        Ok(Some(parsed))
+    }
+
+    /// Raw text of an `awg` number field: a JSON number or a numeric
+    /// string. `Ok(None)` when missing/null.
+    fn awg_number_text(
+        &mut self,
+        awg: &Value,
+        key: &str,
+        path: String,
+    ) -> Result<Option<String>, ()> {
+        match awg.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Number(n)) => Ok(Some(n.to_string())),
+            Some(Value::String(s)) => Ok(Some(s.trim().to_string())),
+            Some(_) => {
+                self.error(path, format!("wireguard awg `{key}` must be a number"));
+                Err(())
+            }
+        }
+    }
+
+    /// An `awg` count/size: a JSON number or a numeric string.
+    /// Missing/null reads as 0.
+    fn awg_u16_at(&mut self, awg: &Value, key: &str, path: String) -> Result<u16, ()> {
+        let Some(raw) = self.awg_number_text(awg, key, path.clone())? else {
+            return Ok(0);
+        };
+        raw.parse::<u64>()
+            .ok()
+            .and_then(|v| u16::try_from(v).ok())
+            .map_or_else(
+                || {
+                    self.error(path, format!("wireguard awg `{key}` must fit in u16"));
+                    Err(())
+                },
+                Ok,
+            )
+    }
+
+    /// An `awg` count: a JSON number or a numeric string.
+    /// Missing/null reads as 0.
+    fn awg_u8_at(&mut self, awg: &Value, key: &str, path: String) -> Result<u8, ()> {
+        let Some(raw) = self.awg_number_text(awg, key, path.clone())? else {
+            return Ok(0);
+        };
+        raw.parse::<u64>()
+            .ok()
+            .and_then(|v| u8::try_from(v).ok())
+            .map_or_else(
+                || {
+                    self.error(path, format!("wireguard awg `{key}` must fit in u8"));
+                    Err(())
+                },
+                Ok,
+            )
+    }
+
+    /// An `awg` magic header: a JSON number, a numeric string, or a
+    /// `lo-hi` range string. Missing/null reads as unset (0, 0).
+    fn awg_header_at(
+        &mut self,
+        awg: &Value,
+        key: &str,
+        path: String,
+    ) -> Result<WireguardMagicHeader, ()> {
+        let Some(raw) = self.awg_number_text(awg, key, path.clone())? else {
+            return Ok(WireguardMagicHeader::default());
+        };
+        let bad = |this: &mut Self| {
+            this.error(
+                path.clone(),
+                format!("wireguard awg `{key}` must be a number or a lo-hi range"),
+            );
+            Err(())
+        };
+        let parse = |text: &str| text.parse::<u64>().ok().and_then(|v| u32::try_from(v).ok());
+        let (start, end) = match raw.split_once('-') {
+            Some((lo, hi)) => match (parse(lo.trim()), parse(hi.trim())) {
+                (Some(lo), Some(hi)) => (lo, hi),
+                _ => return bad(self),
+            },
+            None => match parse(&raw) {
+                Some(v) => (v, v),
+                None => return bad(self),
+            },
+        };
+        if start > end {
+            self.error(
+                path,
+                format!("wireguard awg `{key}` range start must not exceed end"),
+            );
+            return Err(());
+        }
+        Ok(WireguardMagicHeader { start, end })
     }
 
     fn parse_wireguard_peer(
