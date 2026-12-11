@@ -1933,9 +1933,11 @@ fn dial_autoselect_tcp_stream_boxed(
 ///   step and [`AutoselectGroup::try_take_hedge_token`] allows, a second
 ///   member starts after `hedge_delay` — the race winner serves the flow
 ///   and the loser is recorded as [`Outcome::Slow`];
-/// * each attempt runs inside the plan's `attempt_budget`; a failed
-///   attempt is recorded as [`Outcome::DialFailure`] and the next step is
-///   tried in sequence;
+/// * each attempt runs inside the plan's `attempt_budget` — except the
+///   last step, which gets no budget (upstream `launch`: "The last member
+///   gets no budget"); a failed attempt is recorded as
+///   [`Outcome::DialFailure`], a budget timeout as [`Outcome::Stall`],
+///   and the next step is tried in sequence;
 /// * client bytes are buffered in a [`ReplayBuffer`] until the first
 ///   response byte arrives; a stream that dies before any response may be
 ///   retried onto another member only when the buffer is still
@@ -1962,74 +1964,109 @@ pub async fn open_autoselect_tcp_stream(
 
     // --- race the first (and, when hedged, second) attempt -----------
     let mut tried: HashSet<usize> = HashSet::new();
+    // A one-step plan is a lone member: like upstream `single()` it gets
+    // no attempt budget — there is nowhere to move the connection to.
+    let first_budget = if plan.steps.len() == 1 {
+        None
+    } else {
+        Some(plan.attempt_budget)
+    };
     let mut first: std::pin::Pin<
-        Box<dyn std::future::Future<Output = (usize, Result<BoxedStream, CoreError>)> + Send>,
+        Box<
+            dyn std::future::Future<Output = (usize, Result<BoxedStream, CoreError>, bool)>
+                + Send,
+        >,
     > = Box::pin(dial_autoselect_member(
         Arc::clone(&router),
         dialer.clone(),
         plan.steps[0],
         target.clone(),
-        plan.attempt_budget,
+        first_budget,
     ));
     tried.insert(plan.steps[0]);
     let mut second: Option<
-        std::pin::Pin<Box<dyn std::future::Future<Output = (usize, Result<BoxedStream, CoreError>)> + Send>>,
+        std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = (usize, Result<BoxedStream, CoreError>, bool)>
+                    + Send,
+            >,
+        >,
     > = None;
     let mut loser: Option<
-        std::pin::Pin<Box<dyn std::future::Future<Output = (usize, Result<BoxedStream, CoreError>)> + Send>>,
+        std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = (usize, Result<BoxedStream, CoreError>, bool)>
+                    + Send,
+            >,
+        >,
     > = None;
 
-    let (winner_index, winner_result) = loop {
+    let (winner_index, winner_result, winner_timed_out) = loop {
         if let Some(second_fut) = second.as_mut() {
             tokio::select! {
                 result = &mut first => {
-                    loser = Some(std::mem::replace(&mut *second_fut, Box::pin(async { (usize::MAX, Err(CoreError::NoSupportedOutbound)) })));
-                    break (plan.steps[0], result.1);
+                    loser = Some(std::mem::replace(&mut *second_fut, Box::pin(async { (usize::MAX, Err(CoreError::NoSupportedOutbound), false) })));
+                    break (plan.steps[0], result.1, result.2);
                 }
                 result = &mut *second_fut => {
-                    loser = Some(std::mem::replace(&mut first, Box::pin(async { (usize::MAX, Err(CoreError::NoSupportedOutbound)) })));
-                    break (plan.steps[1], result.1);
+                    loser = Some(std::mem::replace(&mut first, Box::pin(async { (usize::MAX, Err(CoreError::NoSupportedOutbound), false) })));
+                    break (plan.steps[1], result.1, result.2);
                 }
             }
         } else {
             match tokio::time::timeout(plan.hedge_delay, &mut first).await {
-                Ok(result) => break (plan.steps[0], result.1),
+                Ok(result) => break (plan.steps[0], result.1, result.2),
                 Err(_) => {
-                    // The token is taken here, where the second
-                    // attempt is actually spawned — not at dial start
+                    // The hedge is gated here, where the second attempt
+                    // is actually spawned — not at dial start
                     // (audit-1029 m13): a flow that never hedges must
-                    // not spend the group's hedge budget.
-                    if hedge && group.try_take_hedge_token() {
+                    // not spend the group's hedge budget. Upstream
+                    // `canHedgeTo` additionally requires the hedge
+                    // target to be Alive: a hedge to a Dead/Suspect/
+                    // Unknown member spends the attempt on a member the
+                    // plan already distrusts, so the flow keeps waiting
+                    // on the first attempt instead.
+                    if hedge && group.try_hedge_to(plan.steps[1]) {
                         tried.insert(plan.steps[1]);
+                        // The hedge target is the last step of a
+                        // two-step plan: it gets no attempt budget.
+                        let hedge_budget = if plan.steps.len() == 2 {
+                            None
+                        } else {
+                            Some(plan.attempt_budget)
+                        };
                         second = Some(Box::pin(dial_autoselect_member(
                             Arc::clone(&router),
                             dialer.clone(),
                             plan.steps[1],
                             target.clone(),
-                            plan.attempt_budget,
+                            hedge_budget,
                         )));
                         continue;
                     }
                     // No hedge: keep waiting on the first attempt.
                     let result = (&mut first).await;
-                    break (plan.steps[0], result.1);
+                    break (plan.steps[0], result.1, result.2);
                 }
             }
         }
     };
 
     // The race loser keeps running in the background; once it finishes it
-    // is recorded as Slow (it lost the race) — or as a dial failure when
-    // it never connected at all.
+    // is recorded as Slow (it lost the race) — as a Stall when it produced
+    // nothing inside its budget (upstream `evBudget` → `outcomeStall`),
+    // or as a dial failure when it never connected at all.
     if let Some(loser_fut) = loser.take() {
         let group = Arc::clone(&group);
         tokio::spawn(async move {
-            let (index, result) = loser_fut.await;
+            let (index, result, timed_out) = loser_fut.await;
             if index == usize::MAX {
                 return;
             }
             let outcome = if result.is_ok() {
                 Outcome::Slow
+            } else if timed_out {
+                Outcome::Stall
             } else {
                 Outcome::DialFailure
             };
@@ -2040,21 +2077,45 @@ pub async fn open_autoselect_tcp_stream(
     let mut winner = match winner_result {
         Ok(stream) => (winner_index, stream),
         Err(err) => {
-            group.record_outcome(winner_index, Outcome::DialFailure, Some(&short_error(&err)));
-            // Sequential fallback over the remaining steps.
+            // A budget timeout is a Stall, not a DialFailure: the member
+            // took the connection and produced nothing in budget
+            // (upstream `evBudget` → `outcomeStall`).
+            let outcome = if winner_timed_out {
+                Outcome::Stall
+            } else {
+                Outcome::DialFailure
+            };
+            group.record_outcome(winner_index, outcome, Some(&short_error(&err)));
+            // Sequential fallback over the remaining steps. The last
+            // untried step gets no attempt budget (upstream `launch`:
+            // "The last member gets no budget").
             let mut fallback: Option<(usize, BoxedStream)> = None;
-            for &index in &plan.steps {
-                if tried.contains(&index) {
-                    continue;
-                }
+            let remaining: Vec<usize> = plan
+                .steps
+                .iter()
+                .copied()
+                .filter(|index| !tried.contains(index))
+                .collect();
+            for (pos, index) in remaining.iter().copied().enumerate() {
+                let is_last = pos + 1 == remaining.len();
+                let budget = if is_last {
+                    None
+                } else {
+                    Some(plan.attempt_budget)
+                };
                 tried.insert(index);
-                match dial_autoselect_member(Arc::clone(&router), dialer.clone(), index, target.clone(), plan.attempt_budget).await {
-                    (i, Ok(stream)) => {
+                match dial_autoselect_member(Arc::clone(&router), dialer.clone(), index, target.clone(), budget).await {
+                    (i, Ok(stream), _) => {
                         fallback = Some((i, stream));
                         break;
                     }
-                    (i, Err(err)) => {
-                        group.record_outcome(i, Outcome::DialFailure, Some(&short_error(&err)));
+                    (i, Err(err), timed_out) => {
+                        let outcome = if timed_out {
+                            Outcome::Stall
+                        } else {
+                            Outcome::DialFailure
+                        };
+                        group.record_outcome(i, outcome, Some(&short_error(&err)));
                     }
                 }
             }
@@ -2079,7 +2140,7 @@ pub async fn open_autoselect_tcp_stream(
         conn_id,
         stream: Some(winner.1),
         relay_side,
-        replay: ReplayBuffer::new(64 * 1024),
+        replay: ReplayBuffer::new(group.settings.max_replay_bytes as usize),
         received: false,
         bytes_down: 0,
     };
@@ -2087,7 +2148,14 @@ pub async fn open_autoselect_tcp_stream(
     Ok(Box::pin(client_side) as BoxedStream)
 }
 
-/// One autoselect member attempt, inside the plan's attempt budget.
+/// One autoselect member attempt, inside the plan's attempt budget when
+/// one is given. `budget` is `None` for the last plan step (upstream
+/// `launch`: "The last member gets no budget") and for a lone member
+/// (upstream `single()` dials uncapped): the dial then runs without a
+/// timeout wrapper, because there is nowhere left to move the connection
+/// to. The third return value reports whether the attempt died on its
+/// budget, so callers record [`Outcome::Stall`] instead of
+/// [`Outcome::DialFailure`] for it (upstream `evBudget`).
 /// Takes OWNED values (round 13): the future it returns is boxed and
 /// may be spawned into a background task (the race loser), which
 /// requires `'static` — it must own `router` / `dialer` / `target`
@@ -2097,26 +2165,30 @@ async fn dial_autoselect_member(
     dialer: AutoselectTcpDialer,
     index: usize,
     target: Target,
-    budget: Duration,
-) -> (usize, Result<BoxedStream, CoreError>) {
+    budget: Option<Duration>,
+) -> (usize, Result<BoxedStream, CoreError>, bool) {
     let Some(member) = dialer.member_tcp(index) else {
         return (
             index,
             Err(CoreError::RoutingPolicyOutboundNotFound(format!(
                 "autoselect member {index}"
             ))),
+            false,
         );
     };
-    let result = tokio::time::timeout(budget, member.dial_tcp(&router, &target)).await;
+    let result = match budget {
+        Some(budget) => tokio::time::timeout(budget, member.dial_tcp(&router, &target)).await,
+        None => Ok(member.dial_tcp(&router, &target).await),
+    };
     match result {
-        Ok(Ok(stream)) => (index, Ok(stream)),
-        Ok(Err(err)) => (index, Err(err)),
+        Ok(Ok(stream)) => (index, Ok(stream), false),
+        Ok(Err(err)) => (index, Err(err), false),
         Err(_) => (index, Err(CoreError::Transport(
             xray_transport::TransportError::Tcp(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "autoselect attempt budget exceeded",
             )),
-        ))),
+        )), true),
     }
 }
 
@@ -2165,8 +2237,17 @@ impl AutoselectRelay {
             let group = Arc::clone(&self.group);
             let conn_id = self.conn_id;
             tokio::spawn(async move {
+                // The cut must be prompt, not poke-dependent: `notified()`
+                // only fires when the group pokes (probe/outcome/traffic
+                // events), so a connection going stale ≥8 s after its
+                // member died could wait indefinitely for the next poke.
+                // A ~1 s tick re-checks the stall list, so the cut lands
+                // within ~1 s of the connection going stale.
                 loop {
-                    group.notified().await;
+                    tokio::select! {
+                        () = group.notified() => {}
+                        () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    }
                     if group.stalled_connection_ids().contains(&conn_id) {
                         let _ = stall_tx.send(true);
                         return;
@@ -2232,7 +2313,7 @@ impl AutoselectRelay {
                             match stream.write_all(&client_buf[..n]).await {
                                 Ok(()) => {}
                                 Err(_) => {
-                                    if !self.received && self.replay.replayable() {
+                                    if !self.received && self.replay.replayable(&self.target) {
                                         if self.retry().await {
                                             next_step += 1;
                                             let _ = next_step;
@@ -2251,7 +2332,7 @@ impl AutoselectRelay {
                         Ok(0) => {
                             // Member closed: a stream that died before any
                             // response may be retried onto another member.
-                            if !self.received && self.replay.replayable() {
+                            if !self.received && self.replay.replayable(&self.target) {
                                 if self.retry().await {
                                     continue 'outer;
                                 }
@@ -2278,7 +2359,7 @@ impl AutoselectRelay {
                             }
                         }
                         Err(_) => {
-                            if !self.received && self.replay.replayable() {
+                            if !self.received && self.replay.replayable(&self.target) {
                                 if self.retry().await {
                                     continue 'outer;
                                 }
@@ -2298,12 +2379,23 @@ impl AutoselectRelay {
     /// left (the relay must end).
     async fn retry(&mut self) -> bool {
         self.group.unregister_connection(self.conn_id);
+        // The member took the connection and died before any response:
+        // upstream records that as a Stall ("no response in time"), not
+        // a dial failure — the dial itself succeeded.
         self.group.record_outcome(
             self.member_index,
-            Outcome::DialFailure,
+            Outcome::Stall,
             Some("member stream died before first response"),
         );
         while self.tried.len() < self.plan.steps.len() {
+            // The last untried step gets no attempt budget (upstream
+            // `launch`: "The last member gets no budget").
+            let is_last = self.tried.len() + 1 == self.plan.steps.len();
+            let budget = if is_last {
+                None
+            } else {
+                Some(self.plan.attempt_budget)
+            };
             let index = self.plan.steps[self.tried.len()];
             self.tried.insert(index);
             match dial_autoselect_member(
@@ -2311,11 +2403,11 @@ impl AutoselectRelay {
                 self.dialer.clone(),
                 index,
                 self.target.clone(),
-                self.plan.attempt_budget,
+                budget,
             )
             .await
             {
-                (_, Ok(mut stream)) => {
+                (_, Ok(mut stream), _) => {
                     // Replay the buffered client bytes verbatim.
                     if !self.replay.bytes().is_empty() {
                         if stream.write_all(self.replay.bytes()).await.is_err() {
@@ -2333,9 +2425,14 @@ impl AutoselectRelay {
                     self.stream = Some(stream);
                     return true;
                 }
-                (i, Err(err)) => {
+                (i, Err(err), timed_out) => {
+                    let outcome = if timed_out {
+                        Outcome::Stall
+                    } else {
+                        Outcome::DialFailure
+                    };
                     self.group
-                        .record_outcome(i, Outcome::DialFailure, Some(&short_error(&err)));
+                        .record_outcome(i, outcome, Some(&short_error(&err)));
                 }
             }
         }
