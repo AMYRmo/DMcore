@@ -389,6 +389,7 @@ fn parse_xray_json_with_loader_and_limits(
         },
         selector_budget: SelectorBudget::default(),
         parsing_xhttp_download: false,
+        lenient_unknown_fields: false,
     };
     let config = parser.parse_config();
 
@@ -415,6 +416,10 @@ struct Parser<'a> {
     matcher_budget: MatcherBudget,
     selector_budget: SelectorBudget,
     parsing_xhttp_download: bool,
+    /// F-T9 passthrough: while one outbound is re-parsed leniently,
+    /// `reject_unknown_fields` is a no-op for that outbound's subtree
+    /// only. Set and cleared inside `parse_outbound`, nowhere else.
+    lenient_unknown_fields: bool,
 }
 
 impl Parser<'_> {
@@ -1068,7 +1073,74 @@ impl Parser<'_> {
         out
     }
 
+    /// Custom-outbound passthrough (F-T9): an outbound the strict surface
+    /// rejects *only* for unknown fields is re-parsed leniently — the
+    /// verbatim JSON the app's `custom-outbound` slot emits (tag forced,
+    /// everything else as-written) passes through with its known fields
+    /// typed and the unknown ones ignored, plus one warning naming them.
+    /// Value errors (bad types, bad values, unknown protocols) still fail
+    /// the config exactly as before, and every other subtree (inbounds,
+    /// routing, dns, policy, top level) stays strict: the exemption is
+    /// per-outbound and only ever triggers on unknown-field errors.
     fn parse_outbound(&mut self, outbound: &Value, index: usize) -> Option<OutboundConfig> {
+        let path = format!("$.outbounds[{index}]");
+        let checkpoint = self.diagnostics.len();
+        let strict = self.parse_outbound_strict(outbound, index);
+        let strict_errors: Vec<Diagnostic> = self.diagnostics[checkpoint..]
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == crate::DiagnosticSeverity::Error)
+            .cloned()
+            .collect();
+        if strict_errors.is_empty() {
+            return strict;
+        }
+        let Some(object) = outbound.as_object() else {
+            return strict;
+        };
+        let protocol_present = object
+            .get("protocol")
+            .and_then(Value::as_str)
+            .is_some_and(|protocol| !protocol.is_empty());
+        let tag_present = object
+            .get("tag")
+            .and_then(Value::as_str)
+            .is_some_and(|tag| !tag.is_empty());
+        let only_unknown_fields = strict_errors
+            .iter()
+            .all(|diagnostic| diagnostic.message.starts_with("unknown field `"));
+        if !protocol_present || !tag_present || !only_unknown_fields {
+            return strict;
+        }
+        let unknown_paths: Vec<String> = strict_errors
+            .iter()
+            .filter_map(|diagnostic| diagnostic.path.clone())
+            .collect();
+        self.diagnostics.truncate(checkpoint);
+        self.lenient_unknown_fields = true;
+        let lenient = self.parse_outbound_strict(outbound, index);
+        self.lenient_unknown_fields = false;
+        if self.diagnostics[checkpoint..]
+            .iter()
+            .any(|diagnostic| diagnostic.severity == crate::DiagnosticSeverity::Error)
+        {
+            // Not a clean passthrough after all: restore the strict
+            // diagnostics verbatim, so the failure reads exactly as it
+            // did before the exemption existed.
+            self.diagnostics.truncate(checkpoint);
+            self.diagnostics.extend(strict_errors);
+            return strict;
+        }
+        self.warning(
+            path,
+            format!(
+                "custom outbound passes through with unknown field(s) ignored: {}",
+                unknown_paths.join(", ")
+            ),
+        );
+        lenient
+    }
+
+    fn parse_outbound_strict(&mut self, outbound: &Value, index: usize) -> Option<OutboundConfig> {
         let path = format!("$.outbounds[{index}]");
         let Some(outbound) = outbound.as_object() else {
             self.error(path, "outbound must be an object");
@@ -3251,6 +3323,12 @@ impl Parser<'_> {
         let alpn = self
             .string_array_at(&tls, "alpn", format!("{tls_path}.alpn"))
             .unwrap_or_default();
+        let cipher_suites = parse_cipher_suites(
+            tls.get("cipherSuites"),
+            tls_path,
+            &mut self.diagnostics,
+        );
+        let curve_preferences = parse_comma_or_array_string(tls.get("curvePreferences"));
         let pinned_peer_cert_sha256 = parse_pinned_certs(
             tls.get("pinnedPeerCertSha256"),
             tls_path,
@@ -3272,6 +3350,8 @@ impl Parser<'_> {
             verify_peer_cert_by_name,
             allow_insecure,
             alpn,
+            cipher_suites,
+            curve_preferences,
             ech_config_list,
             ech_dialer_proxy,
             enable_session_resumption,
@@ -6761,6 +6841,49 @@ fn parse_address_port_strategy(value: Option<&str>) -> AddressPortStrategy {
     }
 }
 
+/// `tlsSettings.cipherSuites`: the Go fork's TLSConfig splits a string
+/// on `:` — the app emits the suites colon-joined — and an array of suite
+/// names is accepted too. A value of any other shape is a value error,
+/// never silently dropped.
+fn parse_cipher_suites(
+    value: Option<&Value>,
+    path: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<String> {
+    match value {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::String(text)) => text
+            .split(':')
+            .map(str::trim)
+            .filter(|suite| !suite.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        Some(Value::Array(values)) => {
+            let mut out = Vec::with_capacity(values.len());
+            for item in values {
+                match item {
+                    Value::String(item) => out.push(item.clone()),
+                    _ => {
+                        diagnostics.push(Diagnostic::error(
+                            format!("{path}.cipherSuites"),
+                            "cipherSuites must be a colon-separated string or an array of strings",
+                        ));
+                        return Vec::new();
+                    }
+                }
+            }
+            out
+        }
+        Some(_) => {
+            diagnostics.push(Diagnostic::error(
+                format!("{path}.cipherSuites"),
+                "cipherSuites must be a colon-separated string or an array of strings",
+            ));
+            Vec::new()
+        }
+    }
+}
+
 fn parse_pinned_certs(
     value: Option<&Value>,
     path: &str,
@@ -7179,6 +7302,12 @@ impl Parser<'_> {
     }
 
     fn reject_unknown_fields(&mut self, value: &Value, path: &str, table: &surface::ObjectFields) {
+        // F-T9: during a custom-outbound lenient re-parse, unknown fields
+        // in this outbound's subtree are ignored (and reported once as a
+        // warning by the caller), never errors.
+        if self.lenient_unknown_fields {
+            return;
+        }
         surface::reject_unknown_fields(&mut self.diagnostics, value, path, table);
     }
 
