@@ -2402,6 +2402,17 @@ pub struct TlsSettings {
     pub verify_peer_cert_by_name: Vec<String>,
     pub allow_insecure: bool,
     pub alpn: Vec<String>,
+    /// `tlsSettings.cipherSuites`, verbatim as emitted by the app: a
+    /// colon-joined string (the Go fork splits it on `:`) or an array of
+    /// suite names. The transport half — carrying this into
+    /// `TlsClientConfig` and honouring it in the TLS handshake — is still
+    /// open (same as `enable_session_resumption`, audit-1029 m1); this
+    /// field is the parser/model side of that plumbing.
+    pub cipher_suites: Vec<String>,
+    /// `tlsSettings.curvePreferences`, an array of curve names (a
+    /// comma-separated string is accepted too). Same transport-half caveat
+    /// as `cipher_suites`.
+    pub curve_preferences: Vec<String>,
     pub ech_config_list: Option<String>,
     pub ech_dialer_proxy: Option<String>,
     /// `tlsSettings.enableSessionResumption`, verbatim. `None` means the
