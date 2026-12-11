@@ -56,6 +56,10 @@ use xray_routing::{Network, Target, TargetAddr};
 use zeroize::Zeroizing;
 
 use crate::quic::H3QuicConfig;
+use crate::quic_carrier::{
+    connect_quic_transport_candidates, keep_quic_endpoint_alive, move_udp_carrier,
+    CarrierSocket, H3ConnectConfig, H3Error,
+};
 use crate::XhttpXmuxPolicy;
 use crate::{BoxedTransportStream, TlsClientConfig, TransportDialer, TransportError, TransportStream};
 
@@ -4242,9 +4246,9 @@ impl ServiceDialer {
 
     /// A QUIC connection for `url`'s host, as XHTTP's HTTP/3 dial makes
     /// one: to the fronting address or the host, the server name the host's
-    /// unless the stream names one. A `realm` rendezvous runs the
-    /// connection on the introduced socket; a UDP hop or any UDP mask
-    /// refuses, as there is no masked-QUIC carrier in the flat modules.
+    /// unless the stream names one. The dial goes through the shared
+    /// masked-QUIC carrier, so a UDP hop, a `realm` rendezvous and the
+    /// UDP masks ride on it exactly as they do for XHTTP H3.
     async fn connect_h3(
         &self,
         url: &ServiceUrl,
@@ -4257,23 +4261,6 @@ impl ServiceDialer {
                 "a storage over HTTP/3 cannot go through another outbound".to_owned(),
             ));
         }
-        if quic.udp_hop.is_active() {
-            return Err(ServiceError::Request(
-                "a storage over HTTP/3 does not support quicParams.udpHop in this build"
-                    .to_owned(),
-            ));
-        }
-        if quic.udp_noise.is_some()
-            || quic.udp_header_custom.is_some()
-            || quic.udp_sudoku.is_some()
-            || quic.udp_xdns.is_some()
-            || quic.udp_xicmp.is_some()
-            || quic.udp_salamander.is_some()
-        {
-            return Err(ServiceError::Request(
-                "a storage over HTTP/3 does not support UDP masks in this build".to_owned(),
-            ));
-        }
         let candidates = self.candidates(&target).await?;
         let mut tls = self.tls.clone();
         if tls.server_name.is_empty() {
@@ -4283,76 +4270,40 @@ impl ServiceDialer {
             .dialer
             .h3_dial_material(&crate::ConnectorConfig::Tls(tls), quic.chrome_parrot)
             .map_err(transport_error)?;
-        let quic_config = quic
-            .to_quic_config(&material.server_name, b"h3")
-            .map_err(transport_error)?;
-        let (client_config, switch) = crate::quic::quinn_client_config_switched(
-            Arc::clone(&material.tls_config),
-            &quic_config,
-        )
-        .map_err(transport_error)?;
-        let dial = async {
-            if let Some(realm) = &quic.udp_realm {
-                let env = self.dialer.realm_env();
-                let udp = crate::realm::RealmUdp::open(
-                    realm.family,
-                    material.socket_protector.as_deref(),
-                )
-                .map_err(transport_error)?;
-                let peer = crate::realm::establish(&udp, realm, &env)
-                    .await
-                    .map_err(net_error)?;
-                let socket = udp.into_std().map_err(net_error)?;
-                let mut endpoint = quinn::Endpoint::new(
-                    crate::quic::endpoint_config_for(&quic_config),
-                    None,
-                    socket,
-                    Arc::new(quinn::TokioRuntime),
-                )
-                .map_err(net_error)?;
-                endpoint.set_default_client_config(client_config);
-                let connection = endpoint
-                    .connect(peer, &material.server_name)
-                    .map_err(net_error)?
-                    .await
-                    .map_err(net_error)?;
-                Ok::<(quinn::Endpoint, quinn::Connection), ServiceError>((endpoint, connection))
-            } else {
-                let mut last_error = None;
-                for addr in &candidates {
-                    match crate::quic::connect_quic(
-                        *addr,
-                        &material.server_name,
-                        client_config.clone(),
-                        material.socket_protector.as_deref(),
-                        &quic_config,
-                    )
-                    .await
-                    {
-                        Ok(connection) => {
-                            let endpoint = connection.endpoint().clone();
-                            let inner = connection.inner().clone();
-                            return Ok((endpoint, inner));
-                        }
-                        Err(error) => last_error = Some(error),
-                    }
-                }
-                Err(last_error.map(transport_error).unwrap_or_else(|| {
-                    ServiceError::Network(format!("no address for {}", url.hostname))
-                }))
-            }
+        let connect_config = H3ConnectConfig {
+            // The candidate race overwrites this per candidate; the
+            // first is the placeholder for the single-candidate path.
+            remote_addr: candidates.first().copied().ok_or_else(|| {
+                ServiceError::Network(format!("no address for {}", url.hostname))
+            })?,
+            server_name: material.server_name,
+            tls_config: material.tls_config,
+            socket_protector: material.socket_protector.clone(),
+            quic: quic.clone(),
+            realm: quic.udp_realm.as_ref().map(|_| self.dialer.realm_env()),
+            network_changes: Some(self.dialer.network_changes().clone()),
         };
-        let (_endpoint, connection) = tokio::time::timeout(STALL_TIMEOUT, dial)
+        let dial = connect_quic_transport_candidates(connect_config, b"h3", &candidates, None);
+        let (endpoint, connection, _, wire_peer) = tokio::time::timeout(STALL_TIMEOUT, dial)
             .await
-            .map_err(|_| ServiceError::Stalled)??;
-        // The handshake is complete: install the congestion controller
-        // the flat config could not express up front (Brutal at its
-        // fixed rate, or Xray's BBR profile for `brutal`/profiled BBR),
-        // instead of silently running quinn BBR. No switch means the
-        // built-in controller already is the configured one.
-        if let (Some(switch), Some(installed)) = (&switch, quic.installed_controller(None)) {
-            switch.install(installed);
-        }
+            .map_err(|_| ServiceError::Stalled)?
+            .map_err(|error| match error {
+                H3Error::Transport(inner) => transport_error(inner),
+                other => ServiceError::Request(other.to_string()),
+            })?;
+        // The hop task moves the carrier to a fresh socket at every
+        // `udphop` interval and on every network change; the endpoint is
+        // held until the connection closes, as XHTTP H3 holds it.
+        let hop = move_udp_carrier(
+            &endpoint,
+            &connection,
+            quic.hop_carrier(),
+            material.socket_protector,
+            wire_peer,
+            CarrierSocket::Streams,
+            Some(self.dialer.network_changes()),
+        );
+        keep_quic_endpoint_alive(endpoint, &connection, hop);
         H3Client::connect(connection).await
     }
 
