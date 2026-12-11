@@ -20,7 +20,8 @@ use crate::happy_eyeballs::{
 use crate::kcp::KcpConfig;
 use crate::quic::{H3Congestion, H3QuicConfig};
 use crate::quic_carrier::{
-    connect_quic_transport_candidates, move_udp_carrier, CarrierSocket, H3ConnectConfig,
+    connect_quic_transport_candidates, keep_quic_endpoint_alive, move_udp_carrier,
+    CarrierSocket, H3ConnectConfig,
 };
 use crate::utls_tls::TlsAlpnPolicy;
 use crate::websocket::{connect_httpupgrade, connect_websocket, HttpUpgradeConfig, WebSocketConfig};
@@ -1619,25 +1620,6 @@ impl FlatXhttpCarrierDialer for XhttpCarrierDialer {
             )
             .await
     }
-}
-
-/// A quinn connection dies with its endpoint's socket, and the flat H3
-/// session keeps only the connection. Hold the endpoint in a task until
-/// the connection closes, so the session outlives the dial; abort the
-/// in-flight hop task with it, so no task outlives the session it moves.
-fn keep_quic_endpoint_alive(
-    endpoint: quinn::Endpoint,
-    connection: &quinn::Connection,
-    hop: Option<tokio::task::JoinHandle<()>>,
-) {
-    let watch = connection.clone();
-    tokio::spawn(async move {
-        let _endpoint = endpoint;
-        watch.closed().await;
-        if let Some(hop) = hop {
-            hop.abort();
-        }
-    });
 }
 
 /// One logical XHTTP stream whose legs dial independently: reads come
