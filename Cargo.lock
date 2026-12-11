@@ -7248,7 +7248,7 @@ dependencies = [
 
 [[package]]
 name = "xray-aether"
-version = "0.11.2"
+version = "0.11.3"
 dependencies = [
  "aether",
  "libc",
@@ -7259,7 +7259,7 @@ dependencies = [
 
 [[package]]
 name = "xray-bench"
-version = "0.11.2"
+version = "0.11.3"
 dependencies = [
  "async-trait",
  "bytes",
@@ -7284,7 +7284,7 @@ dependencies = [
 
 [[package]]
 name = "xray-cli"
-version = "0.11.2"
+version = "0.11.3"
 dependencies = [
  "libc",
  "serde_json",
@@ -7296,7 +7296,7 @@ dependencies = [
 
 [[package]]
 name = "xray-config"
-version = "0.11.2"
+version = "0.11.3"
 dependencies = [
  "base64 0.23.1",
  "libc",
@@ -7316,7 +7316,7 @@ dependencies = [
 
 [[package]]
 name = "xray-core-rs"
-version = "0.11.2"
+version = "0.11.3"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -7355,7 +7355,7 @@ dependencies = [
 
 [[package]]
 name = "xray-ffi"
-version = "0.11.2"
+version = "0.11.3"
 dependencies = [
  "bytes",
  "libc",
@@ -7372,7 +7372,7 @@ dependencies = [
 
 [[package]]
 name = "xray-proxy"
-version = "0.11.2"
+version = "0.11.3"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -7399,7 +7399,7 @@ dependencies = [
 
 [[package]]
 name = "xray-routing"
-version = "0.11.2"
+version = "0.11.3"
 dependencies = [
  "aho-corasick",
  "bytes",
@@ -7409,7 +7409,7 @@ dependencies = [
 
 [[package]]
 name = "xray-runtime"
-version = "0.11.2"
+version = "0.11.3"
 dependencies = [
  "thiserror 2.0.21",
  "tokio",
@@ -7434,7 +7434,7 @@ dependencies = [
 
 [[package]]
 name = "xray-transport"
-version = "0.11.2"
+version = "0.11.3"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -7483,7 +7483,7 @@ dependencies = [
 
 [[package]]
 name = "xray-tun"
-version = "0.11.2"
+version = "0.11.3"
 dependencies = [
  "bytes",
  "libc",
@@ -7494,11 +7494,11 @@ dependencies = [
 
 [[package]]
 name = "xray-utls"
-version = "0.11.2"
+version = "0.11.3"
 
 [[package]]
 name = "xray-vless-encryption"
-version = "0.11.2"
+version = "0.11.3"
 dependencies = [
  "aes",
  "aws-lc-rs",
@@ -7515,7 +7515,7 @@ dependencies = [
 
 [[package]]
 name = "xray-wireguard"
-version = "0.11.2"
+version = "0.11.3"
 dependencies = [
  "base64 0.23.1",
  "bytes",
