@@ -38,7 +38,7 @@
 //! length and ignores trailing bytes.
 
 use bytes::BytesMut;
-use rand::{Rng, RngCore};
+use rand::Rng;
 use std::borrow::Cow;
 
 use crate::packet::Packet;
