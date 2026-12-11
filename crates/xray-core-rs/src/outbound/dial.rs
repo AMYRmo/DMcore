@@ -37,7 +37,6 @@ use xray_config::{
 };
 use xray_proxy::BoxedStream;
 use xray_routing::{Target, TargetAddr};
-use xray_transport::fragment::{FragmentPackets, TcpFragmentConfig};
 use xray_transport::grpc::GrpcTransport;
 use xray_transport::header_custom::{
     CustomArg, CustomExpr, CustomItem, HeaderCustomTcpConfig, HeaderCustomUdpConfig,
@@ -54,8 +53,8 @@ use xray_transport::xdns::{XdnsConfig, XdnsDomain, XdnsResolver};
 use xray_transport::xicmp::XicmpConfig;
 use xray_transport::{
     connect_httpupgrade, connect_websocket, grpc, xhttp, BoxedTransportStream, ConnectorConfig,
-    DnsResolver, GrpcConfig, H3BbrProfile, H3Congestion, H3QuicConfig, HappyEyeballsConfig,
-    KcpConfig,
+    DnsResolver, FragmentPackets, GrpcConfig, H3BbrProfile, H3Congestion, H3QuicConfig,
+    HappyEyeballsConfig, KcpConfig, TcpFragmentConfig,
     HttpUpgradeConfig, RealityClientConfig, TlsClientConfig, TransportDialer, TransportError,
     TransportLayer, WebSocketConfig, XdriveConfig, XdriveHttpConfig, XdriveS3,
     XdriveStorageConfig, XdriveTemplate, XdriveTransport, XdriveTuning, XhttpConfig,
