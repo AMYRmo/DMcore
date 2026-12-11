@@ -614,7 +614,10 @@ fn build_client_config(
         // Unshaped: the stack's own ClientHello on ring, resumption kept
         // unless `enableSessionResumption` says otherwise.
         let mut client_config = client_config_with_provider(
-            Arc::new(unshaped_provider(&config.cipher_suites, &config.curve_preferences)),
+            Arc::new(unshaped_provider(
+                &config.cipher_suites,
+                &config.curve_preferences,
+            )),
             config.allow_insecure,
             &config.pinned_peer_cert_sha256,
             &config.verify_peer_cert_by_name,
@@ -693,7 +696,10 @@ fn build_client_config(
 /// selects and orders the key-exchange groups. Unknown names are
 /// skipped; a list that matches nothing leaves the provider default, so a
 /// typo can never produce a provider that cannot handshake at all.
-pub(crate) fn unshaped_provider(cipher_suites: &[String], curve_preferences: &[String]) -> CryptoProvider {
+pub(crate) fn unshaped_provider(
+    cipher_suites: &[String],
+    curve_preferences: &[String],
+) -> CryptoProvider {
     let mut provider = crypto::ring::default_provider();
     let wanted_suites: Vec<String> = cipher_suites
         .iter()
@@ -713,14 +719,21 @@ pub(crate) fn unshaped_provider(cipher_suites: &[String], curve_preferences: &[S
             .collect();
         if !tls12_selected.is_empty() {
             provider.cipher_suites.retain(|suite| {
-                matches!(suite, rustls::SupportedCipherSuite::Tls13(_)) || tls12_selected.contains(suite)
+                matches!(suite, rustls::SupportedCipherSuite::Tls13(_))
+                    || tls12_selected.contains(suite)
             });
         }
     }
     let mut groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup> = Vec::new();
     for name in curve_preferences {
-        let Some(wanted) = named_group_for(name) else { continue };
-        if let Some(group) = provider.kx_groups.iter().find(|group| group.name() == wanted) {
+        let Some(wanted) = named_group_for(name) else {
+            continue;
+        };
+        if let Some(group) = provider
+            .kx_groups
+            .iter()
+            .find(|group| group.name() == wanted)
+        {
             if !groups.iter().any(|g| g.name() == wanted) {
                 groups.push(*group);
             }
@@ -1273,7 +1286,10 @@ mod tls_knob_tests {
             .filter(|s| matches!(s, rustls::SupportedCipherSuite::Tls12(_)))
             .collect();
         assert_eq!(tls12.len(), 1);
-        assert!(p.cipher_suites.iter().any(|s| matches!(s, rustls::SupportedCipherSuite::Tls13(_))));
+        assert!(p
+            .cipher_suites
+            .iter()
+            .any(|s| matches!(s, rustls::SupportedCipherSuite::Tls13(_))));
     }
 
     #[test]
@@ -1288,6 +1304,9 @@ mod tls_knob_tests {
     fn curve_preferences_select_and_order() {
         let p = unshaped_provider(&[], &["CurveP256".to_owned(), "X25519".to_owned()]);
         let names: Vec<_> = p.kx_groups.iter().map(|g| g.name()).collect();
-        assert_eq!(names, vec![rustls::NamedGroup::secp256r1, rustls::NamedGroup::X25519]);
+        assert_eq!(
+            names,
+            vec![rustls::NamedGroup::secp256r1, rustls::NamedGroup::X25519]
+        );
     }
 }
