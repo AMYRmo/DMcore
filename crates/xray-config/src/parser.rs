@@ -3941,8 +3941,32 @@ impl Parser<'_> {
             .optional_string_at(&settings, "auth", format!("{path}.auth"))
             .unwrap_or("")
             .to_owned();
+        // `pinSHA256`: one SHA-256 hex digest of the peer's leaf
+        // certificate (separators stripped); anything else is a
+        // config error, not a silent ignore.
+        let pin_sha256 = match self.optional_string_at(&settings, "pinSHA256", format!("{path}.pinSHA256")) {
+            Some(text) => {
+                let cleaned: String = text.chars().filter(|c| *c != ':' && *c != '-').collect();
+                match decode_hex(&cleaned) {
+                    Some(bytes) if bytes.len() == 32 => {
+                        let mut digest = [0_u8; 32];
+                        digest.copy_from_slice(&bytes);
+                        Some(digest)
+                    }
+                    _ => {
+                        self.error(
+                            format!("{path}.pinSHA256"),
+                            "pinSHA256 must be one SHA-256 hex digest (64 hex characters)",
+                        );
+                        return None;
+                    }
+                }
+            }
+            None => None,
+        };
         Some(HysteriaSettings {
             auth: zeroize::Zeroizing::new(auth),
+            pin_sha256,
             salamander_password: None,
             gecko_packet_size: None,
         })
