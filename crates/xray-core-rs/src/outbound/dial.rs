@@ -577,6 +577,8 @@ fn xdrive_http_config(
             ech_config_list: None,
             ech_dialer_proxy: None,
             enable_session_resumption: None,
+            cipher_suites: Vec::new(),
+            curve_preferences: Vec::new(),
         },
         StreamSecurity::Reality(_) => {
             return Err(CoreError::InvalidXdriveConfiguration(
@@ -730,6 +732,8 @@ pub fn tls_client_config(tls: &TlsSettings, server_hint: &str) -> TlsClientConfi
         ech_config_list: tls.ech_config_list.clone(),
         ech_dialer_proxy: tls.ech_dialer_proxy.clone(),
         enable_session_resumption: tls.enable_session_resumption,
+        cipher_suites: tls.cipher_suites.clone(),
+        curve_preferences: tls.curve_preferences.clone(),
     }
 }
 

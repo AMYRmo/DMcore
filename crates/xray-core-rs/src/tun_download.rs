@@ -70,6 +70,8 @@ pub async fn download_geodata(
         ech_config_list: None,
         ech_dialer_proxy: None,
         enable_session_resumption: None,
+        cipher_suites: Vec::new(),
+        curve_preferences: Vec::new(),
     });
     let mut stream = tokio::time::timeout(
         GEODATA_DOWNLOAD_TIMEOUT,

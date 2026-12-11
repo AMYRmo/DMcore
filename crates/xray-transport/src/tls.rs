@@ -614,7 +614,7 @@ fn build_client_config(
         // Unshaped: the stack's own ClientHello on ring, resumption kept
         // unless `enableSessionResumption` says otherwise.
         let mut client_config = client_config_with_provider(
-            Arc::new(crypto::ring::default_provider()),
+            Arc::new(unshaped_provider(&config.cipher_suites, &config.curve_preferences)),
             config.allow_insecure,
             &config.pinned_peer_cert_sha256,
             &config.verify_peer_cert_by_name,
@@ -681,6 +681,86 @@ fn build_client_config(
         false,
     )));
     Ok(client_config)
+}
+
+/// The unshaped path's ring provider with `tlsSettings.cipherSuites` and
+/// `tlsSettings.curvePreferences` applied (previously parsed but never
+/// reached the handshake).
+///
+/// Semantics follow Go's crypto/tls, which Xray configures from the same
+/// fields: `cipherSuites` restricts the TLS 1.2 suites only (TLS 1.3
+/// suites are not configurable in Go and stay on); `curvePreferences`
+/// selects and orders the key-exchange groups. Unknown names are
+/// skipped; a list that matches nothing leaves the provider default, so a
+/// typo can never produce a provider that cannot handshake at all.
+pub(crate) fn unshaped_provider(cipher_suites: &[String], curve_preferences: &[String]) -> CryptoProvider {
+    let mut provider = crypto::ring::default_provider();
+    let wanted_suites: Vec<String> = cipher_suites
+        .iter()
+        .map(|name| normalize_tls_name(name))
+        .filter(|name| !name.is_empty())
+        .collect();
+    if !wanted_suites.is_empty() {
+        let tls12_selected: Vec<_> = provider
+            .cipher_suites
+            .iter()
+            .copied()
+            .filter(|suite| matches!(suite, rustls::SupportedCipherSuite::Tls12(_)))
+            .filter(|suite| {
+                let name = normalize_tls_name(&format!("{:?}", suite.suite()));
+                wanted_suites.contains(&name)
+            })
+            .collect();
+        if !tls12_selected.is_empty() {
+            provider.cipher_suites.retain(|suite| {
+                matches!(suite, rustls::SupportedCipherSuite::Tls13(_)) || tls12_selected.contains(suite)
+            });
+        }
+    }
+    let mut groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup> = Vec::new();
+    for name in curve_preferences {
+        let Some(wanted) = named_group_for(name) else { continue };
+        if let Some(group) = provider.kx_groups.iter().find(|group| group.name() == wanted) {
+            if !groups.iter().any(|g| g.name() == wanted) {
+                groups.push(*group);
+            }
+        }
+    }
+    if !groups.is_empty() {
+        provider.kx_groups = groups;
+    }
+    provider
+}
+
+/// Upper-case, no separators: `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`,
+/// `tls-ecdhe-rsa-with-aes-128-gcm-sha256` and rustls' Debug spelling
+/// compare equal. TLS 1.3 names (`TLS_AES_128_GCM_SHA256` in Go,
+/// `TLS13_AES_128_GCM_SHA256` in rustls) normalise to the same key.
+fn normalize_tls_name(name: &str) -> String {
+    let upper: String = name
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    let mut key = upper.replacen("TLS13", "TLS", 1);
+    // Go also spells the ChaCha suites without the trailing hash.
+    if key.ends_with("POLY1305") {
+        key.push_str("SHA256");
+    }
+    key
+}
+
+/// Go curve names (as Xray accepts them) to rustls named groups.
+fn named_group_for(name: &str) -> Option<rustls::NamedGroup> {
+    match normalize_tls_name(name).as_str() {
+        "X25519" => Some(rustls::NamedGroup::X25519),
+        "CURVEP256" | "P256" | "SECP256R1" => Some(rustls::NamedGroup::secp256r1),
+        "CURVEP384" | "P384" | "SECP384R1" => Some(rustls::NamedGroup::secp384r1),
+        "CURVEP521" | "P521" | "SECP521R1" => Some(rustls::NamedGroup::secp521r1),
+        "X25519MLKEM768" => Some(rustls::NamedGroup::X25519MLKEM768),
+        _ => None,
+    }
 }
 
 fn reject_custom_verification_with_prebuilt_config(
@@ -1178,4 +1258,36 @@ pub fn plain_tls_client_hello_bytes(config: &TlsClientConfig) -> Result<Vec<u8>,
     Err(TransportError::TlsConfig(
         "could not capture a ClientHello from the TLS config".to_owned(),
     ))
+}
+
+#[cfg(test)]
+mod tls_knob_tests {
+    use super::*;
+
+    #[test]
+    fn cipher_suites_restrict_tls12_only() {
+        let p = unshaped_provider(&["TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256".to_owned()], &[]);
+        let tls12: Vec<_> = p
+            .cipher_suites
+            .iter()
+            .filter(|s| matches!(s, rustls::SupportedCipherSuite::Tls12(_)))
+            .collect();
+        assert_eq!(tls12.len(), 1);
+        assert!(p.cipher_suites.iter().any(|s| matches!(s, rustls::SupportedCipherSuite::Tls13(_))));
+    }
+
+    #[test]
+    fn unknown_names_keep_defaults() {
+        let base = crypto::ring::default_provider();
+        let p = unshaped_provider(&["NOPE".to_owned()], &["NOPE".to_owned()]);
+        assert_eq!(p.cipher_suites.len(), base.cipher_suites.len());
+        assert_eq!(p.kx_groups.len(), base.kx_groups.len());
+    }
+
+    #[test]
+    fn curve_preferences_select_and_order() {
+        let p = unshaped_provider(&[], &["CurveP256".to_owned(), "X25519".to_owned()]);
+        let names: Vec<_> = p.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(names, vec![rustls::NamedGroup::secp256r1, rustls::NamedGroup::X25519]);
+    }
 }

@@ -201,6 +201,16 @@ pub struct TlsClientConfig {
     /// would carry `pre_shared_key` outside the fingerprint's shape —
     /// so a fingerprinted member never resumes, whatever this says.
     pub enable_session_resumption: Option<bool>,
+    /// `tlsSettings.cipherSuites`: Go/Xray suite names. Honoured on the
+    /// unshaped path only, and like Go's crypto/tls (which Xray uses) it
+    /// restricts the TLS 1.2 suites; TLS 1.3 suites are not configurable
+    /// there and stay enabled. A fingerprinted (shaped) hello keeps the
+    /// profile's suites, as Xray does with uTLS. Empty = stack default.
+    pub cipher_suites: Vec<String>,
+    /// `tlsSettings.curvePreferences`: Go/Xray curve names, in preference
+    /// order (X25519, CurveP256, CurveP384, X25519MLKEM768). Unshaped path
+    /// only, same as `cipher_suites`. Empty = stack default.
+    pub curve_preferences: Vec<String>,
     /// `tlsSettings.echSockopt.dialerProxy`: the tag of the outbound the
     /// ECH config fetch is sent through when `ech_config_list` is a DNS
     /// URL. `None` means the fetch goes direct. It never reaches rustls:
