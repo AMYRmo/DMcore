@@ -1241,6 +1241,9 @@ pub struct HysteriaOutboundSettings {
 #[derive(Clone, PartialEq, Eq)]
 pub struct HysteriaSettings {
     pub auth: zeroize::Zeroizing<String>,
+    /// `pinSHA256`: a single SHA-256 hex digest of the peer's leaf
+    /// certificate, pinned alongside the TLS-settings pins (F-T6).
+    pub pin_sha256: Option<[u8; 32]>,
     /// The single supported `finalmask.udp` mask, consumed by this carrier.
     pub salamander_password: Option<zeroize::Zeroizing<String>>,
     /// Salamander's `packetSize` when its upper bound is positive, which
@@ -1252,6 +1255,7 @@ impl fmt::Debug for HysteriaSettings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HysteriaSettings")
             .field("auth", &"<redacted>")
+            .field("pin_sha256", &self.pin_sha256.is_some())
             .field("salamander", &self.salamander_password.is_some())
             .field("gecko_packet_size", &self.gecko_packet_size)
             .finish()
@@ -1262,6 +1266,7 @@ impl Default for HysteriaSettings {
     fn default() -> Self {
         Self {
             auth: zeroize::Zeroizing::new(String::new()),
+            pin_sha256: None,
             salamander_password: None,
             gecko_packet_size: None,
         }
