@@ -33,7 +33,7 @@ use rand::{SeedableRng, rngs::StdRng};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{self};
-use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::ops::BitOrAssign;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -623,7 +623,7 @@ impl<T: DeviceTransports> DeviceState<T> {
             return udp.send_to(packet, destination).await;
         }
         let mut rng = StdRng::from_os_rng();
-        if AmneziaParams::is_handshake_init(packet.as_bytes()) {
+        if AmneziaParams::is_handshake_init(packet.as_ref()) {
             for junk in amnezia.junk_train(&mut rng) {
                 udp.send_to(
                     Packet::from_bytes(BytesMut::from(junk.as_slice())),
@@ -632,7 +632,7 @@ impl<T: DeviceTransports> DeviceState<T> {
                 .await?;
             }
         }
-        let encoded = amnezia.encode_packet(packet.as_bytes(), &mut rng);
+        let encoded = amnezia.encode_packet(packet.as_ref(), &mut rng);
         match encoded {
             Cow::Borrowed(_) => udp.send_to(packet, destination).await,
             Cow::Owned(bytes) => {
