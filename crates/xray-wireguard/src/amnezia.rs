@@ -132,7 +132,7 @@ impl AmneziaConfig {
                 4u32,
             ),
         ];
-        for (field, header, standard) in headers {
+        for &(field, header, standard) in headers.iter() {
             if header.start > header.end {
                 return Err(bad(field, "range start must not exceed end".to_owned()));
             }
