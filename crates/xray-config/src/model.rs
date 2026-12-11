@@ -1346,7 +1346,7 @@ impl WireguardAmneziaSettings {
                 4u32,
             ),
         ];
-        for (field, header, standard) in headers {
+        for &(field, header, standard) in headers.iter() {
             if header.start > header.end {
                 return Err(format!("{field}: range start must not exceed end"));
             }
