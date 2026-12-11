@@ -12,6 +12,9 @@
 
 //! Noise protocol implementation for WireGuard cryptographic handshakes and sessions.
 
+/// AmneziaWG 3.1 packet framing (magic headers, junk prefixes,
+/// junk trains). See [`amnezia`] for the wire format.
+pub mod amnezia;
 /// Error types for WireGuard protocol operations.
 pub mod errors;
 /// WireGuard handshake implementation using the Noise protocol.
