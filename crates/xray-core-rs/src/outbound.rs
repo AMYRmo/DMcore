@@ -1126,12 +1126,23 @@ impl HysteriaHandle {
             xray_config::StreamSecurity::Tls(tls) => {
                 let mut config = dial::tls_client_config(tls, &server_name);
                 config.alpn = vec!["h3".to_owned()];
+                // `pinSHA256` pins the leaf directly, alongside the
+                // TLS-settings pins (deduped).
+                if let Some(digest) = self.settings.pin_sha256 {
+                    if !config.pinned_peer_cert_sha256.contains(&digest) {
+                        config.pinned_peer_cert_sha256.push(digest);
+                    }
+                }
                 config
             }
             _ => TlsClientConfig {
                 server_name,
                 allow_insecure: false,
-                pinned_peer_cert_sha256: Vec::new(),
+                pinned_peer_cert_sha256: self
+                    .settings
+                    .pin_sha256
+                    .map(|digest| vec![digest])
+                    .unwrap_or_default(),
                 verify_peer_cert_by_name: Vec::new(),
                 alpn: vec!["h3".to_owned()],
                 fingerprint: None,
@@ -1149,19 +1160,35 @@ impl HysteriaHandle {
             self.settings.auth.as_str().to_owned(),
         );
         config.limits = self.limits.clone();
+        // The carrier's remaining masks come from the stream's
+        // `finalmask.udp` settings, converted in `dial` (the same
+        // converters the QUIC carriers use). Port-hopping (`udphop`)
+        // runs in the transport carrier too: its config comes from the
+        // same QUIC params the proxy's `UdpHop` reads
+        // (`hysteria_udp_hop_config` below). Inactive when port-hopping
+        // is not configured.
         config.carrier = HysteriaCarrierConfig {
-            salamander_password: self.settings.salamander_password.clone().map(Arc::new),
+            salamander_password: self
+                .settings
+                .salamander_password
+                .as_ref()
+                .map(|password| Arc::new(password.clone())),
             gecko: self
                 .settings
                 .gecko_packet_size
                 .as_ref()
                 .and_then(|range| GeckoPacketSize::new(range.from as u16, range.to as u16)),
-            // Port-hopping (`udphop`) runs in the transport carrier: its
-            // config comes from the same QUIC params the proxy's `UdpHop`
-            // reads (`hysteria_udp_hop_config` below). Inactive when
-            // port-hopping is not configured.
             udp_hop: hysteria_udp_hop_config(&self.stream),
-            ..HysteriaCarrierConfig::default()
+            noise: self.stream.udp_noise.as_ref().map(dial::udp_noise_config),
+            header_custom: self
+                .stream
+                .udp_header_custom
+                .as_ref()
+                .map(dial::header_custom_udp_carrier),
+            sudoku: self.stream.udp_sudoku.as_ref().map(dial::sudoku_carrier),
+            xdns: self.stream.udp_xdns.as_ref().map(dial::xdns_config),
+            realm: self.stream.udp_realm.as_ref().map(dial::realm_config),
+            xicmp: self.stream.udp_xicmp.as_ref().map(dial::xicmp_config),
         };
         config
     }
@@ -3243,9 +3270,7 @@ impl OutboundFactory {
                         matches!(
                             outbound.stream.transport,
                             StreamTransport::Hysteria(_)
-                                | StreamTransport::Kcp(_)
                                 | StreamTransport::Masque(_)
-                                | StreamTransport::Xdrive(_)
                         )
                     });
                 if unsupported {
