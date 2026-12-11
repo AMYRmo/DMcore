@@ -80,7 +80,13 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
+use crate::hysteria::carrier::CarrierSession;
 use crate::quic::H3QuicConfig;
+use crate::quic_carrier::{
+    connect_quic_transport_with_datagrams, move_udp_carrier, CarrierSocket, H3ConnectConfig,
+    H3Error,
+};
+use crate::quic_congestion::ControllerSwitch;
 use crate::{SocketProtector, TlsClientConfig, TlsConnector, TransportError, WarpTls};
 
 /// Xray's `MinPacketSize`: the packets a tunnel must carry, and the MTU of
@@ -2911,24 +2917,6 @@ pub async fn dial_h3(
     mut config: MasqueH3Config,
     tls: &TlsConnector,
 ) -> Result<MasqueTunnel, MasqueError> {
-    // The hop carrier and the UDP masks on H3 live in the dialer wave's
-    // masked-QUIC carrier; failing closed beats silently dialling plain.
-    if config.quic.udp_hop.is_active() {
-        return Err(MasqueError::Dial(
-            "MASQUE over HTTP/3 does not support quicParams.udpHop in this build".to_owned(),
-        ));
-    }
-    if config.quic.udp_noise.is_some()
-        || config.quic.udp_header_custom.is_some()
-        || config.quic.udp_sudoku.is_some()
-        || config.quic.udp_xdns.is_some()
-        || config.quic.udp_xicmp.is_some()
-        || config.quic.udp_salamander.is_some()
-    {
-        return Err(MasqueError::Dial(
-            "MASQUE over HTTP/3 does not support UDP masks in this build".to_owned(),
-        ));
-    }
     // The connection-ID length MASQUE/WARP expect when the config does
     // not name one: 4 bytes for MASQUE, 20 for WARP. It reaches the
     // endpoint through `QuicConfig` instead of being recorded and
@@ -2948,76 +2936,64 @@ pub async fn dial_h3(
         None => tls.quic_client_config_for(&config.tls, b"h3"),
     }
     .map_err(|error| MasqueError::Dial(error.to_string()))?;
-    let quic = config
-        .quic
-        .to_quic_config(&config.tls.server_name, b"h3")
-        .map_err(|error| MasqueError::Dial(error.to_string()))?;
-    let (client_config, switch) = crate::quic::quinn_client_config_with_datagrams_switched(
-        rustls_config,
-        &quic,
-        (
+    // The dial goes through the shared masked-QUIC carrier, so a UDP hop,
+    // a `realm` rendezvous and the UDP masks ride on it exactly as they do
+    // for XHTTP H3. (The tunnel itself still has no userspace TCP/IP stack
+    // above it — see the module docs — so MASQUE stays unmounted in the
+    // core dial path; this only opens the QUIC connection.)
+    let switch = Arc::new(ControllerSwitch::default());
+    let connect_config = H3ConnectConfig {
+        remote_addr: config.remote_addr,
+        server_name: config.tls.server_name.clone(),
+        tls_config: rustls_config,
+        socket_protector: config.socket_protector.clone(),
+        quic: config.quic.clone(),
+        realm: config.realm.clone(),
+        network_changes: config.network_changes.clone(),
+    };
+    let (endpoint, connection, _, wire_peer) = connect_quic_transport_with_datagrams(
+        connect_config,
+        b"h3",
+        Some((
             DATAGRAM_RECEIVE_BUFFER,
             DATAGRAM_SEND_BUFFER,
             DATAGRAM_FRAME_SIZE,
-        ),
+        )),
+        None,
+        CarrierSession::default(),
+        Some(&switch),
     )
-    .map_err(|error| MasqueError::Dial(error.to_string()))?;
-    // With `realm` the QUIC connection runs on the introduced socket, so
-    // the server sees the address the introduction gave it.
-    let (endpoint, connection) = if let (Some(realm), Some(env)) =
-        (&config.quic.udp_realm, &config.realm)
-    {
-        let udp = crate::realm::RealmUdp::open(realm.family, config.socket_protector.as_deref())
-            .map_err(|error| dial_error(error))?;
-        let peer = Box::pin(crate::realm::establish(&udp, realm, env))
-            .await
-            .map_err(|error| MasqueError::Dial(error.to_string()))?;
-        let socket = udp
-            .into_std()
-            .map_err(|error| MasqueError::Dial(error.to_string()))?;
-        let mut endpoint = quinn::Endpoint::new(
-            crate::quic::endpoint_config_for(&quic),
-            None,
-            socket,
-            Arc::new(quinn::TokioRuntime),
-        )
-        .map_err(|error| MasqueError::Dial(error.to_string()))?;
-        endpoint.set_default_client_config(client_config);
-        let connection = endpoint
-            .connect(peer, &config.tls.server_name)
-            .map_err(|error| MasqueError::Dial(error.to_string()))?
-            .await
-            .map_err(|error| MasqueError::Dial(error.to_string()))?;
-        (endpoint, connection)
-    } else {
-        let quic_conn = crate::quic::connect_quic(
-            config.remote_addr,
-            &config.tls.server_name,
-            client_config,
-            config.socket_protector.as_deref(),
-            &quic,
-        )
-        .await
-        .map_err(dial_error)?;
-        (
-            quic_conn.endpoint().clone(),
-            quic_conn.inner().clone(),
-        )
-    };
+    .await
+    .map_err(|error| match error {
+        H3Error::Transport(inner) => dial_error(inner),
+        other => MasqueError::Dial(other.to_string()),
+    })?;
     // The handshake is complete: install the congestion controller the
     // flat config could not express up front (Brutal at its fixed rate,
     // or Xray's BBR profile for `brutal`/profiled BBR), instead of
     // silently running quinn BBR. No switch means the built-in
     // controller already is the configured one.
-    if let (Some(switch), Some(installed)) =
-        (&switch, config.quic.installed_controller(None))
-    {
+    if let Some(installed) = config.quic.installed_controller(None) {
         switch.install(installed);
     }
     let close = |connection: &quinn::Connection| {
         connection.close(quinn::VarInt::from_u32(0x100), b"");
     };
     let mut tasks = Vec::new();
+    // The hop task moves the carrier to a fresh socket at every `udphop`
+    // interval and on every network change; it rides with the tunnel's
+    // tasks so it dies with the tunnel.
+    if let Some(hop) = move_udp_carrier(
+        &endpoint,
+        &connection,
+        config.quic.hop_carrier(),
+        config.socket_protector.clone(),
+        wire_peer,
+        CarrierSocket::Datagrams,
+        config.network_changes.as_ref(),
+    ) {
+        tasks.push(hop);
+    }
     let (mut driver, mut send_request) = match h3::client::builder()
         .max_field_section_size(QUIC_GO_MAX_FIELD_SECTION_SIZE)
         .send_grease(false)
