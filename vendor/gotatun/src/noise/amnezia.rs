@@ -38,7 +38,7 @@
 //! length and ignores trailing bytes.
 
 use bytes::BytesMut;
-use rand::{Rng, RngCore};
+use rand::Rng;
 use std::borrow::Cow;
 
 use crate::packet::Packet;
@@ -295,23 +295,18 @@ impl AmneziaParams {
                 COOKIE_REPLY_LEN,
             ),
         ] {
-            if let Some(normalised) = self.strip_handshake(buf, junk_size, header, standard, len)
-            {
+            if let Some(normalised) = self.strip_handshake(buf, junk_size, header, standard, len) {
                 return Some(Packet::from_bytes(BytesMut::from(normalised.as_slice())));
             }
         }
         // Transport data: with S4/H4 framing, strip the prefix and
         // restore the type; without it, the packet must be plain.
-        if self.transport_packet_junk_size > 0
-            || !self.transport_packet_magic_header.is_disabled(4)
+        if self.transport_packet_junk_size > 0 || !self.transport_packet_magic_header.is_disabled(4)
         {
             let offset = self.transport_packet_junk_size as usize;
             if buf.len() >= offset + DATA_MIN_LEN {
                 let value = read_u32(buf, offset)?;
-                if self
-                    .transport_packet_magic_header
-                    .accepts(value, 4)
-                {
+                if self.transport_packet_magic_header.accepts(value, 4) {
                     let mut normalised = Vec::with_capacity(buf.len() - offset);
                     normalised.extend_from_slice(&4u32.to_le_bytes());
                     normalised.extend_from_slice(&buf[offset + 4..]);
@@ -376,10 +371,22 @@ mod tests {
             response_packet_junk_size: 18,
             cookie_packet_junk_size: 13,
             transport_packet_junk_size: 9,
-            init_packet_magic_header: MagicHeaderRange { start: 1111111, end: 1111119 },
-            response_packet_magic_header: MagicHeaderRange { start: 2222222, end: 2222222 },
-            cookie_packet_magic_header: MagicHeaderRange { start: 3333333, end: 3333333 },
-            transport_packet_magic_header: MagicHeaderRange { start: 4444444, end: 4444444 },
+            init_packet_magic_header: MagicHeaderRange {
+                start: 1111111,
+                end: 1111119,
+            },
+            response_packet_magic_header: MagicHeaderRange {
+                start: 2222222,
+                end: 2222222,
+            },
+            cookie_packet_magic_header: MagicHeaderRange {
+                start: 3333333,
+                end: 3333333,
+            },
+            transport_packet_magic_header: MagicHeaderRange {
+                start: 4444444,
+                end: 4444444,
+            },
         }
     }
 
@@ -397,7 +404,10 @@ mod tests {
         let p = AmneziaParams::default();
         assert!(!p.is_active());
         let plain = plain_packet(1, HANDSHAKE_INIT_LEN);
-        assert_eq!(p.encode_packet(&plain, &mut rng()).as_ref(), plain.as_slice());
+        assert_eq!(
+            p.encode_packet(&plain, &mut rng()).as_ref(),
+            plain.as_slice()
+        );
         let packet = Packet::from_bytes(BytesMut::from(plain.as_slice()));
         assert!(p.decode_packet(packet).is_some());
     }
@@ -446,7 +456,10 @@ mod tests {
         p.transport_packet_junk_size = 0;
         p.transport_packet_magic_header = MagicHeaderRange::single(4);
         let plain = plain_packet(4, 64);
-        assert_eq!(p.encode_packet(&plain, &mut rng()).as_ref(), plain.as_slice());
+        assert_eq!(
+            p.encode_packet(&plain, &mut rng()).as_ref(),
+            plain.as_slice()
+        );
         let packet = Packet::from_bytes(BytesMut::from(plain.as_slice()));
         assert_eq!(
             p.decode_packet(packet).expect("decodable").as_ref(),
@@ -481,7 +494,10 @@ mod tests {
 
     #[test]
     fn magic_header_range_pick_and_accepts() {
-        let range = MagicHeaderRange { start: 100, end: 200 };
+        let range = MagicHeaderRange {
+            start: 100,
+            end: 200,
+        };
         assert!(!range.is_disabled(1));
         assert!(range.accepts(150, 1));
         assert!(!range.accepts(99, 1));

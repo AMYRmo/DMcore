@@ -1319,7 +1319,10 @@ impl WireguardAmneziaSettings {
             ("init_packet_junk_size", self.init_packet_junk_size),
             ("response_packet_junk_size", self.response_packet_junk_size),
             ("cookie_packet_junk_size", self.cookie_packet_junk_size),
-            ("transport_packet_junk_size", self.transport_packet_junk_size),
+            (
+                "transport_packet_junk_size",
+                self.transport_packet_junk_size,
+            ),
         ] {
             if size > 1280 {
                 return Err(format!("{field}: must be 0..=1280"));
@@ -1329,7 +1332,11 @@ impl WireguardAmneziaSettings {
         // must not contain another message type's standard value, or
         // the receiver could not tell the packet types apart.
         let headers = [
-            ("init_packet_magic_header", self.init_packet_magic_header, 1u32),
+            (
+                "init_packet_magic_header",
+                self.init_packet_magic_header,
+                1u32,
+            ),
             (
                 "response_packet_magic_header",
                 self.response_packet_magic_header,
