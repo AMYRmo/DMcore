@@ -3408,14 +3408,17 @@ impl Parser<'_> {
                 let xdrive_path = format!("{path}.xdriveSettings");
                 match stream_value.get("xdriveSettings") {
                     Some(xdrive) => match self.parse_xdrive_transport(xdrive, &xdrive_path) {
-                        Some(xdrive) => {
+                        Some(mut xdrive) => {
+                            xdrive.fronting = xdrive_fronting(&stream_value);
                             stream.transport = StreamTransport::Xdrive(Box::new(xdrive));
                         }
                         None => return stream,
                     },
                     None => {
-                        stream.transport =
-                            StreamTransport::Xdrive(Box::new(XdriveSettings::default()));
+                        stream.transport = StreamTransport::Xdrive(Box::new(XdriveSettings {
+                            fronting: xdrive_fronting(&stream_value),
+                            ..XdriveSettings::default()
+                        }));
                     }
                 }
             }
@@ -11226,4 +11229,32 @@ fn decimal_port(text: &str) -> Option<u16> {
     (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
         .then(|| text.parse().ok())
         .flatten()
+}
+
+/// XDRIVE fronting: `streamSettings.address` / `streamSettings.port` (the
+/// stream surface already allows both). The drive's HTTP connections dial
+/// this address instead of the API host while the TLS server name and Host
+/// stay the API's. Previously the model field existed and the transport
+/// honoured it, but the parser never filled it. A missing, null or blank
+/// address means no fronting; a missing port is 0 (the transport then uses
+/// the URL's port). Brackets around an IPv6 literal are accepted.
+fn xdrive_fronting(stream_value: &Value) -> Option<(TargetAddr, u16)> {
+    let address = stream_value.get("address").and_then(Value::as_str)?.trim();
+    let address = address
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(address)
+        .trim();
+    if address.is_empty() {
+        return None;
+    }
+    let port = stream_value
+        .get("port")
+        .and_then(Value::as_u64)
+        .and_then(|port| u16::try_from(port).ok())
+        .unwrap_or(0);
+    let target = address
+        .parse::<IpAddr>()
+        .map_or_else(|_| TargetAddr::Domain(address.to_owned()), TargetAddr::Ip);
+    Some((target, port))
 }
