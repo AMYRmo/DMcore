@@ -529,12 +529,7 @@ mod tests {
         let mut bad = test_amnezia();
         bad.junk_packet_count = 33;
         assert!(matches!(
-            DeviceConfig::from_settings_with_amnezia(
-                &test_settings(0),
-                &[],
-                &endpoints,
-                Some(bad)
-            ),
+            DeviceConfig::from_settings_with_amnezia(&test_settings(0), &[], &endpoints, Some(bad)),
             Err(ConfigError::AmneziaInvalid { .. })
         ));
     }

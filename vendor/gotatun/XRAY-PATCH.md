@@ -10,7 +10,8 @@ The exact source is modified by
 `tools/wireguard-adapter-prototype/patches/gotatun-psk-hygiene.patch`, then
 `tools/wireguard-adapter-prototype/patches/gotatun-mobile-build.patch`, then
 `tools/wireguard-adapter-prototype/patches/gotatun-mobile-progress.patch`, then
-`tools/wireguard-adapter-prototype/patches/gotatun-x25519-dalek-3.patch`.
+`tools/wireguard-adapter-prototype/patches/gotatun-x25519-dalek-3.patch`, then
+`tools/wireguard-adapter-prototype/patches/gotatun-amnezia.patch`.
 It adds opt-in bounded device resources; see that directory's README for the
 changed files and scope. The second patch replaces owned PSK arrays with a
 redacted `PresharedKey(Box<Zeroizing<[u8; 32]>>)` through peer, update and Noise
@@ -32,7 +33,7 @@ bounded-queue regression test also runs in the upstream adapter gate.
 README and license notices, expands workspace manifest fields/dependencies and
 removes benchmark declarations. It does not copy upstream's privileged TUN runner.
 
-`scripts/check-wireguard-runtime.sh` verifies the archive, applies all four patches with
+`scripts/check-wireguard-runtime.sh` verifies the archive, applies all six patches with
 zero fuzz, regenerates this crate and compares every file except this note. It
 then runs engine tests, the IP adapter probe and TCP/UDP/core interoperability
 against a freshly built, verified Xray-core v26.7.28 checkout. The
@@ -49,3 +50,7 @@ The x25519-dalek patch moves the workspace dependency from 2.0.1 to 3
 `rand_core::OsRng` ephemeral-key source with `getrandom::SysRng` behind
 `UnwrapErr`, since rand_core 0.10 no longer ships an `OsRng`. The Noise
 handshake and cryptographic algorithms are unchanged.
+
+The AmneziaWG patch (DMcore 0.11.3+) adds `noise/amnezia.rs` (AmneziaWG 3.1
+magic headers, junk prefixes and junk trains) and opt-in device/builder hooks.
+Unset AmneziaWG parameters leave the plain WireGuard wire format.
