@@ -1188,6 +1188,9 @@ pub struct WireguardOutboundSettings {
     pub addresses: Vec<std::net::IpAddr>,
     pub mtu: u16,
     pub remote_dns: Vec<std::net::IpAddr>,
+    /// `settings.awg`: AmneziaWG 3.1 framing, `None` for plain
+    /// WireGuard. See [`WireguardAmneziaSettings`].
+    pub amnezia: Option<WireguardAmneziaSettings>,
 }
 
 impl Default for WireguardOutboundSettings {
@@ -1198,7 +1201,182 @@ impl Default for WireguardOutboundSettings {
             addresses: Vec::new(),
             mtu: 0,
             remote_dns: Vec::new(),
+            amnezia: None,
         }
+    }
+}
+
+/// One AmneziaWG magic header (`H1`–`H4`): an inclusive `u32` range.
+///
+/// A single value is `start == end`. `(0, 0)` means "unset". The
+/// sender picks a uniform random value from the range for every
+/// packet; the receiver accepts any value in the range.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WireguardMagicHeader {
+    pub start: u32,
+    pub end: u32,
+}
+
+impl WireguardMagicHeader {
+    /// A fixed single-value header.
+    pub const fn single(value: u32) -> Self {
+        Self {
+            start: value,
+            end: value,
+        }
+    }
+
+    /// Whether this header is disabled for its message type: unset,
+    /// or exactly the standard WireGuard type value (`1`–`4`).
+    pub fn is_disabled(&self, standard: u32) -> bool {
+        (self.start == 0 && self.end == 0) || (self.start == standard && self.end == standard)
+    }
+
+    /// Whether `value` is accepted for this header: any value in the
+    /// range when active, exactly the standard type when disabled.
+    pub fn accepts(&self, value: u32, standard: u32) -> bool {
+        if self.is_disabled(standard) {
+            value == standard
+        } else {
+            value >= self.start && value <= self.end
+        }
+    }
+}
+
+/// AmneziaWG 3.1 framing for a WireGuard outbound (`settings.awg`),
+/// app-emitted key names in parentheses.
+///
+/// Wire format (amnezia-vpn/amneziawg-go + docs.amnezia.org): `S1`–
+/// `S4` are random-byte **prefixes** (`len(init) = 148 + S1`, ...);
+/// `H1`–`H4` **replace** the 4-byte little-endian message-type field;
+/// `Jc` junk packets (random sizes `Jmin..=Jmax`) go out before every
+/// handshake initiation. `H3`/`S3` cover the cookie reply (sing-box
+/// calls them the "underload" header/junk size); `H4`/`S4` cover
+/// transport data packets. Both sides configure the same values.
+///
+/// Not represented here (no engine support): `I1`–`I5` signature
+/// packets, `HeaderProtectionKey`, content padding, custom timings,
+/// random trailers, `DisableCookies` — the parser warns about them
+/// and rejects `HeaderProtectionKey` outright.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WireguardAmneziaSettings {
+    /// `Jc`: junk packets sent before every handshake initiation.
+    pub junk_packet_count: u8,
+    /// `Jmin`: smallest junk packet, in bytes.
+    pub junk_packet_min_size: u16,
+    /// `Jmax`: largest junk packet, in bytes.
+    pub junk_packet_max_size: u16,
+    /// `S1`: random-byte prefix on handshake initiation packets.
+    pub init_packet_junk_size: u16,
+    /// `S2`: random-byte prefix on handshake response packets.
+    pub response_packet_junk_size: u16,
+    /// `S3`: random-byte prefix on cookie reply packets.
+    pub cookie_packet_junk_size: u16,
+    /// `S4`: random-byte prefix on transport data packets.
+    pub transport_packet_junk_size: u16,
+    /// `H1`: magic header range for handshake initiation packets.
+    pub init_packet_magic_header: WireguardMagicHeader,
+    /// `H2`: magic header range for handshake response packets.
+    pub response_packet_magic_header: WireguardMagicHeader,
+    /// `H3`: magic header range for cookie reply packets.
+    pub cookie_packet_magic_header: WireguardMagicHeader,
+    /// `H4`: magic header range for transport data packets.
+    pub transport_packet_magic_header: WireguardMagicHeader,
+}
+
+impl WireguardAmneziaSettings {
+    /// Whether any framing is configured at all. When false, the
+    /// tunnel is plain WireGuard.
+    pub fn is_active(&self) -> bool {
+        (self.junk_packet_count > 0 && self.junk_packet_max_size > 0)
+            || self.init_packet_junk_size > 0
+            || self.response_packet_junk_size > 0
+            || self.cookie_packet_junk_size > 0
+            || self.transport_packet_junk_size > 0
+            || !self.init_packet_magic_header.is_disabled(1)
+            || !self.response_packet_magic_header.is_disabled(2)
+            || !self.cookie_packet_magic_header.is_disabled(3)
+            || !self.transport_packet_magic_header.is_disabled(4)
+    }
+
+    /// Range sanity for the framing values. `Err` names the first
+    /// problem (`field: detail`); the parser reports it, and the
+    /// engine-side config validates the same rules again.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.junk_packet_count > 32 {
+            return Err("junk_packet_count: must be 0..=32".to_owned());
+        }
+        if self.junk_packet_min_size > self.junk_packet_max_size {
+            return Err("junk_packet_min_size: must not exceed junk_packet_max_size".to_owned());
+        }
+        if self.junk_packet_max_size > 1280 {
+            return Err("junk_packet_max_size: must be 0..=1280".to_owned());
+        }
+        if self.junk_packet_count > 0 && self.junk_packet_max_size == 0 {
+            return Err("junk_packet_count: needs junk_packet_max_size > 0".to_owned());
+        }
+        for (field, size) in [
+            ("init_packet_junk_size", self.init_packet_junk_size),
+            ("response_packet_junk_size", self.response_packet_junk_size),
+            ("cookie_packet_junk_size", self.cookie_packet_junk_size),
+            ("transport_packet_junk_size", self.transport_packet_junk_size),
+        ] {
+            if size > 1280 {
+                return Err(format!("{field}: must be 0..=1280"));
+            }
+        }
+        // Active magic-header ranges must be pairwise disjoint and
+        // must not contain another message type's standard value, or
+        // the receiver could not tell the packet types apart.
+        let headers = [
+            ("init_packet_magic_header", self.init_packet_magic_header, 1u32),
+            (
+                "response_packet_magic_header",
+                self.response_packet_magic_header,
+                2u32,
+            ),
+            (
+                "cookie_packet_magic_header",
+                self.cookie_packet_magic_header,
+                3u32,
+            ),
+            (
+                "transport_packet_magic_header",
+                self.transport_packet_magic_header,
+                4u32,
+            ),
+        ];
+        for (field, header, standard) in headers {
+            if header.start > header.end {
+                return Err(format!("{field}: range start must not exceed end"));
+            }
+            if header.is_disabled(standard) {
+                continue;
+            }
+            for other in [1u32, 2, 3, 4] {
+                if other != standard && header.accepts(other, standard) {
+                    return Err(format!(
+                        "{field}: range must not contain the standard type value {other}"
+                    ));
+                }
+            }
+        }
+        for (i, (field_a, header_a, standard_a)) in headers.iter().enumerate() {
+            if header_a.is_disabled(*standard_a) {
+                continue;
+            }
+            for (field_b, header_b, standard_b) in headers.iter().skip(i + 1) {
+                if header_b.is_disabled(*standard_b) {
+                    continue;
+                }
+                if header_a.start <= header_b.end && header_b.start <= header_a.end {
+                    return Err(format!(
+                        "{field_a}: range overlaps {field_b}; magic-header ranges must not overlap"
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
