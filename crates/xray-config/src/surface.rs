@@ -281,7 +281,7 @@ objects! {
         ["address", "port", "method", "network", "security", "tlsSettings", "realitySettings", "tcpSettings", "rawSettings", "wsSettings", "httpupgradeSettings", "grpcSettings", "xhttpSettings", "splithttpSettings", "kcpSettings", "hysteriaSettings", "masqueSettings", "xdriveSettings", "finalmask", "sockopt"],
         "Stream settings. WS host inside headers is deprecated; the independent host field is used. gRPC has no vision."),
     TLS: ("streamSettings.tlsSettings",
-        ["serverName", "allowInsecure", "fingerprint", "alpn", "pinnedPeerCertSha256", "verifyPeerCertByName", "enableSessionResumption", "echConfigList", "echSockopt"],
+        ["serverName", "allowInsecure", "fingerprint", "alpn", "cipherSuites", "curvePreferences", "pinnedPeerCertSha256", "verifyPeerCertByName", "enableSessionResumption", "echConfigList", "echSockopt"],
         "TLS settings. REALITY v26.10.21 profile requirements apply to fingerprints; echConfigList is a base64 ECHConfigList."),
     WIREGUARD: ("$.outbounds[].settings (wireguard)",
         ["secretKey", "address", "peers", "mtu", "reserved", "domainStrategy", "noKernelTun", "remoteDNS"],
