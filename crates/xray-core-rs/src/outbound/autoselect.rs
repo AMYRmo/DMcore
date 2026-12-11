@@ -75,11 +75,9 @@ pub const DEFAULT_IDLE_AFTER: Duration = Duration::from_secs(180);
 pub const DEFAULT_SWITCH_RATIO_PERMILLE: u32 = 300;
 pub const DEFAULT_SWITCH_MIN_GAIN: Duration = Duration::from_millis(60);
 pub const DEFAULT_MIN_DWELL: Duration = Duration::from_secs(60);
-/// Recovery switches (a dead member coming back) are capped at one per
-/// RECOVERY_DWELL: the 10 s [`FAILOVER_DWELL`] guarantee does NOT cover
-/// recovery — a revived member takes over promptly, but two recoveries
-/// inside 3 s still do not churn the selection. Startup grace is exempt,
-/// like failover.
+/// Formerly the cap on recovery switches. F8: recovery only replaces a
+/// dead selection, so it can never churn a working one, and it is no
+/// longer gated by this dwell. Kept for API/test compatibility.
 pub const RECOVERY_DWELL: Duration = Duration::from_secs(3);
 /// Failover switches (a live member dying) are capped at one per
 /// FAILOVER_DWELL (1.0.25 failover-storm fix); startup grace is exempt.
@@ -1195,6 +1193,21 @@ impl GroupInner {
         now.duration_since(self.grace_start) < STARTUP_GRACE
     }
 
+    /// F8: whether a recovering member may take over a dead selection
+    /// given the pin. A pin is a preference, not a promise to a corpse
+    /// (see [`Self::select_locked`]): with no pin, with the pinned member
+    /// itself recovering, or with the pinned member dead, the recovered
+    /// member takes over at once. Only a live pin holds the selection.
+    fn pin_allows_recovery_locked(&self, recovering: usize) -> bool {
+        if self.pinned.is_empty() {
+            return true;
+        }
+        match self.by_tag.get(&self.pinned) {
+            Some(&p) => p == recovering || self.members[p].state == MemberState::Dead,
+            None => true,
+        }
+    }
+
     /// Applies the selection policy; returns the member new connections go to.
     fn select_locked(&mut self, now: Instant, cfg: &AutoselectSettings) -> Option<usize> {
         if self.members.is_empty() {
@@ -1534,20 +1547,20 @@ impl GroupInner {
                     }
                     (was_down, was_not_alive)
                 };
-                // 1.0.25: a pin is a promise — a recovering member must not
-                // drag the selection away from the pinned one (the
-                // pin/recovered fight in the 1.0.23 on-device log).
-                // Recovery still goes through the recovery dwell
-                // (RECOVERY_DWELL, not the 10 s failover dwell): two
-                // recoveries inside 3 s do not churn the selection.
+                // 1.0.25: a live pin holds — a recovering member must not
+                // drag the selection away from it (the pin/recovered fight
+                // in the 1.0.23 on-device log). F8: recovery only ever
+                // replaces a DEAD selection, so it cannot churn a working
+                // one and takes over at once — no RECOVERY_DWELL wait
+                // (traffic used to sit on a dead member for up to 3 s,
+                // or 10 s via the failover path), and a dead pin no
+                // longer blocks it.
                 if was_not_alive
                     && was_down
-                    && self.pinned.is_empty()
+                    && self.pin_allows_recovery_locked(index)
                     && self
                         .selected
                         .is_some_and(|s| self.members[s].state == MemberState::Dead)
-                    && (self.in_grace_locked(now)
-                        || now.duration_since(self.last_switch) >= RECOVERY_DWELL)
                 {
                     self.set_selected_locked(index, REASON_RECOVERED, now, cfg);
                 }
@@ -1618,15 +1631,13 @@ impl GroupInner {
                 m.last_error.clear();
                 let was_down = m.state == MemberState::Dead;
                 m.state = MemberState::Alive;
-                // 1.0.25: a pin is a promise — see record_outcome_locked.
-                // Recovery goes through the recovery dwell (see above).
+                // See record_outcome_locked: a recovered member replaces a
+                // dead selection at once unless a live pin holds it (F8).
                 if was_down
-                    && self.pinned.is_empty()
+                    && self.pin_allows_recovery_locked(index)
                     && self
                         .selected
                         .is_some_and(|s| self.members[s].state == MemberState::Dead)
-                    && (self.in_grace_locked(now)
-                        || now.duration_since(self.last_switch) >= RECOVERY_DWELL)
                 {
                     // Borrow of `m` ends here: `set_selected_locked` needs
                     // `&mut self`. The member update above is complete.
@@ -1869,6 +1880,37 @@ mod tests {
         g.record_probe(1, Ok(Duration::from_millis(90)));
         // The pinned member recovered: the pin re-asserts.
         assert_eq!(g.selected_tag().as_deref(), Some("proxy@1"));
+    }
+
+    #[test]
+    fn recovery_replaces_a_dead_pin_at_once_after_grace() {
+        // F8: outside the startup grace, with the pinned member dead and
+        // still selected (every other member was dead too), a member that
+        // recovers takes over immediately — neither the dead pin nor a
+        // recent switch keeps traffic on the corpse.
+        let g = group(&["proxy@0", "proxy@1"]);
+        assert_eq!(g.select(), Some(0));
+        assert!(g.pin("proxy@0"));
+        {
+            let mut inner = g.inner.lock().unwrap();
+            inner.grace_start = Instant::now() - STARTUP_GRACE - Duration::from_secs(1);
+        }
+        for _ in 0..3 {
+            g.record_probe(1, Err("dial failed".to_owned()));
+            g.record_probe(0, Err("dial failed".to_owned()));
+        }
+        assert_eq!(status(&g)["members"][0]["state"], "dead");
+        assert_eq!(status(&g)["members"][1]["state"], "dead");
+        assert_eq!(g.selected_tag().as_deref(), Some("proxy@0"));
+        {
+            let mut inner = g.inner.lock().unwrap();
+            inner.last_switch = Instant::now();
+        }
+        g.record_probe(1, Ok(Duration::from_millis(80)));
+        assert_eq!(g.selected_tag().as_deref(), Some("proxy@1"));
+        // The pinned member recovers: the pin re-asserts.
+        g.record_probe(0, Ok(Duration::from_millis(90)));
+        assert_eq!(g.selected_tag().as_deref(), Some("proxy@0"));
     }
 
     #[test]
