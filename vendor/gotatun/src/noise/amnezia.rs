@@ -270,7 +270,7 @@ impl AmneziaParams {
         if !self.is_active() {
             return Some(packet);
         }
-        let buf = packet.as_bytes();
+        let buf = packet.as_ref();
         // Handshake packets first: the header is read at the
         // per-type prefix offset, so a data packet's ciphertext can
         // only collide by a 2^-32 accident (and would then fail its
@@ -423,7 +423,7 @@ mod tests {
             );
             let packet = Packet::from_bytes(BytesMut::from(encoded.as_slice()));
             let decoded = p.decode_packet(packet).expect("decodable");
-            assert_eq!(decoded.as_bytes(), plain.as_slice());
+            assert_eq!(decoded.as_ref(), plain.as_slice());
         }
     }
 
@@ -435,7 +435,7 @@ mod tests {
         assert_eq!(encoded.len(), 100 + 9);
         let packet = Packet::from_bytes(BytesMut::from(encoded.as_slice()));
         assert_eq!(
-            p.decode_packet(packet).expect("decodable").as_bytes(),
+            p.decode_packet(packet).expect("decodable").as_ref(),
             plain.as_slice()
         );
     }
@@ -449,7 +449,7 @@ mod tests {
         assert_eq!(p.encode_packet(&plain, &mut rng()).as_ref(), plain.as_slice());
         let packet = Packet::from_bytes(BytesMut::from(plain.as_slice()));
         assert_eq!(
-            p.decode_packet(packet).expect("decodable").as_bytes(),
+            p.decode_packet(packet).expect("decodable").as_ref(),
             plain.as_slice()
         );
     }
@@ -505,7 +505,7 @@ mod tests {
         encoded.extend_from_slice(&[0x77u8; 20]);
         let packet = Packet::from_bytes(BytesMut::from(encoded.as_slice()));
         assert_eq!(
-            p.decode_packet(packet).expect("decodable").as_bytes(),
+            p.decode_packet(packet).expect("decodable").as_ref(),
             plain.as_slice()
         );
     }
