@@ -21,7 +21,8 @@
 //! - **Transparent retry with client-data replay:** [`ReplayBuffer`] holds
 //!   up to `maxReplayBytes` (64 KiB) of client bytes; [`classify_first_payload`]
 //!   decides whether the buffered first payload is replay-safe (empty, a TLS
-//!   ClientHello, an HTTP request line, a SOCKS greeting). Only replay-safe
+//!   ClientHello, a DNS query, a QUIC long-header packet — upstream `conn.go`
+//!   `classifyPayload`). Only replay-safe
 //!   payloads may be retried onto another member.
 //! - **Stall interrupt:** the group tracks live connections
 //!   ([`AutoselectGroup::register_connection`] / `note_connection_rx` /
@@ -60,6 +61,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rand::Rng;
 use tokio::sync::Notify;
 use xray_config::AutoselectOutboundSettings;
+use xray_routing::{Network, Target};
 
 // Defaults, mirroring Go `settings.go`.
 pub const DEFAULT_PROBE_URL: &str = "https://www.gstatic.com/generate_204";
@@ -284,32 +286,43 @@ pub enum ReplayClass {
     Unsafe,
 }
 
-/// Classifies the buffered start of a client stream. Safe: nothing sent
-/// yet, a TLS ClientHello, an HTTP request line, a SOCKS greeting — all
-/// self-contained handshakes that may be presented to another member
-/// unchanged. Unsafe: opaque bytes (VMess/VLESS/Trojan handshakes and
-/// raw streams), which must not be replayed blindly.
-pub fn classify_first_payload(data: &[u8]) -> ReplayClass {
+/// Classifies the buffered start of a client stream, mirroring upstream
+/// `conn.go` `classifyPayload` (`payloadKind` + `replaySafe`) term for
+/// term. Safe — and only safe — are: nothing sent yet (there is nothing to
+/// replay), a DNS query (port 53, idempotent whatever the bytes are), a
+/// QUIC long-header packet (UDP, long-header bit set, nonzero version:
+/// the handshake, which a server always answers), and a TLS ClientHello
+/// (record type 0x16, handshake type 0x01 at `head[5]`).
+///
+/// Everything else is Unsafe — above all plaintext HTTP request lines:
+/// upstream classifies ALL plaintext HTTP as Opaque, including the
+/// idempotent-looking methods, because a request line may already carry a
+/// non-idempotent method (POST/PUT/DELETE/PATCH/CONNECT) or a body; and
+/// SOCKS greetings, which carry client state no second member may see.
+/// Unsafe payloads (VMess/VLESS/Trojan handshakes and raw streams) must
+/// not be replayed blindly onto another member.
+pub fn classify_first_payload(data: &[u8], target: &Target) -> ReplayClass {
     if data.is_empty() {
         return ReplayClass::Safe;
     }
-    // TLS ClientHello: handshake type 0x16, TLS version 0x03xx.
-    if data.len() >= 3 && data[0] == 0x16 && data[1] == 0x03 {
+    // DNS queries are idempotent and always answered, whatever the bytes.
+    if target.port == 53 {
         return ReplayClass::Safe;
     }
-    // SOCKS5 greeting (VER=5) and SOCKS4 request (VER=4).
-    if data[0] == 0x05 && data.len() >= 2 {
-        return ReplayClass::Safe;
+    if target.network == Network::Udp {
+        // Long header bit set and a non-zero version: an Initial/0-RTT/
+        // Handshake packet.
+        if data.len() >= 5
+            && data[0] & 0x80 != 0
+            && (data[1] | data[2] | data[3] | data[4]) != 0
+        {
+            return ReplayClass::Safe;
+        }
+        return ReplayClass::Unsafe;
     }
-    if data[0] == 0x04 && data.len() >= 8 {
-        return ReplayClass::Safe;
-    }
-    // HTTP request line: "METHOD SP ...".
-    const METHODS: [&[u8]; 9] = [
-        b"GET ", b"POST ", b"PUT ", b"HEAD ", b"DELETE ", b"OPTIONS ", b"PATCH ",
-        b"CONNECT ", b"TRACE ",
-    ];
-    if METHODS.iter().any(|m| data.starts_with(m)) {
+    // TLS record header (type 22 = handshake) followed by handshake
+    // type 1 = ClientHello.
+    if data.len() >= 6 && data[0] == 0x16 && data[5] == 0x01 {
         return ReplayClass::Safe;
     }
     ReplayClass::Unsafe
@@ -362,9 +375,10 @@ impl ReplayBuffer {
     }
 
     /// True only when everything sent so far fits in the buffer and the
-    /// first payload is replay-safe.
-    pub fn replayable(&self) -> bool {
-        !self.overflowed && classify_first_payload(&self.data) == ReplayClass::Safe
+    /// first payload is replay-safe for this flow's destination (DNS and
+    /// QUIC safety depend on the target — see [`classify_first_payload`]).
+    pub fn replayable(&self, target: &Target) -> bool {
+        !self.overflowed && classify_first_payload(&self.data, target) == ReplayClass::Safe
     }
 }
 
@@ -826,6 +840,35 @@ impl AutoselectGroup {
         inner.hedge.try_take(Instant::now())
     }
 
+    /// The state of one member, for the hedge gate (upstream `canHedgeTo`).
+    pub fn member_state(&self, index: usize) -> Option<MemberState> {
+        self.inner
+            .lock()
+            .unwrap()
+            .members
+            .get(index)
+            .map(|m| m.state)
+    }
+
+    /// True only when the member is measured Alive.
+    pub fn is_alive(&self, index: usize) -> bool {
+        self.member_state(index) == Some(MemberState::Alive)
+    }
+
+    /// Upstream `canHedgeTo`: a hedge attempt may start on `index` only
+    /// when the member is Alive, and only while the token bucket allows.
+    /// The check and the take hold one lock, so a member dying between
+    /// them cannot slip a hedge through — a hedge to a Dead/Suspect/
+    /// Unknown member would spend the attempt on a member the plan
+    /// already distrusts.
+    pub fn try_hedge_to(&self, index: usize) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.members.get(index).map(|m| m.state) != Some(MemberState::Alive) {
+            return false;
+        }
+        inner.hedge.try_take(Instant::now())
+    }
+
     /// The member new connections go to right now.
     pub fn select(&self) -> Option<usize> {
         let mut inner = self.inner.lock().unwrap();
@@ -921,19 +964,21 @@ impl AutoselectGroup {
     }
 
     /// Mirror of Go `sampleCountersLocked`: the monitor feeds the member's
-    /// current downlink counter value; any move means bytes arrived.
+    /// current downlink counter value; only a *move* of the counter is
+    /// evidence of bytes flowing.
     ///
     /// The relay passes a cumulative per-member counter (see
-    /// `AutoselectRelay`), so a call always carries fresh evidence when
-    /// bytes flowed; `last_bytes_at` is refreshed on every call with a
-    /// non-zero counter regardless of whether the value moved, so a
-    /// stalled member is never kept alive by a stale equality.
+    /// `AutoselectRelay`), so the same value can arrive on many calls
+    /// while nothing flows. Refreshing `last_bytes_at` on a repeat would
+    /// keep a stalled member looking live forever — a member whose
+    /// counter never moves is exactly the stalled member the interrupt
+    /// must cut — so only a changed, nonzero value refreshes it.
     pub fn note_bytes(&self, tag: &str, downlink: u64) {
         let mut inner = self.inner.lock().unwrap();
         let now = Instant::now();
         if let Some(&i) = inner.by_tag.get(tag) {
             let m = &mut inner.members[i];
-            if downlink > 0 {
+            if downlink > 0 && downlink != m.counter_value {
                 m.last_bytes_at = Some(now);
             }
             m.counter_value = downlink;
@@ -1955,34 +2000,93 @@ mod tests {
 
     #[test]
     fn replay_classifier_marks_handshakes_safe_and_opaque_unsafe() {
-        assert_eq!(classify_first_payload(&[]), ReplayClass::Safe);
+        let tcp = Target::new(
+            xray_routing::TargetAddr::Domain("example.com".to_owned()),
+            443,
+            Network::Tcp,
+        );
+        let dns = Target::new(
+            xray_routing::TargetAddr::Domain("example.com".to_owned()),
+            53,
+            Network::Udp,
+        );
+        let udp = Target::new(
+            xray_routing::TargetAddr::Domain("example.com".to_owned()),
+            443,
+            Network::Udp,
+        );
+        // Nothing sent yet: nothing to replay.
+        assert_eq!(classify_first_payload(&[], &tcp), ReplayClass::Safe);
+        // TLS ClientHello: record 0x16, handshake type 0x01 at head[5].
         assert_eq!(
-            classify_first_payload(&[0x16, 0x03, 0x01, 0x00]),
+            classify_first_payload(&[0x16, 0x03, 0x01, 0x00, 0x00, 0x01], &tcp),
             ReplayClass::Safe
         );
+        // Same record, handshake type 0x02 (ServerHello): not a ClientHello.
         assert_eq!(
-            classify_first_payload(b"GET / HTTP/1.1\r\n"),
-            ReplayClass::Safe
+            classify_first_payload(&[0x16, 0x03, 0x01, 0x00, 0x00, 0x02], &tcp),
+            ReplayClass::Unsafe
+        );
+        // Short TLS-looking prefix (under 6 bytes) is not a ClientHello.
+        assert_eq!(
+            classify_first_payload(&[0x16, 0x03, 0x01, 0x00], &tcp),
+            ReplayClass::Unsafe
+        );
+        // Plaintext HTTP is Opaque upstream — every method, idempotent or not.
+        assert_eq!(
+            classify_first_payload(b"GET / HTTP/1.1\r\n", &tcp),
+            ReplayClass::Unsafe
         );
         assert_eq!(
-            classify_first_payload(&[0x05, 0x01, 0x00]),
+            classify_first_payload(b"POST /submit HTTP/1.1\r\n", &tcp),
+            ReplayClass::Unsafe
+        );
+        // SOCKS greetings are not replay-safe.
+        assert_eq!(
+            classify_first_payload(&[0x05, 0x01, 0x00], &tcp),
+            ReplayClass::Unsafe
+        );
+        // Opaque bytes stay opaque.
+        assert_eq!(
+            classify_first_payload(&[0xde, 0xad, 0xbe, 0xef], &tcp),
+            ReplayClass::Unsafe
+        );
+        // DNS (port 53) is safe whatever the bytes are.
+        assert_eq!(
+            classify_first_payload(&[0xde, 0xad, 0xbe, 0xef], &dns),
             ReplayClass::Safe
         );
+        // QUIC long-header packet on UDP: long-header bit + nonzero version.
         assert_eq!(
-            classify_first_payload(&[0xde, 0xad, 0xbe, 0xef]),
+            classify_first_payload(&[0xc0, 0x00, 0x00, 0x00, 0x01, 0x00], &udp),
+            ReplayClass::Safe
+        );
+        // Short-header UDP packet, and a long-header packet with a zero
+        // version, are opaque.
+        assert_eq!(
+            classify_first_payload(&[0x40, 0x00, 0x00, 0x00, 0x01], &udp),
+            ReplayClass::Unsafe
+        );
+        assert_eq!(
+            classify_first_payload(&[0xc0, 0x00, 0x00, 0x00, 0x00], &udp),
             ReplayClass::Unsafe
         );
     }
 
     #[test]
     fn replay_buffer_refuses_overflow() {
-        let mut buf = ReplayBuffer::new(4);
-        assert!(buf.push(b"GE"));
-        assert!(buf.push(b"T "));
-        assert!(buf.replayable());
-        assert!(!buf.push(b"cdef")); // would exceed the 4-byte cap
-        assert!(!buf.replayable());
-        assert_eq!(buf.len(), 4);
+        let tcp = Target::new(
+            xray_routing::TargetAddr::Domain("example.com".to_owned()),
+            443,
+            Network::Tcp,
+        );
+        // A TLS ClientHello is replay-safe; "GET " no longer is (F3).
+        let mut buf = ReplayBuffer::new(6);
+        assert!(buf.push(&[0x16, 0x03, 0x01, 0x00, 0x00, 0x01]));
+        assert!(buf.replayable(&tcp));
+        assert!(!buf.push(b"xx")); // would exceed the 6-byte cap
+        assert!(!buf.replayable(&tcp));
+        assert_eq!(buf.len(), 6);
     }
 
     #[test]
