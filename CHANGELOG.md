@@ -10,6 +10,17 @@ long-term supported release series.
 
 ## Unreleased
 
+## 0.11.4 - 2026-12-11
+
+- Fix: `libxray_ffi.so` failed to load on Android with
+  `UnsatisfiedLinkError: cannot locate symbol
+  "SSL_CTX_set_grease_sigalgs_enabled"` — the vendored Aether TLS
+  fingerprint calls that BoringSSL function, but the BoringSSL pinned by
+  `boring-sys` 5.6.1 does not define it (DMcore 0.11.2 and 0.11.3 both
+  shipped the dangling reference, so no core could start). `xray-ffi` now
+  defines the symbol as a no-op shim, so the library loads; GREASE among
+  signature algorithms simply does not apply.
+
 ## 0.10.1 - 2026-11-16
 
 Release candidate preparation; publication and exact-candidate release

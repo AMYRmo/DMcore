@@ -630,6 +630,30 @@ impl SocketProtector for FfiSocketProtector {
     }
 }
 
+/// BoringSSL compatibility shim: `SSL_CTX_set_grease_sigalgs_enabled`.
+///
+/// The vendored Aether TLS fingerprint (`vendor/aether/src/tls.rs`) calls
+/// this BoringSSL function when a profile enables GREASE among the signature
+/// algorithms, but the BoringSSL pinned by `boring-sys` 5.6.1 (via `boring`
+/// 5.3) does not define the symbol at all — a full grep of the vendored
+/// sources finds only `SSL_CTX_set_grease_enabled`. The reference was left
+/// undefined in `libxray_ffi.so`, so loading the library failed on device
+/// with `UnsatisfiedLinkError: cannot locate symbol
+/// "SSL_CTX_set_grease_sigalgs_enabled"` and the core never started
+/// (DMcore 0.11.2/0.11.3, Damavand-rust 1.0.35 log 2026-12-11).
+///
+/// Defining the symbol here as a no-op satisfies the reference. GREASE
+/// among signature algorithms simply does not apply — a minor fingerprint
+/// deviation with no functional effect. This is not part of the xray FFI
+/// ABI surface, so the ABI version is unchanged.
+#[allow(non_snake_case)]
+#[no_mangle]
+pub extern "C" fn SSL_CTX_set_grease_sigalgs_enabled(
+    _ctx: *mut c_void,
+    _enabled: c_int,
+) {
+}
+
 /// Returns the ABI major version (1).
 #[no_mangle]
 pub extern "C" fn xray_ffi_version_major() -> u32 {
