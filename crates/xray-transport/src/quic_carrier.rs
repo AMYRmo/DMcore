@@ -805,3 +805,24 @@ fn protect_quic_socket(
     }
     Ok(())
 }
+
+/// A quinn connection dies with its endpoint's socket, and an H3 session
+/// keeps only the connection. Hold the endpoint in a task until the
+/// connection closes, so the session outlives the dial; abort the
+/// in-flight hop task with it, so no task outlives the session it moves.
+/// (Moved here from `dialer.rs` so the XDRIVE and MASQUE H3 dials — which
+/// also keep only the connection — share it.)
+pub(crate) fn keep_quic_endpoint_alive(
+    endpoint: quinn::Endpoint,
+    connection: &quinn::Connection,
+    hop: Option<tokio::task::JoinHandle<()>>,
+) {
+    let watch = connection.clone();
+    tokio::spawn(async move {
+        let _endpoint = endpoint;
+        watch.closed().await;
+        if let Some(hop) = hop {
+            hop.abort();
+        }
+    });
+}
