@@ -80,9 +80,19 @@ receive path and verifies that reverse traffic still arrives without draining it
 
 ## x25519-dalek 3 patch
 
-Apply [gotatun-x25519-dalek-3.patch](gotatun-x25519-dalek-3.patch) last. It
+Apply [gotatun-x25519-dalek-3.patch](gotatun-x25519-dalek-3.patch) after the
+progress patch. It
 moves the workspace `x25519-dalek` dependency from 2.0.1 to 3 (curve25519-dalek
 5.1.0, fixing RUSTSEC-2026-0620) and replaces the `rand_core::OsRng`
 ephemeral-key source with `getrandom::SysRng` behind `UnwrapErr`, since
 rand_core 0.10 no longer ships an `OsRng`. The Noise handshake and
 cryptographic algorithms are unchanged.
+
+## AmneziaWG patch
+
+Apply [gotatun-amnezia.patch](gotatun-amnezia.patch) last (DMcore 0.11.3+).
+It adds `noise/amnezia.rs` (AmneziaWG 3.1 packet framing: magic headers, junk
+prefixes and junk trains) and the opt-in device/builder hooks that apply it to
+outgoing and incoming datagrams. With the AmneziaWG parameters unset the wire
+format is plain WireGuard. The Noise handshake and cryptographic algorithms are
+unchanged.

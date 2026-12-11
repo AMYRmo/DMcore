@@ -101,7 +101,10 @@ impl AmneziaConfig {
             ("init_packet_junk_size", self.init_packet_junk_size),
             ("response_packet_junk_size", self.response_packet_junk_size),
             ("cookie_packet_junk_size", self.cookie_packet_junk_size),
-            ("transport_packet_junk_size", self.transport_packet_junk_size),
+            (
+                "transport_packet_junk_size",
+                self.transport_packet_junk_size,
+            ),
         ] {
             if size > 1280 {
                 return Err(bad(field, "must be 0..=1280".to_owned()));
@@ -238,14 +241,8 @@ impl fmt::Display for AmneziaConfig {
                 &(self.junk_packet_min_size, self.junk_packet_max_size),
             )
             .field("init_packet_junk_size", &self.init_packet_junk_size)
-            .field(
-                "response_packet_junk_size",
-                &self.response_packet_junk_size,
-            )
-            .field(
-                "cookie_packet_junk_size",
-                &self.cookie_packet_junk_size,
-            )
+            .field("response_packet_junk_size", &self.response_packet_junk_size)
+            .field("cookie_packet_junk_size", &self.cookie_packet_junk_size)
             .field(
                 "transport_packet_junk_size",
                 &self.transport_packet_junk_size,
@@ -267,7 +264,10 @@ mod tests {
             response_packet_junk_size: 18,
             cookie_packet_junk_size: 13,
             transport_packet_junk_size: 9,
-            init_packet_magic_header: WireguardMagicHeader { start: 1111111, end: 1111119 },
+            init_packet_magic_header: WireguardMagicHeader {
+                start: 1111111,
+                end: 1111119,
+            },
             response_packet_magic_header: WireguardMagicHeader::single(2222222),
             cookie_packet_magic_header: WireguardMagicHeader::single(3333333),
             transport_packet_magic_header: WireguardMagicHeader::single(4444444),
@@ -325,7 +325,10 @@ mod tests {
     #[test]
     fn header_ranges_must_not_overlap_or_cover_standards() {
         let mut config = active_config();
-        config.response_packet_magic_header = WireguardMagicHeader { start: 1111115, end: 1111120 };
+        config.response_packet_magic_header = WireguardMagicHeader {
+            start: 1111115,
+            end: 1111120,
+        };
         assert!(config.validate().is_err());
         config = active_config();
         config.init_packet_magic_header = WireguardMagicHeader { start: 1, end: 100 };
@@ -349,7 +352,10 @@ mod tests {
             response_packet_junk_size: 18,
             cookie_packet_junk_size: 13,
             transport_packet_junk_size: 9,
-            init_packet_magic_header: WireguardMagicHeader { start: 1111111, end: 1111119 },
+            init_packet_magic_header: WireguardMagicHeader {
+                start: 1111111,
+                end: 1111119,
+            },
             response_packet_magic_header: WireguardMagicHeader::single(2222222),
             cookie_packet_magic_header: WireguardMagicHeader::single(3333333),
             transport_packet_magic_header: WireguardMagicHeader::single(4444444),

@@ -27,8 +27,8 @@ pub mod uapi;
 
 use crate::noise::index_table::IndexTable;
 use builder::Nul;
-use futures::TryFutureExt;
 use bytes::BytesMut;
+use futures::TryFutureExt;
 use rand::{SeedableRng, rngs::StdRng};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -688,8 +688,8 @@ impl<T: DeviceTransports> DeviceState<T> {
 
                         // NOTE: we don't bother with triggering TunnelRecv DAITA events here.
 
-                        let _ = Self::send_wg_packet(&udp, packet.into(), endpoint_addr, amnezia)
-                            .await;
+                        let _ =
+                            Self::send_wg_packet(&udp, packet.into(), endpoint_addr, amnezia).await;
                     }
                     Ok(None) => {}
                     Err(WireGuardError::ConnectionExpired) => {}
