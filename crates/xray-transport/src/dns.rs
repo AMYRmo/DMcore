@@ -2769,6 +2769,8 @@ fn dns_tls_client_config(server: &NameServer) -> TlsClientConfig {
         ech_dialer_proxy: None,
         fingerprint: None,
         enable_session_resumption: None,
+        cipher_suites: Vec::new(),
+        curve_preferences: Vec::new(),
     }
 }
 
