@@ -47,17 +47,17 @@ use crate::{
     RoutingDomainStrategy, RoutingLeastLoadCost, RoutingLeastLoadSettings, RoutingOrigin,
     RoutingPortRange, RoutingRule, RoutingRuleTarget, RoutingUsers, SalamanderMask,
     Shadowsocks2022OutboundSettings, SniffingDestination, SocketOptions, SocksInboundSettings,
-    SocksOutboundSettings, StreamSecurity, StreamSettings, StreamTransport, SudokuMask,
-    TargetAddr, TcpFragmentSettings, TlsSettings, TproxyMode, TproxySettings, TrojanOutboundSettings,
+    SocksOutboundSettings, StreamSecurity, StreamSettings, StreamTransport, SudokuMask, TargetAddr,
+    TcpFragmentSettings, TlsSettings, TproxyMode, TproxySettings, TrojanOutboundSettings,
     UdpNoiseItem, UdpNoiseSettings, UdpSudoku, VlessOutboundSettings, VlessReverseSettings,
     VlessUser, VmessOutboundSettings, WebSocketSettings, WireguardAmneziaSettings,
-    WireguardMagicHeader, WireguardOutboundSettings, WireguardPeerSettings,
-    XdriveS3Settings, XdriveService, XdriveSettings, XdnsDomain,
-    XdnsMask, XdnsProtocol, XdnsResolver, XhttpDownloadSettings, XhttpMode, XhttpPaddingMethod,
-    XhttpPaddingPlacement, XhttpPlacement, XhttpRange, XhttpSettings, XhttpUplinkDataPlacement,
-    XhttpXmuxSettings, XicmpMask, XmcMask, XmcProfile, DEFAULT_DNS_POLICY_KEY,
-    DEFAULT_OBSERVATORY_PROBE_INTERVAL, DEFAULT_OBSERVATORY_PROBE_URL,
-    MAX_DNS_SERVER_TIMEOUT_MS, MAX_DNS_SERVE_EXPIRED_TTL_SECONDS, OBSERVATORY_PROBE_TIMEOUT,
+    WireguardMagicHeader, WireguardOutboundSettings, WireguardPeerSettings, XdnsDomain, XdnsMask,
+    XdnsProtocol, XdnsResolver, XdriveS3Settings, XdriveService, XdriveSettings,
+    XhttpDownloadSettings, XhttpMode, XhttpPaddingMethod, XhttpPaddingPlacement, XhttpPlacement,
+    XhttpRange, XhttpSettings, XhttpUplinkDataPlacement, XhttpXmuxSettings, XicmpMask, XmcMask,
+    XmcProfile, DEFAULT_DNS_POLICY_KEY, DEFAULT_OBSERVATORY_PROBE_INTERVAL,
+    DEFAULT_OBSERVATORY_PROBE_URL, MAX_DNS_SERVER_TIMEOUT_MS, MAX_DNS_SERVE_EXPIRED_TTL_SECONDS,
+    OBSERVATORY_PROBE_TIMEOUT,
 };
 
 pub const MAX_ROUTING_RULES: usize = 4_096;
@@ -2566,9 +2566,19 @@ impl Parser<'_> {
         // Client-side-only knobs the engine does not honour: the peer
         // never requires them, so warn once and ignore.
         let ignored: Vec<&str> = [
-            "I1", "I2", "I3", "I4", "I5", "ContentPaddingAddition", "RekeyAfterTime",
-            "RekeyTimeout", "RejectAfterTime", "KeepaliveTimeout", "MaxHandshakeAttempts",
-            "RandomTrailers", "DisableCookies",
+            "I1",
+            "I2",
+            "I3",
+            "I4",
+            "I5",
+            "ContentPaddingAddition",
+            "RekeyAfterTime",
+            "RekeyTimeout",
+            "RejectAfterTime",
+            "KeepaliveTimeout",
+            "MaxHandshakeAttempts",
+            "RandomTrailers",
+            "DisableCookies",
         ]
         .into_iter()
         .filter(|key| {
@@ -2596,12 +2606,17 @@ impl Parser<'_> {
             cookie_packet_junk_size: self.awg_u16_at(&awg, "S3", format!("{awg_path}.S3"))?,
             transport_packet_junk_size: self.awg_u16_at(&awg, "S4", format!("{awg_path}.S4"))?,
             init_packet_magic_header: self.awg_header_at(&awg, "H1", format!("{awg_path}.H1"))?,
-            response_packet_magic_header: self
-                .awg_header_at(&awg, "H2", format!("{awg_path}.H2"))?,
-            cookie_packet_magic_header: self
-                .awg_header_at(&awg, "H3", format!("{awg_path}.H3"))?,
-            transport_packet_magic_header: self
-                .awg_header_at(&awg, "H4", format!("{awg_path}.H4"))?,
+            response_packet_magic_header: self.awg_header_at(
+                &awg,
+                "H2",
+                format!("{awg_path}.H2"),
+            )?,
+            cookie_packet_magic_header: self.awg_header_at(&awg, "H3", format!("{awg_path}.H3"))?,
+            transport_packet_magic_header: self.awg_header_at(
+                &awg,
+                "H4",
+                format!("{awg_path}.H4"),
+            )?,
         };
         if let Err(detail) = parsed.validate() {
             self.error(&awg_path, format!("wireguard awg {detail}"));
